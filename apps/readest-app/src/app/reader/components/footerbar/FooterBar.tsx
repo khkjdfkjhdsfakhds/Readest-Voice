@@ -32,6 +32,8 @@ import { isTurnTaken } from '../../utils/readerTurn';
 import { RSVPControl } from '../rsvp';
 import MobileFooterBar from './MobileFooterBar';
 import DesktopFooterBar from './DesktopFooterBar';
+import VoiceDesktopFooterBar from './VoiceDesktopFooterBar';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { getFooterBarPosition, HORIZONTAL_SCROLLBAR_LIFT } from './position';
 import TTSControl from '../tts/TTSControl';
 
@@ -171,13 +173,29 @@ const FooterBar: React.FC<FooterBarProps> = ({
     view?.history.forward();
   }, [view]);
 
+  const isVoiceMode = isVoiceAppLocal();
+
   const handleSpeakText = useCallback(async () => {
     const viewState = getViewState(bookKey);
     if (!view || !getBookProgress(bookKey) || !viewState) return;
 
+    if (isVoiceMode) {
+      if (dismissHud) {
+        dismissHud(bookKey);
+      } else {
+        setHoveredBookKey('');
+      }
+      if (viewState.ttsEnabled) {
+        eventDispatcher.dispatch('tts-open-dashboard', { bookKey, view: 'controls' });
+      } else {
+        eventDispatcher.dispatch('tts-speak', { bookKey });
+      }
+      return;
+    }
+
     const eventType = viewState.ttsEnabled ? 'tts-stop' : 'tts-speak';
     eventDispatcher.dispatch(eventType, { bookKey });
-  }, [view, getViewState, bookKey]);
+  }, [view, getViewState, bookKey, isVoiceMode, dismissHud, setHoveredBookKey]);
 
   const isHudLockedForBook = hudLockedBookKey === bookKey;
   const hasForeignHudLock = !!hudLockedBookKey && hudLockedBookKey !== bookKey;
@@ -196,7 +214,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
       const config = getConfig(bookKey);
 
       if (tab === 'tts') {
-        if (getViewState(bookKey)?.ttsEnabled) {
+        if (isVoiceMode || getViewState(bookKey)?.ttsEnabled) {
           closeBookHud();
         } else {
           setBottomBarTab('');
@@ -329,6 +347,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
     progressFraction,
     navigationHandlers,
     forceMobileLayout,
+    isVisible,
     onSetActionTab: handleSetActionTab,
     onSpeakText: handleSpeakText,
   };
@@ -338,9 +357,13 @@ const FooterBar: React.FC<FooterBarProps> = ({
     (isFixedLayout && viewSettings?.zoomLevel && viewSettings.zoomLevel > 100);
 
   const containerClasses = clsx(
-    'footer-bar shadow-xs bottom-0 start-0 z-10 flex w-full flex-col',
-    !forceMobileLayout && 'sm:h-[52px] sm:bg-base-100 not-eink:sm:border-none',
-    'not-eink:border-base-300/50 eink:border-base-content border-t',
+    'footer-bar bottom-0 start-0 z-10 flex w-full flex-col',
+    !forceMobileLayout && isVoiceMode
+      ? 'sm:h-auto sm:border-none sm:bg-transparent sm:shadow-none max-sm:shadow-xs max-sm:border-t max-sm:not-eink:border-base-300/50 max-sm:eink:border-base-content'
+      : [
+          'shadow-xs not-eink:border-base-300/50 eink:border-base-content border-t',
+          !forceMobileLayout && 'sm:h-[52px] sm:bg-base-100 not-eink:sm:border-none',
+        ],
     'transition-[opacity,transform] duration-300',
     position,
     appService?.hasRoundedWindow &&
@@ -351,10 +374,14 @@ const FooterBar: React.FC<FooterBarProps> = ({
     isHoveredAnim && 'hover-bar-anim',
     !forceMobileLayout &&
       (needHorizontalScroll
-        ? [HORIZONTAL_SCROLLBAR_LIFT, 'sm:h-10! sm:justify-end']
-        : 'sm:justify-center'),
+        ? [HORIZONTAL_SCROLLBAR_LIFT, isVoiceMode ? 'sm:justify-end' : 'sm:h-10! sm:justify-end']
+        : isVoiceMode
+          ? 'sm:justify-end'
+          : 'sm:justify-center'),
     isVisible
-      ? 'pointer-events-auto translate-y-0 opacity-100'
+      ? isVoiceMode && !forceMobileLayout
+        ? 'pointer-events-auto sm:pointer-events-none translate-y-0 opacity-100'
+        : 'pointer-events-auto translate-y-0 opacity-100'
       : forceMobileLayout
         ? 'pointer-events-none translate-y-full opacity-0'
         : 'pointer-events-none translate-y-full opacity-0 sm:translate-y-0',
@@ -371,7 +398,9 @@ const FooterBar: React.FC<FooterBarProps> = ({
         className={clsx(
           'absolute bottom-0 start-0 z-10 flex h-[52px] w-full',
           needHorizontalScroll && [HORIZONTAL_SCROLLBAR_LIFT, 'sm:h-7!'],
-          isMobile || annotationHovered ? 'pointer-events-none' : '',
+          isMobile || annotationHovered || (isVoiceMode && isHudLockedForBook)
+            ? 'pointer-events-none'
+            : '',
         )}
         onMouseEnter={() => !isMobile && !hasForeignHudLock && setHoveredBookKey(bookKey)}
         onTouchStart={() => !isMobile && !hasForeignHudLock && setHoveredBookKey(bookKey)}
@@ -379,7 +408,12 @@ const FooterBar: React.FC<FooterBarProps> = ({
         // from a taskbar that covers most of it, #6999) never enters the
         // footer, so the footer's own mouseleave never comes (#6999).
         onMouseLeave={(e) => {
-          const rect = footerBarRef.current?.getBoundingClientRect();
+          const footerEl = footerBarRef.current;
+          const hitEl =
+            isVoiceMode && !forceMobileLayout
+              ? (footerEl?.querySelector<HTMLElement>('[data-voice-footer-dock]') ?? footerEl)
+              : footerEl;
+          const rect = hitEl?.getBoundingClientRect();
           const inFooter =
             !!rect &&
             e.clientX >= rect.left &&
@@ -427,11 +461,15 @@ const FooterBar: React.FC<FooterBarProps> = ({
         {showTools && (
           <>
             <MobileFooterBar {...commonProps} />
-            <DesktopFooterBar {...commonProps} />
+            {isVoiceMode ? (
+              <VoiceDesktopFooterBar {...commonProps} />
+            ) : (
+              <DesktopFooterBar {...commonProps} />
+            )}
           </>
         )}
       </div>
-      {isVisible && needHorizontalScroll && (
+      {isVisible && needHorizontalScroll && !isVoiceMode && (
         <div className='bg-base-100 pointer-events-none absolute bottom-0 start-0 hidden h-[17px] w-full sm:block' />
       )}
 

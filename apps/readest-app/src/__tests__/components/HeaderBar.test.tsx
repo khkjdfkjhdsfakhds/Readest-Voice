@@ -136,6 +136,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  delete window.__READEST_VOICE_APP_LOCAL;
   useEnvMock.mockReset();
   setHoveredBookKey.mockReset();
   currentBookData = null;
@@ -355,5 +357,55 @@ describe('HeaderBar focus reveal (#6940)', () => {
     });
     focusHeaderButton();
     expect(setHoveredBookKey).not.toHaveBeenCalledWith('book-1');
+  });
+});
+
+describe('HeaderBar Readest Voice frosted surface', () => {
+  it('applies frosted surface in Voice mode while keeping macOS traffic-light clearance and leaving standard builds untouched', () => {
+    useEnvMock.mockReturnValue({
+      envConfig: {},
+      appService: { isMobile: false, hasTrafficLight: true },
+    });
+    setViewport(1440, 900);
+
+    // Non-Voice build keeps solid bg-base-100
+    const standard = render(
+      <HeaderBar
+        bookKey='book-1'
+        bookTitle='Book'
+        isTopLeft={true}
+        isHoveredAnim={false}
+        gridInsets={insets}
+        screenInsets={insets}
+        onCloseBook={vi.fn()}
+        onGoToLibrary={vi.fn()}
+      />,
+    );
+    const standardBar = standard.container.querySelector('.header-bar') as HTMLElement;
+    expect(standardBar.className).toContain('bg-base-100');
+    expect(standardBar.className).not.toContain('backdrop-blur-md');
+    expect(standardBar.className).toContain('pl-20');
+
+    cleanup();
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+
+    const voice = render(
+      <HeaderBar
+        bookKey='book-1'
+        bookTitle='Book'
+        isTopLeft={true}
+        isHoveredAnim={false}
+        gridInsets={insets}
+        screenInsets={insets}
+        onCloseBook={vi.fn()}
+        onGoToLibrary={vi.fn()}
+      />,
+    );
+    const voiceBar = voice.container.querySelector('.header-bar') as HTMLElement;
+    expect(voiceBar.className).toContain('not-eink:bg-base-100/95');
+    expect(voiceBar.className).toContain('not-eink:backdrop-blur-md');
+    expect(voiceBar.className).toContain('border-b');
+    expect(voiceBar.className).toContain('border-base-content/10');
+    expect(voiceBar.className).toContain('pl-20');
   });
 });

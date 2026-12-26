@@ -39,6 +39,7 @@ import {
   getBackgroundTextureSettings,
   getLibraryViewSettings,
   saveViewSettings,
+  saveViewSettingsPatch,
 } from '@/helpers/settings';
 import { useSettingsStore } from '@/store/settingsStore';
 import type { EnvConfigType } from '@/services/environment';
@@ -274,5 +275,45 @@ describe('saveViewSettings', () => {
     await saveViewSettings(envConfig, 'book-1', 'uiLanguage', 'ar', false, false, true);
 
     expect(useSettingsStore.getState().settings.globalViewSettings.uiLanguage).toBe('ar');
+  });
+});
+
+describe('saveViewSettingsPatch', () => {
+  test('batches multiple fields into a single settings save, book config save, and style refresh', async () => {
+    bookKeys = ['book-1'];
+    const liveViewSettings = {
+      isGlobal: true,
+      defaultCJKFont: 'PingFang SC',
+      sansSerifFont: 'PingFang SC',
+      serifFont: 'Songti SC',
+      defaultFont: 'Sans-serif',
+      overrideFont: false,
+    } as Partial<ViewSettings>;
+    const setStylesMock = vi.fn();
+    getViewMock.mockReturnValue({ renderer: { setStyles: setStylesMock } } as never);
+    getViewSettingsMock.mockImplementation(() => liveViewSettings);
+    getViewStateMock.mockReturnValue({ isPrimary: true });
+    getConfigMock.mockReturnValue({});
+
+    await saveViewSettingsPatch(envConfig, 'book-1', {
+      overrideFont: true,
+      defaultCJKFont: 'Songti SC',
+      defaultFont: 'Serif',
+      serifFont: 'Songti SC',
+    });
+
+    expect(useSettingsStore.getState().saveSettings).toHaveBeenCalledTimes(1);
+    expect(saveConfigMock).toHaveBeenCalledTimes(1);
+    expect(setViewSettingsMock).toHaveBeenCalledTimes(1);
+    expect(setStylesMock).toHaveBeenCalledTimes(1);
+    expect(applyTranslationStyleMock).toHaveBeenCalledTimes(1);
+
+    const globalVs = useSettingsStore.getState().settings.globalViewSettings;
+    expect(globalVs.overrideFont).toBe(true);
+    expect(globalVs.defaultCJKFont).toBe('Songti SC');
+    expect(globalVs.defaultFont).toBe('Serif');
+    expect(globalVs.serifFont).toBe('Songti SC');
+    expect(liveViewSettings.overrideFont).toBe(true);
+    expect(liveViewSettings.defaultCJKFont).toBe('Songti SC');
   });
 });

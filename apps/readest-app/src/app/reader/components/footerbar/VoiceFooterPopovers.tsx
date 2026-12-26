@@ -1,0 +1,772 @@
+import clsx from 'clsx';
+import React, { useMemo } from 'react';
+import { PiGear, PiMoon, PiSun } from 'react-icons/pi';
+import { RiRestartLine } from 'react-icons/ri';
+import { TbCarouselVertical, TbColumns1, TbColumns2, TbSunMoon } from 'react-icons/tb';
+import { useBookViewState } from '@/app/reader/hooks/useBookViewState';
+import { applyPageTurnAttributes } from '@/app/reader/hooks/useCapturedTurn';
+import { useEnv } from '@/context/EnvContext';
+import { saveViewSettings, saveViewSettingsPatch } from '@/helpers/settings';
+import { getCurrentRendererLayout } from '@/hooks/useDuoPose';
+import { useTranslation } from '@/hooks/useTranslation';
+import { getVoiceDefaultViewSettings } from '@/services/settingsService';
+import { useBookDataStore } from '@/store/bookDataStore';
+import { useReaderStore } from '@/store/readerStore';
+import { useSettingsStore } from '@/store/settingsStore';
+import { useThemeStore } from '@/store/themeStore';
+import { customThemeToTheme, themes, type ThemeMode } from '@/styles/themes';
+import type { PageTurnStyle, ViewSettings } from '@/types/book';
+import { getStyles } from '@/utils/style';
+import { getScrollGapAttr } from '@/utils/webtoon';
+
+interface VoiceFooterPopoversProps {
+  bookKey: string;
+  actionTab: string;
+  onDismissHud: () => void;
+}
+
+const FONT_SIZE_MIN = 12;
+const FONT_SIZE_MAX = 28;
+const LINE_HEIGHT_PRESETS = [1.5, 1.85, 2.1] as const;
+const MARGIN_PRESETS = [
+  { id: 'compact', labelKey: 'Compact', px: 32 },
+  { id: 'comfortable', labelKey: 'Comfortable', px: 64 },
+  { id: 'wide', labelKey: 'Wide', px: 88 },
+] as const;
+
+const CJK_FONT_PRESETS = [
+  { id: 'PingFang SC', category: 'Sans-serif' as const },
+  { id: 'Songti SC', category: 'Serif' as const },
+  { id: 'Kaiti SC', category: 'Serif' as const },
+  { id: 'Yuanti SC', category: 'Sans-serif' as const },
+  { id: 'Heiti SC', category: 'Sans-serif' as const },
+] as const;
+
+const PAGE_TURN_STYLES: ReadonlyArray<{ value: PageTurnStyle; labelKey: string }> = [
+  { value: 'slide', labelKey: 'Slide' },
+  { value: 'curl', labelKey: 'Page Curl' },
+  { value: 'flip', labelKey: 'Page Flip' },
+  { value: 'push', labelKey: 'Push' },
+];
+
+type ClickZoneMode = 'edge' | 'menu' | 'wide';
+
+const CLICK_ZONE_OPTIONS: ReadonlyArray<{
+  id: ClickZoneMode;
+  labelKey: string;
+  noteKey: string;
+}> = [
+  {
+    id: 'edge',
+    labelKey: 'Edge Only',
+    noteKey: 'Click outer edges to turn pages; click the middle to toggle the menu.',
+  },
+  {
+    id: 'menu',
+    labelKey: 'Menu Only',
+    noteKey: 'Click anywhere on the page only to toggle the menu.',
+  },
+  {
+    id: 'wide',
+    labelKey: 'Wide Area',
+    noteKey: 'Click left or right sides to turn pages; click the center to toggle the menu.',
+  },
+];
+
+const FontPopoverContent: React.FC<{
+  bookKey: string;
+  viewSettings: ViewSettings | null;
+  onDismissHud: () => void;
+}> = ({ bookKey, viewSettings, onDismissHud }) => {
+  const _ = useTranslation();
+  const { envConfig } = useEnv();
+  const setSettingsDialogBookKey = useSettingsStore((s) => s.setSettingsDialogBookKey);
+  const setSettingsDialogOpen = useSettingsStore((s) => s.setSettingsDialogOpen);
+  const setRequestedPanel = useSettingsStore((s) => s.setRequestedPanel);
+
+  const fontSize = viewSettings?.defaultFontSize ?? 17;
+  const lineHeight = viewSettings?.lineHeight ?? 1.85;
+  const outerMargin = viewSettings?.compactMarginLeftPx ?? viewSettings?.marginLeftPx ?? 64;
+  const columnGap = viewSettings?.columnGapPx ?? 72;
+  const paragraphMargin = viewSettings?.paragraphMargin ?? 0.85;
+  const showDualColumnGutter = (viewSettings?.maxColumnCount ?? 2) > 1 && !viewSettings?.scrolled;
+
+  const activeFontId = !viewSettings?.overrideFont
+    ? 'bookDefault'
+    : viewSettings.defaultFont?.toLowerCase() === 'serif'
+      ? viewSettings.serifFont || viewSettings.defaultCJKFont
+      : viewSettings.sansSerifFont || viewSettings.defaultCJKFont;
+
+  const handleFontSizeChange = (next: number) => {
+    const clamped = Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, Math.round(next)));
+    void saveViewSettings(envConfig, bookKey, 'defaultFontSize', clamped);
+  };
+
+  const handleSelectFontPreset = (fontId: string, category: 'Sans-serif' | 'Serif') => {
+    void saveViewSettingsPatch(envConfig, bookKey, {
+      overrideFont: true,
+      defaultCJKFont: fontId,
+      defaultFont: category,
+      ...(category === 'Serif' ? { serifFont: fontId } : { sansSerifFont: fontId }),
+    });
+  };
+
+  const handleLineHeightChange = (next: number) => {
+    const rounded = Math.round(Math.max(1.2, Math.min(2.4, next)) * 100) / 100;
+    void saveViewSettingsPatch(envConfig, bookKey, {
+      lineHeight: rounded,
+      ...(viewSettings?.useBookLayout ? { useBookLayout: false } : {}),
+    });
+  };
+
+  const handleOuterMarginChange = (px: number) => {
+    const clamped = Math.max(24, Math.min(96, Math.round(px)));
+    const gapPercent = Math.max(6, Math.min(14, Math.round(clamped / 6.4)));
+    void saveViewSettingsPatch(
+      envConfig,
+      bookKey,
+      {
+        compactMarginLeftPx: clamped,
+        compactMarginRightPx: clamped,
+        marginLeftPx: clamped,
+        marginRightPx: clamped,
+        gapPercent,
+      },
+      false,
+      false,
+    );
+  };
+
+  const handleColumnGapChange = (px: number) => {
+    const clamped = Math.max(32, Math.min(112, Math.round(px)));
+    void saveViewSettings(envConfig, bookKey, 'columnGapPx', clamped, false, false);
+  };
+
+  const handleParagraphMarginChange = (val: number) => {
+    const rounded = Math.round(Math.max(0.4, Math.min(1.6, val)) * 100) / 100;
+    void saveViewSettingsPatch(envConfig, bookKey, {
+      paragraphMargin: rounded,
+      ...(viewSettings?.useBookLayout ? { useBookLayout: false } : {}),
+    });
+  };
+
+  const handleRestoreDefaults = () => {
+    const defaults = getVoiceDefaultViewSettings();
+    void saveViewSettingsPatch(envConfig, bookKey, {
+      defaultFont: defaults.defaultFont,
+      sansSerifFont: defaults.sansSerifFont,
+      serifFont: defaults.serifFont,
+      defaultCJKFont: defaults.defaultCJKFont,
+      overrideFont: defaults.overrideFont,
+      overrideLayout: defaults.overrideLayout,
+      useBookLayout: false,
+      defaultFontSize: defaults.defaultFontSize,
+      lineHeight: defaults.lineHeight,
+      paragraphMargin: defaults.paragraphMargin,
+      textIndent: defaults.textIndent,
+      fullJustification: defaults.fullJustification,
+      maxInlineSize: defaults.maxInlineSize,
+      marginTopPx: defaults.marginTopPx,
+      marginBottomPx: defaults.marginBottomPx,
+      marginLeftPx: defaults.marginLeftPx,
+      marginRightPx: defaults.marginRightPx,
+      compactMarginTopPx: defaults.compactMarginTopPx,
+      compactMarginBottomPx: defaults.compactMarginBottomPx,
+      compactMarginLeftPx: defaults.compactMarginLeftPx,
+      compactMarginRightPx: defaults.compactMarginRightPx,
+      gapPercent: defaults.gapPercent,
+      columnGapPx: defaults.columnGapPx,
+    });
+  };
+
+  const handleOpenMoreFontSettings = () => {
+    onDismissHud();
+    setRequestedPanel?.('Font');
+    setSettingsDialogBookKey(bookKey);
+    setSettingsDialogOpen(true);
+  };
+
+  return (
+    <div className='flex flex-col gap-3.5 text-xs'>
+      {/* Font size */}
+      <div className='flex flex-col gap-1.5'>
+        <div className='flex items-center justify-between'>
+          <span className='font-medium text-base-content/80'>{_('Font Size')}</span>
+          <span className='font-semibold tabular-nums text-base-content'>{fontSize}px</span>
+        </div>
+        <div className='flex items-center gap-2'>
+          <button
+            type='button'
+            aria-label={_('Decrease Font Size')}
+            disabled={fontSize <= FONT_SIZE_MIN}
+            onClick={() => handleFontSizeChange(fontSize - 1)}
+            className='btn btn-ghost btn-xs h-7 min-h-7 rounded-lg border border-base-content/15 px-2.5 font-semibold disabled:opacity-35'
+          >
+            A-
+          </button>
+          <input
+            type='range'
+            min={FONT_SIZE_MIN}
+            max={FONT_SIZE_MAX}
+            step={1}
+            aria-label={_('Font Size')}
+            value={fontSize}
+            onChange={(e) => handleFontSizeChange(parseInt(e.target.value, 10))}
+            className='range range-xs text-primary min-w-0 flex-1 cursor-pointer accent-current'
+          />
+          <button
+            type='button'
+            aria-label={_('Increase Font Size')}
+            disabled={fontSize >= FONT_SIZE_MAX}
+            onClick={() => handleFontSizeChange(fontSize + 1)}
+            className='btn btn-ghost btn-xs h-7 min-h-7 rounded-lg border border-base-content/15 px-2.5 font-semibold disabled:opacity-35'
+          >
+            A+
+          </button>
+        </div>
+      </div>
+
+      {/* CJK Font presets */}
+      <div className='flex flex-col gap-1.5'>
+        <span className='font-medium text-base-content/80'>{_('Fonts')}</span>
+        <div className='grid grid-cols-3 gap-1.5'>
+          {CJK_FONT_PRESETS.map(({ id, category }) => {
+            const active = activeFontId === id;
+            return (
+              <button
+                key={id}
+                type='button'
+                aria-pressed={active}
+                onClick={() => handleSelectFontPreset(id, category)}
+                className={clsx(
+                  'rounded-xl border px-2.5 py-1.5 text-center font-medium transition-colors',
+                  active
+                    ? 'border-primary bg-primary/12 text-primary'
+                    : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                )}
+              >
+                {_(id)}
+              </button>
+            );
+          })}
+          <button
+            type='button'
+            aria-pressed={activeFontId === 'bookDefault'}
+            onClick={() => void saveViewSettings(envConfig, bookKey, 'overrideFont', false)}
+            className={clsx(
+              'rounded-xl border px-2.5 py-1.5 text-center font-medium transition-colors',
+              activeFontId === 'bookDefault'
+                ? 'border-primary bg-primary/12 text-primary'
+                : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+            )}
+          >
+            {_('Book Default')}
+          </button>
+        </div>
+      </div>
+
+      {/* Line spacing */}
+      <div className='flex flex-col gap-1.5'>
+        <div className='flex items-center justify-between'>
+          <span className='font-medium text-base-content/80'>{_('Line Spacing')}</span>
+          <span className='font-medium tabular-nums text-base-content/70'>
+            {Number(lineHeight.toFixed(2))}
+          </span>
+        </div>
+        <div className='flex items-center gap-2'>
+          <div className='flex shrink-0 items-center gap-1'>
+            {LINE_HEIGHT_PRESETS.map((preset) => {
+              const active = Math.abs(lineHeight - preset) < 0.01;
+              return (
+                <button
+                  key={preset}
+                  type='button'
+                  aria-pressed={active}
+                  onClick={() => handleLineHeightChange(preset)}
+                  className={clsx(
+                    'rounded-lg border px-2 py-1 text-[11px] font-medium tabular-nums transition-colors',
+                    active
+                      ? 'border-primary bg-primary/12 text-primary'
+                      : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                  )}
+                >
+                  {preset}
+                </button>
+              );
+            })}
+          </div>
+          <input
+            type='range'
+            min={1.2}
+            max={2.4}
+            step={0.05}
+            aria-label={_('Line Spacing')}
+            value={lineHeight}
+            onChange={(e) => handleLineHeightChange(parseFloat(e.target.value))}
+            className='range range-xs text-primary min-w-0 flex-1 cursor-pointer accent-current'
+          />
+        </div>
+      </div>
+
+      {/* Outer margin */}
+      <div className='flex flex-col gap-1.5'>
+        <div className='flex items-center justify-between'>
+          <span className='font-medium text-base-content/80'>{_('Outer Margin')}</span>
+          <span className='font-medium tabular-nums text-base-content/70'>{outerMargin}px</span>
+        </div>
+        <div className='flex items-center gap-2'>
+          <div className='flex shrink-0 items-center gap-1'>
+            {MARGIN_PRESETS.map(({ id, labelKey, px }) => {
+              const active = outerMargin === px;
+              return (
+                <button
+                  key={id}
+                  type='button'
+                  aria-pressed={active}
+                  onClick={() => handleOuterMarginChange(px)}
+                  className={clsx(
+                    'rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
+                    active
+                      ? 'border-primary bg-primary/12 text-primary'
+                      : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                  )}
+                >
+                  {_(labelKey)}
+                </button>
+              );
+            })}
+          </div>
+          <input
+            type='range'
+            min={24}
+            max={96}
+            step={4}
+            aria-label={_('Outer Margin')}
+            value={outerMargin}
+            onChange={(e) => handleOuterMarginChange(parseInt(e.target.value, 10))}
+            className='range range-xs text-primary min-w-0 flex-1 cursor-pointer accent-current'
+          />
+        </div>
+      </div>
+
+      {/* Dual-column gutter */}
+      {showDualColumnGutter && (
+        <div className='flex items-center gap-3'>
+          <span className='w-20 shrink-0 font-medium text-base-content/80'>
+            {_('Column Spacing')}
+          </span>
+          <input
+            type='range'
+            min={32}
+            max={112}
+            step={4}
+            aria-label={_('Column Spacing')}
+            value={columnGap}
+            onChange={(e) => handleColumnGapChange(parseInt(e.target.value, 10))}
+            className='range range-xs text-primary min-w-0 flex-1 cursor-pointer accent-current'
+          />
+          <span className='w-11 shrink-0 text-end font-medium tabular-nums text-base-content/70'>
+            {columnGap}px
+          </span>
+        </div>
+      )}
+
+      {/* Paragraph spacing */}
+      <div className='flex items-center gap-3'>
+        <span className='w-20 shrink-0 font-medium text-base-content/80'>
+          {_('Paragraph Spacing')}
+        </span>
+        <input
+          type='range'
+          min={0.4}
+          max={1.6}
+          step={0.05}
+          aria-label={_('Paragraph Spacing')}
+          value={paragraphMargin}
+          onChange={(e) => handleParagraphMarginChange(parseFloat(e.target.value))}
+          className='range range-xs text-primary min-w-0 flex-1 cursor-pointer accent-current'
+        />
+        <span className='w-11 shrink-0 text-end font-medium tabular-nums text-base-content/70'>
+          {Number(paragraphMargin.toFixed(2))}em
+        </span>
+      </div>
+
+      {/* Footer actions */}
+      <div className='flex items-center justify-between border-t border-base-content/10 pt-2.5'>
+        <button
+          type='button'
+          onClick={handleRestoreDefaults}
+          className='btn btn-ghost btn-xs h-7 min-h-7 gap-1 px-2 font-normal text-base-content/75 hover:text-base-content'
+        >
+          <RiRestartLine className='h-3.5 w-3.5' />
+          {_('Restore Default Typography')}
+        </button>
+        <button
+          type='button'
+          onClick={handleOpenMoreFontSettings}
+          className='btn btn-ghost btn-xs h-7 min-h-7 gap-1 px-2 font-normal text-base-content/75 hover:text-base-content'
+        >
+          <PiGear className='h-3.5 w-3.5' />
+          {_('More Font Settings')}
+        </button>
+      </div>
+    </div>
+  );
+};
+
+const ThemePopoverContent: React.FC = () => {
+  const _ = useTranslation();
+  const { settings } = useSettingsStore();
+  const { themeMode, themeColor, isDarkMode, setThemeMode, setThemeColor } = useThemeStore();
+
+  const customThemes = settings.globalReadSettings?.customThemes;
+  const allThemes = useMemo(
+    () => themes.concat((customThemes ?? []).map(customThemeToTheme)),
+    [customThemes],
+  );
+
+  const modes: ReadonlyArray<{ mode: ThemeMode; labelKey: string; icon: React.ReactNode }> = [
+    { mode: 'light', labelKey: 'Light', icon: <PiSun className='h-3.5 w-3.5' /> },
+    { mode: 'dark', labelKey: 'Dark', icon: <PiMoon className='h-3.5 w-3.5' /> },
+    { mode: 'auto', labelKey: 'Auto', icon: <TbSunMoon className='h-3.5 w-3.5' /> },
+  ];
+
+  return (
+    <div className='flex flex-col gap-3.5 text-xs'>
+      <div className='flex items-center justify-between gap-3'>
+        <span className='font-medium text-base-content/80'>{_('Theme Mode')}</span>
+        <div
+          role='radiogroup'
+          aria-label={_('Theme Mode')}
+          className='bg-base-200/80 eink-bordered inline-flex items-center rounded-xl p-0.5'
+        >
+          {modes.map(({ mode, labelKey, icon }) => {
+            const active = themeMode === mode;
+            const label = _(labelKey);
+            return (
+              <button
+                key={mode}
+                type='button'
+                role='radio'
+                aria-checked={active}
+                aria-label={label}
+                onClick={() => setThemeMode(mode)}
+                className={clsx(
+                  'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-colors',
+                  active
+                    ? 'bg-base-100 text-base-content eink-inverted shadow-xs'
+                    : 'text-base-content/65 hover:text-base-content',
+                )}
+              >
+                {icon}
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className='flex flex-col gap-2'>
+        <span className='font-medium text-base-content/80'>{_('Theme Color')}</span>
+        <div role='radiogroup' aria-label={_('Theme Color')} className='grid grid-cols-4 gap-2'>
+          {allThemes.map(({ name, label, colors }) => {
+            const active = themeColor === name;
+            const palette = isDarkMode ? colors.dark : colors.light;
+            const translatedLabel = _(label);
+            return (
+              <button
+                key={name}
+                type='button'
+                role='radio'
+                aria-checked={active}
+                aria-label={translatedLabel}
+                onClick={() => setThemeColor(name)}
+                className={clsx(
+                  'flex flex-col items-center justify-center gap-0.5 rounded-xl px-2 py-2 transition-all',
+                  active
+                    ? 'ring-2 ring-primary ring-offset-2 ring-offset-base-100'
+                    : 'border border-base-content/15 hover:opacity-90',
+                )}
+                style={{
+                  backgroundColor: palette['base-100'],
+                  color: palette['base-content'],
+                }}
+              >
+                <span className='text-sm font-bold leading-none'>Aa</span>
+                <span className='max-w-full truncate text-[11px] font-medium'>
+                  {translatedLabel}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const PageTurnPopoverContent: React.FC<{
+  bookKey: string;
+  viewSettings: ViewSettings | null;
+}> = ({ bookKey, viewSettings }) => {
+  const _ = useTranslation();
+  const { envConfig } = useEnv();
+  const getView = useReaderStore((s) => s.getView);
+  const getViewSettings = useReaderStore((s) => s.getViewSettings);
+  const isFixedLayout = !!useBookDataStore((s) => s.getBookData(bookKey)?.isFixedLayout);
+
+  const view = getView(bookKey);
+  const isScrolled = !!viewSettings?.scrolled;
+  const maxColumnCount = viewSettings?.maxColumnCount ?? 2;
+  const activeLayoutMode = isScrolled ? 'scroll' : maxColumnCount === 1 ? 'single' : 'two';
+  const isEink = !!viewSettings?.isEink;
+  const animated = !!viewSettings?.animated;
+  const pageTurnStyle: PageTurnStyle = viewSettings?.pageTurnStyle || 'push';
+
+  const activeClickZone: ClickZoneMode = viewSettings?.disableClick
+    ? 'menu'
+    : (viewSettings?.clickTurnZone ?? 'wide') === 'edge'
+      ? 'edge'
+      : 'wide';
+
+  const handleLayoutChange = (mode: 'two' | 'single' | 'scroll') => {
+    const nextScrolled = mode === 'scroll';
+    const patch: Partial<ViewSettings> = nextScrolled
+      ? { scrolled: true, scrolledDirection: 'vertical' }
+      : {
+          scrolled: false,
+          maxColumnCount: mode === 'single' ? 1 : 2,
+          ...(viewSettings?.webtoonMode ? { webtoonMode: false } : {}),
+        };
+    const savePromise = saveViewSettingsPatch(envConfig, bookKey, patch, false, false);
+    const freshSettings = getViewSettings(bookKey);
+    if (view && freshSettings) {
+      view.renderer.setAttribute('flow', nextScrolled ? 'scrolled' : 'paginated');
+      if (nextScrolled) {
+        view.renderer.setAttribute('scroll-direction', 'vertical');
+      } else {
+        if (!isFixedLayout) {
+          view.renderer.setAttribute('max-column-count', `${freshSettings.maxColumnCount}`);
+        }
+        if (viewSettings?.webtoonMode) {
+          view.renderer.setAttribute('scroll-gap', getScrollGapAttr(false));
+        }
+      }
+      const nextInlineSize = getCurrentRendererLayout(freshSettings).maxInlineSize;
+      view.renderer.setAttribute('max-inline-size', `${nextInlineSize}px`);
+      view.renderer.setStyles?.(getStyles(freshSettings));
+      applyPageTurnAttributes(view, freshSettings, isFixedLayout);
+    }
+    void savePromise;
+  };
+
+  const handleToggleAnimated = () => {
+    if (isEink) return;
+    const nextAnimated = !animated;
+    const savePromise = saveViewSettings(
+      envConfig,
+      bookKey,
+      'animated',
+      nextAnimated,
+      false,
+      false,
+    );
+    const freshSettings = getViewSettings(bookKey);
+    if (view) {
+      if (typeof view.renderer.toggleAttribute === 'function') {
+        view.renderer.toggleAttribute('animated', nextAnimated);
+      } else if (nextAnimated) {
+        view.renderer.setAttribute('animated', '');
+      } else {
+        view.renderer.removeAttribute('animated');
+      }
+      if (freshSettings) {
+        applyPageTurnAttributes(view, freshSettings, isFixedLayout);
+      }
+    }
+    void savePromise;
+  };
+
+  const handleSelectPageTurnStyle = (style: PageTurnStyle) => {
+    const savePromise = saveViewSettings(envConfig, bookKey, 'pageTurnStyle', style, false, false);
+    const freshSettings = getViewSettings(bookKey);
+    if (view && freshSettings) {
+      applyPageTurnAttributes(view, freshSettings, isFixedLayout);
+    }
+    void savePromise;
+  };
+
+  const handleSelectClickZone = (zone: ClickZoneMode) => {
+    const patch: Partial<ViewSettings> =
+      zone === 'menu'
+        ? { disableClick: true }
+        : { disableClick: false, clickTurnZone: zone === 'edge' ? 'edge' : 'wide' };
+    void saveViewSettingsPatch(envConfig, bookKey, patch, false, false);
+  };
+
+  const layoutOptions = [
+    { id: 'two' as const, labelKey: 'Two Columns', icon: <TbColumns2 className='h-4 w-4' /> },
+    { id: 'single' as const, labelKey: 'Single Column', icon: <TbColumns1 className='h-4 w-4' /> },
+    {
+      id: 'scroll' as const,
+      labelKey: 'Vertical Scroll',
+      icon: <TbCarouselVertical className='h-4 w-4' />,
+    },
+  ];
+
+  const activeZoneMeta =
+    CLICK_ZONE_OPTIONS.find((item) => item.id === activeClickZone) ?? CLICK_ZONE_OPTIONS[0]!;
+
+  return (
+    <div className='flex flex-col gap-3.5 text-xs'>
+      {/* Reading layout */}
+      <div className='flex flex-col gap-1.5'>
+        <span className='font-medium text-base-content/80'>{_('Reading Layout')}</span>
+        <div
+          role='radiogroup'
+          aria-label={_('Reading Layout')}
+          className='grid grid-cols-3 gap-1.5'
+        >
+          {layoutOptions.map(({ id, labelKey, icon }) => {
+            const active = activeLayoutMode === id;
+            const label = _(labelKey);
+            return (
+              <button
+                key={id}
+                type='button'
+                role='radio'
+                aria-checked={active}
+                aria-label={label}
+                onClick={() => handleLayoutChange(id)}
+                className={clsx(
+                  'flex items-center justify-center gap-1.5 rounded-xl border px-2.5 py-2 font-medium transition-colors',
+                  active
+                    ? 'border-primary bg-primary/12 text-primary'
+                    : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                )}
+              >
+                {icon}
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Page-turn animation */}
+      {!isScrolled && (
+        <div className='flex flex-col gap-2 border-t border-base-content/10 pt-3'>
+          <div className='flex items-center justify-between'>
+            <span className='font-medium text-base-content/80'>{_('Page Turn Animation')}</span>
+            <input
+              type='checkbox'
+              role='switch'
+              aria-label={_('Page Turn Animation')}
+              aria-checked={animated && !isEink}
+              checked={animated && !isEink}
+              disabled={isEink}
+              onChange={handleToggleAnimated}
+              className='toggle toggle-sm toggle-primary'
+            />
+          </div>
+          <div className='grid grid-cols-4 gap-1.5'>
+            {PAGE_TURN_STYLES.map(({ value, labelKey }) => {
+              const active = pageTurnStyle === value;
+              const disabled = !animated || isEink;
+              return (
+                <button
+                  key={value}
+                  type='button'
+                  aria-pressed={active}
+                  disabled={disabled}
+                  onClick={() => handleSelectPageTurnStyle(value)}
+                  className={clsx(
+                    'rounded-xl border px-2 py-1.5 text-center font-medium transition-colors disabled:opacity-40',
+                    active
+                      ? 'border-primary bg-primary/12 text-primary'
+                      : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                  )}
+                >
+                  {_(labelKey)}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Click-to-turn zone */}
+      <div className='flex flex-col gap-1.5 border-t border-base-content/10 pt-3'>
+        <span className='font-medium text-base-content/80'>{_('Click-to-Turn Zone')}</span>
+        <div
+          role='radiogroup'
+          aria-label={_('Click-to-Turn Zone')}
+          className='grid grid-cols-3 gap-1.5'
+        >
+          {CLICK_ZONE_OPTIONS.map(({ id, labelKey }) => {
+            const active = activeClickZone === id;
+            const label = _(labelKey);
+            return (
+              <button
+                key={id}
+                type='button'
+                role='radio'
+                aria-checked={active}
+                aria-label={label}
+                onClick={() => handleSelectClickZone(id)}
+                className={clsx(
+                  'rounded-xl border px-2.5 py-1.5 text-center font-medium transition-colors',
+                  active
+                    ? 'border-primary bg-primary/12 text-primary'
+                    : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                )}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+        <p className='text-[11px] leading-snug text-base-content/60'>{_(activeZoneMeta.noteKey)}</p>
+      </div>
+    </div>
+  );
+};
+
+const VoiceFooterPopovers: React.FC<VoiceFooterPopoversProps> = ({
+  bookKey,
+  actionTab,
+  onDismissHud,
+}) => {
+  const getViewSettings = useReaderStore((s) => s.getViewSettings);
+  useBookViewState(bookKey);
+  const viewSettings = getViewSettings(bookKey);
+
+  if (actionTab !== 'font' && actionTab !== 'theme' && actionTab !== 'pageTurn') {
+    return null;
+  }
+
+  return (
+    <div
+      data-voice-footer-popover={actionTab}
+      className={clsx(
+        'pointer-events-auto mb-2.5 w-[min(540px,calc(100%-2rem))] max-h-[min(68vh,540px)] overflow-y-auto',
+        'rounded-2xl border border-base-content/10 shadow-2xl p-4',
+        'not-eink:bg-base-100/95 not-eink:backdrop-blur-md eink:bg-base-100 eink:border-base-content',
+      )}
+    >
+      {actionTab === 'font' && (
+        <FontPopoverContent
+          bookKey={bookKey}
+          viewSettings={viewSettings}
+          onDismissHud={onDismissHud}
+        />
+      )}
+      {actionTab === 'theme' && <ThemePopoverContent />}
+      {actionTab === 'pageTurn' && (
+        <PageTurnPopoverContent bookKey={bookKey} viewSettings={viewSettings} />
+      )}
+    </div>
+  );
+};
+
+export default React.memo(VoiceFooterPopovers);

@@ -1,0 +1,771 @@
+// @vitest-environment happy-dom
+import fs from 'node:fs';
+import path from 'node:path';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import * as capturedTurn from '@/app/reader/hooks/useCapturedTurn';
+import FooterBar from '@/app/reader/components/footerbar/FooterBar';
+import {
+  DEFAULT_BOOK_FONT,
+  DEFAULT_BOOK_LAYOUT,
+  DEFAULT_BOOK_STYLE,
+  DEFAULT_VIEW_CONFIG,
+} from '@/services/constants';
+import { getVoiceDefaultViewSettings } from '@/services/settingsService';
+import { useBookDataStore } from '@/store/bookDataStore';
+import { clearBookProgress, setBookProgress } from '@/store/readerProgressStore';
+import { useReaderStore } from '@/store/readerStore';
+import { useSettingsStore } from '@/store/settingsStore';
+import { useSidebarStore } from '@/store/sidebarStore';
+import { useThemeStore } from '@/store/themeStore';
+import type { CustomTheme } from '@/styles/themes';
+import type { BookConfig, BookProgress, ViewSettings } from '@/types/book';
+import type { SystemSettings } from '@/types/settings';
+import { eventDispatcher } from '@/utils/event';
+
+const saveSettingsMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const saveBookConfigMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const appServiceMock = vi.hoisted(() => ({
+  isMobile: false,
+  isAndroidApp: false,
+  isMobileApp: false,
+  hasRoundedWindow: false,
+  hasSafeAreaInset: false,
+  hasTrafficLight: true,
+  hasWindowBar: false,
+  hasAmbientLightSensor: false,
+  supportsViewTransitionGroup: true,
+  saveSettings: saveSettingsMock,
+  saveBookConfig: saveBookConfigMock,
+}));
+const envConfigMock = vi.hoisted(() => ({
+  getAppService: vi.fn().mockResolvedValue(appServiceMock),
+}));
+
+vi.mock('@/context/EnvContext', () => ({
+  useEnv: () => ({ envConfig: envConfigMock, appService: appServiceMock }),
+}));
+
+vi.mock('@/hooks/useTranslation', () => ({
+  useTranslation: () => (key: string) => key,
+}));
+
+vi.mock('@/app/reader/hooks/useSpatialNavigation', () => ({ useSpatialNavigation: () => {} }));
+vi.mock('@/app/reader/hooks/useWindowFocusRestore', () => ({
+  useWindowFocusRestore: () => () => false,
+}));
+vi.mock('@/app/reader/components/tts/TTSControl', () => ({ default: () => null }));
+vi.mock('@/app/reader/components/rsvp', () => ({ RSVPControl: () => null }));
+
+const BOOK_KEY = 'book1-0';
+const BOOK_ID = 'book1';
+
+const createViewSettings = (overrides: Partial<ViewSettings> = {}): ViewSettings =>
+  ({
+    ...DEFAULT_BOOK_LAYOUT,
+    ...DEFAULT_BOOK_STYLE,
+    ...DEFAULT_BOOK_FONT,
+    ...DEFAULT_VIEW_CONFIG,
+    ...getVoiceDefaultViewSettings(),
+    isGlobal: true,
+    ...overrides,
+  }) as ViewSettings;
+
+const createMockView = (options?: { canGoBack?: boolean; canGoForward?: boolean }) => ({
+  renderer: {
+    page: 1,
+    pages: 10,
+    columnCount: 2,
+    scrolled: false,
+    setAttribute: vi.fn(),
+    removeAttribute: vi.fn(),
+    getAttribute: vi.fn(() => null),
+    toggleAttribute: vi.fn(),
+    setStyles: vi.fn(),
+    prev: vi.fn(),
+    next: vi.fn(),
+    prevSection: vi.fn(),
+    nextSection: vi.fn(),
+    getContents: () => [],
+  },
+  history: {
+    canGoBack: options?.canGoBack ?? false,
+    canGoForward: options?.canGoForward ?? false,
+    back: vi.fn(),
+    forward: vi.fn(),
+  },
+  goTo: vi.fn(),
+  goToFraction: vi.fn(),
+  addEventListener: vi.fn(),
+  removeEventListener: vi.fn(),
+  getSectionFractions: () => [0, 0.5, 1],
+});
+
+const setupStores = ({
+  ttsEnabled = false,
+  canGoBack = false,
+  canGoForward = false,
+  hoveredBookKey = BOOK_KEY as string | null,
+  hudLockedBookKey = BOOK_KEY as string | null,
+  viewSettingsOverrides = {} as Partial<ViewSettings>,
+} = {}) => {
+  const view = createMockView({ canGoBack, canGoForward });
+  const viewSettings = createViewSettings(viewSettingsOverrides);
+  const config: BookConfig = {
+    bookHash: BOOK_ID,
+    progress: [5, 20],
+    location: 'cfi-5',
+    updatedAt: 0,
+    viewSettings: { ...viewSettings },
+  };
+
+  useSettingsStore.setState({
+    settings: {
+      globalViewSettings: { ...viewSettings },
+      globalReadSettings: { customThemes: [] },
+      autoCheckUpdates: false,
+    } as unknown as SystemSettings,
+    saveSettings: saveSettingsMock,
+    setSettingsDialogOpen: vi.fn(),
+    setSettingsDialogBookKey: vi.fn(),
+    setRequestedPanel: vi.fn(),
+  });
+
+  useBookDataStore.setState({
+    booksData: {
+      [BOOK_ID]: {
+        id: BOOK_ID,
+        book: {
+          hash: BOOK_ID,
+          title: '测试书',
+          format: 'EPUB',
+          createdAt: 0,
+          updatedAt: 0,
+        } as never,
+        file: null,
+        config,
+        bookDoc: {
+          sections: [{ size: 1000 }, { size: 1000 }],
+          metadata: { title: '测试书' },
+        } as never,
+        isFixedLayout: false,
+      },
+    },
+  });
+
+  useReaderStore.setState({
+    bookKeys: [BOOK_KEY],
+    hoveredBookKey,
+    hudLockedBookKey,
+    bottomBarTab: '',
+    viewStates: {
+      [BOOK_KEY]: {
+        key: BOOK_KEY,
+        view: view as never,
+        viewerKey: 'viewer-1',
+        isPrimary: true,
+        loading: false,
+        inited: true,
+        error: null,
+        ribbonVisible: false,
+        ttsEnabled,
+        autoScrollEnabled: false,
+        drawingEnabled: false,
+        syncing: false,
+        gridInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+        previewMode: false,
+        viewSettings,
+      },
+    },
+  });
+
+  useSidebarStore.setState({
+    isSideBarVisible: false,
+    isSideBarPinned: false,
+    sideBarBookKey: null,
+  });
+
+  useThemeStore.setState({
+    themeMode: 'light',
+    readerThemeMode: 'light',
+    themeColor: 'paper',
+    readerThemeColor: 'paper',
+    isDarkMode: false,
+  });
+
+  setBookProgress(BOOK_KEY, {
+    location: 'cfi-5',
+    sectionLabel: '第 1 章',
+    section: { current: 0, total: 2 },
+    pageinfo: { current: 4, total: 20 },
+    timeinfo: { section: 0, total: 0 },
+    fraction: 0.25,
+  } as unknown as BookProgress);
+
+  return { view, viewSettings };
+};
+
+const insets = { top: 0, right: 0, bottom: 0, left: 0 };
+
+describe('VoiceDesktopFooterBar & FooterBar routing', () => {
+  beforeEach(() => {
+    Object.defineProperty(window, 'innerWidth', { value: 1440, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 900, configurable: true });
+    saveSettingsMock.mockClear();
+    saveBookConfigMock.mockClear();
+    appServiceMock.isMobile = false;
+    delete window.__READEST_VOICE_APP_LOCAL;
+    vi.unstubAllEnvs();
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearBookProgress(BOOK_KEY);
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+    delete window.__READEST_VOICE_APP_LOCAL;
+  });
+
+  it('keeps upstream DesktopFooterBar when !isVoiceAppLocal() and switches to VoiceDesktopFooterBar when isVoiceAppLocal()', () => {
+    setupStores();
+    render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+
+    const standardFooter = screen.getByRole('contentinfo', { name: 'Footer Bar' });
+    expect(standardFooter.className).toContain('sm:h-[52px]');
+    expect(standardFooter.className).toContain('sm:bg-base-100');
+    // DesktopFooterBar renders its h-8 sm:flex row alongside MobileFooterBar's sm:hidden panels
+    const desktopRow = standardFooter.querySelector('div.sm\\:flex.h-8') as HTMLElement;
+    expect(desktopRow).not.toBeNull();
+    expect(within(desktopRow).getByRole('button', { name: 'Previous Page' })).toBeTruthy();
+    expect(standardFooter.querySelector('[data-voice-footer-dock]')).toBeNull();
+
+    cleanup();
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    setupStores();
+
+    render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+
+    const voiceFooter = screen.getByRole('contentinfo', { name: 'Footer Bar' });
+    expect(voiceFooter.className).toContain('sm:h-auto');
+    expect(voiceFooter.className).toContain('sm:bg-transparent');
+    expect(voiceFooter.className).toContain('sm:border-none');
+    expect(voiceFooter.className).toContain('sm:shadow-none');
+    expect(voiceFooter.className).toContain('sm:pointer-events-none');
+
+    const dock = voiceFooter.querySelector('[data-voice-footer-dock]') as HTMLElement;
+    expect(dock).not.toBeNull();
+    expect(dock.className).toContain('pointer-events-auto');
+    // MobileFooterBar stays mounted alongside VoiceDesktopFooterBar for responsive resize
+    expect(voiceFooter.querySelector('.footerbar-font-mobile')).not.toBeNull();
+    expect(voiceFooter.querySelector('div.sm\\:flex.h-8')).toBeNull();
+  });
+
+  it('disables dock pointer-events when HUD is hidden and keeps hover strip working without stealing dock clicks', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    setupStores({ hoveredBookKey: null, hudLockedBookKey: null });
+
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+
+    const voiceFooter = screen.getByRole('contentinfo', { name: 'Footer Bar' });
+    const dock = voiceFooter.querySelector('[data-voice-footer-dock]') as HTMLElement;
+    expect(dock.className).toContain('pointer-events-none');
+
+    const strip = container.querySelector('div[role="none"]') as HTMLElement;
+    fireEvent.mouseEnter(strip);
+    expect(useReaderStore.getState().hoveredBookKey).toBe(BOOK_KEY);
+
+    // Leaving the strip onto the centered dock keeps the HUD open; leaving into the book hides it
+    vi.spyOn(dock, 'getBoundingClientRect').mockReturnValue({
+      left: 350,
+      right: 1090,
+      top: 800,
+      bottom: 888,
+    } as DOMRect);
+    fireEvent.mouseLeave(strip, { clientX: 700, clientY: 840 });
+    expect(useReaderStore.getState().hoveredBookKey).toBe(BOOK_KEY);
+
+    fireEvent.mouseLeave(strip, { clientX: 200, clientY: 840 });
+    expect(useReaderStore.getState().hoveredBookKey).toBe('');
+  });
+
+  it('renders progress row controls, optional history buttons, and all 6 dock action buttons', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    const { view } = setupStores({ canGoBack: true, canGoForward: false });
+
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const dock = within(container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+
+    fireEvent.click(dock.getByRole('button', { name: 'Previous Section' }));
+    expect(view.renderer.prevSection).toHaveBeenCalledOnce();
+
+    fireEvent.click(dock.getByRole('button', { name: 'Next Section' }));
+    expect(view.renderer.nextSection).toHaveBeenCalledOnce();
+
+    const backBtn = dock.getByRole('button', { name: 'Go Back' }) as HTMLButtonElement;
+    const forwardBtn = dock.getByRole('button', { name: 'Go Forward' }) as HTMLButtonElement;
+    expect(backBtn.disabled).toBe(false);
+    expect(forwardBtn.disabled).toBe(true);
+    fireEvent.click(backBtn);
+    expect(view.history.back).toHaveBeenCalledOnce();
+
+    // PageJumpInput + percentage readout
+    expect(dock.getByRole('textbox', { name: 'Go to Page' })).toBeTruthy();
+    expect(dock.getByText('25%')).toBeTruthy();
+
+    // Slider preview updates percentage readout and dispatches throttled goTo
+    vi.useFakeTimers();
+    const slider = dock.getByRole('slider', { name: 'Jump to Location' });
+    fireEvent.change(slider, { target: { value: '80' } });
+    expect(dock.getByText('80%')).toBeTruthy();
+    act(() => vi.advanceTimersByTime(150));
+    expect(view.goTo).toHaveBeenCalledWith({ fraction: 0.8 }, { step: 'slider' });
+
+    // All 6 action buttons
+    expect(dock.getByRole('button', { name: 'Table of Contents' })).toBeTruthy();
+    expect(dock.getByRole('button', { name: 'Typography' })).toBeTruthy();
+    expect(dock.getByRole('button', { name: 'Theme' })).toBeTruthy();
+    expect(dock.getByRole('button', { name: 'Page Turn' })).toBeTruthy();
+    expect(dock.getByRole('button', { name: 'Read Aloud' })).toBeTruthy();
+    expect(dock.getByRole('button', { name: 'More' })).toBeTruthy();
+  });
+
+  it('handles TOC, Read Aloud (active vs idle), and More actions cleanly with HUD dismissal', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    const dispatchSpy = vi.spyOn(eventDispatcher, 'dispatch');
+
+    // 1. Read Aloud when TTS is ALREADY active -> open controls dashboard without stopping playback
+    setupStores({ ttsEnabled: true });
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const dock1 = within(container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+    fireEvent.click(dock1.getByRole('button', { name: 'Read Aloud' }));
+    expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+    expect(useReaderStore.getState().hoveredBookKey).toBeNull();
+    expect(dispatchSpy).toHaveBeenCalledWith('tts-open-dashboard', {
+      bookKey: BOOK_KEY,
+      view: 'controls',
+    });
+    expect(dispatchSpy).not.toHaveBeenCalledWith('tts-stop', expect.anything());
+
+    cleanup();
+    dispatchSpy.mockClear();
+
+    // 2. Read Aloud when TTS is idle -> dismiss HUD and dispatch tts-speak
+    setupStores({ ttsEnabled: false });
+    const r2 = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const dock2 = within(r2.container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+    fireEvent.click(dock2.getByRole('button', { name: 'Read Aloud' }));
+    expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+    expect(dispatchSpy).toHaveBeenCalledWith('tts-speak', { bookKey: BOOK_KEY });
+
+    cleanup();
+    dispatchSpy.mockClear();
+
+    // 3. TOC -> dismiss HUD, set sideBarTab to 'toc', open sidebar
+    setupStores({ viewSettingsOverrides: { sideBarTab: 'annotations' } });
+    const r3 = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const dock3 = within(r3.container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+    fireEvent.click(dock3.getByRole('button', { name: 'Table of Contents' }));
+    expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+    expect(useSidebarStore.getState().isSideBarVisible).toBe(true);
+    expect(useSidebarStore.getState().sideBarBookKey).toBe(BOOK_KEY);
+    expect(useBookDataStore.getState().getConfig(BOOK_KEY)?.viewSettings?.sideBarTab).toBe('toc');
+
+    cleanup();
+
+    // 4. More -> dismiss HUD and open SettingsDialog
+    setupStores();
+    const r4 = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const dock4 = within(r4.container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+    fireEvent.click(dock4.getByRole('button', { name: 'More' }));
+    expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+    expect(useSettingsStore.getState().setSettingsDialogBookKey).toHaveBeenCalledWith(BOOK_KEY);
+    expect(useSettingsStore.getState().setSettingsDialogOpen).toHaveBeenCalledWith(true);
+
+    dispatchSpy.mockRestore();
+  });
+
+  it('toggles mutually exclusive popovers and updates Typography (font) controls cleanly', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    const { view } = setupStores({
+      viewSettingsOverrides: {
+        defaultFontSize: 18,
+        lineHeight: 1.85,
+        paragraphMargin: 0.85,
+        compactMarginLeftPx: 64,
+        compactMarginRightPx: 64,
+        marginLeftPx: 64,
+        marginRightPx: 64,
+        gapPercent: 10,
+        columnGapPx: 72,
+        maxColumnCount: 2,
+        scrolled: false,
+        pageTurnStyle: 'curl',
+        clickTurnZone: 'wide',
+      },
+    });
+
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const dock = within(container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+
+    // Open Typography popover
+    fireEvent.click(dock.getByRole('button', { name: 'Typography' }));
+    expect(useReaderStore.getState().bottomBarTab).toBe('font');
+    const fontPopoverEl = container.querySelector(
+      '[data-voice-footer-popover="font"]',
+    ) as HTMLElement;
+    expect(fontPopoverEl).not.toBeNull();
+    const fontPopover = within(fontPopoverEl);
+
+    // Font size A- / A+ / slider + live readout
+    expect(fontPopover.getByText('18px')).toBeTruthy();
+    fireEvent.click(fontPopover.getByRole('button', { name: 'Decrease Font Size' }));
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.defaultFontSize).toBe(17);
+    fireEvent.click(fontPopover.getByRole('button', { name: 'Increase Font Size' }));
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.defaultFontSize).toBe(18);
+    fireEvent.change(fontPopover.getByRole('slider', { name: 'Font Size' }), {
+      target: { value: '22' },
+    });
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.defaultFontSize).toBe(22);
+    expect(fontPopover.getByText('22px')).toBeTruthy();
+    expect(view.renderer.setStyles).toHaveBeenCalled();
+
+    // CJK Font chips: Serif (Songti SC), Sans-serif (Heiti SC), Book Default
+    fireEvent.click(fontPopover.getByRole('button', { name: 'Songti SC' }));
+    let vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    expect(vs.overrideFont).toBe(true);
+    expect(vs.defaultCJKFont).toBe('Songti SC');
+    expect(vs.defaultFont).toBe('Serif');
+    expect(vs.serifFont).toBe('Songti SC');
+
+    fireEvent.click(fontPopover.getByRole('button', { name: 'Heiti SC' }));
+    vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    expect(vs.overrideFont).toBe(true);
+    expect(vs.defaultCJKFont).toBe('Heiti SC');
+    expect(vs.defaultFont).toBe('Sans-serif');
+    expect(vs.sansSerifFont).toBe('Heiti SC');
+
+    fireEvent.click(fontPopover.getByRole('button', { name: 'Book Default' }));
+    vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    expect(vs.overrideFont).toBe(false);
+
+    // Line spacing presets & slider
+    fireEvent.click(fontPopover.getByRole('button', { name: '2.1' }));
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.lineHeight).toBe(2.1);
+    fireEvent.change(fontPopover.getByRole('slider', { name: 'Line Spacing' }), {
+      target: { value: '1.65' },
+    });
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.lineHeight).toBe(1.65);
+
+    // Outer margin presets & slider update BOTH compact and full horizontal margins + gapPercent
+    fireEvent.click(fontPopover.getByRole('button', { name: 'Compact' }));
+    vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    expect(vs.compactMarginLeftPx).toBe(32);
+    expect(vs.compactMarginRightPx).toBe(32);
+    expect(vs.marginLeftPx).toBe(32);
+    expect(vs.marginRightPx).toBe(32);
+    expect(vs.gapPercent).toBe(6);
+
+    fireEvent.change(fontPopover.getByRole('slider', { name: 'Outer Margin' }), {
+      target: { value: '88' },
+    });
+    vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    expect(vs.compactMarginLeftPx).toBe(88);
+    expect(vs.compactMarginRightPx).toBe(88);
+    expect(vs.marginLeftPx).toBe(88);
+    expect(vs.marginRightPx).toBe(88);
+    expect(vs.gapPercent).toBe(14);
+
+    // Dual-column gutter slider updates columnGapPx
+    fireEvent.change(fontPopover.getByRole('slider', { name: 'Column Spacing' }), {
+      target: { value: '96' },
+    });
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.columnGapPx).toBe(96);
+
+    // Paragraph spacing slider updates paragraphMargin
+    fireEvent.change(fontPopover.getByRole('slider', { name: 'Paragraph Spacing' }), {
+      target: { value: '1.2' },
+    });
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.paragraphMargin).toBe(1.2);
+
+    // Restore Default Typography restores getVoiceDefaultViewSettings typography/margins
+    // without clobbering pageTurnStyle / clickTurnZone
+    fireEvent.click(fontPopover.getByRole('button', { name: 'Restore Default Typography' }));
+    vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    const defaults = getVoiceDefaultViewSettings();
+    expect(vs.defaultFontSize).toBe(defaults.defaultFontSize);
+    expect(vs.defaultCJKFont).toBe(defaults.defaultCJKFont);
+    expect(vs.overrideFont).toBe(true);
+    expect(vs.lineHeight).toBe(defaults.lineHeight);
+    expect(vs.compactMarginLeftPx).toBe(defaults.compactMarginLeftPx);
+    expect(vs.marginLeftPx).toBe(defaults.marginLeftPx);
+    expect(vs.columnGapPx).toBe(defaults.columnGapPx);
+    expect(vs.paragraphMargin).toBe(defaults.paragraphMargin);
+    expect(vs.pageTurnStyle).toBe('curl');
+    expect(vs.clickTurnZone).toBe('wide');
+
+    // More Font Settings dismisses HUD and opens SettingsDialog on 'Font'
+    fireEvent.click(fontPopover.getByRole('button', { name: 'More Font Settings' }));
+    expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+    expect(useSettingsStore.getState().setRequestedPanel).toHaveBeenCalledWith('Font');
+    expect(useSettingsStore.getState().setSettingsDialogBookKey).toHaveBeenCalledWith(BOOK_KEY);
+    expect(useSettingsStore.getState().setSettingsDialogOpen).toHaveBeenCalledWith(true);
+  });
+
+  it('hides Dual-Column Gutter slider in Single Column or Vertical Scroll mode', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    setupStores({ viewSettingsOverrides: { maxColumnCount: 1, scrolled: false } });
+    useReaderStore.getState().setBottomBarTab('font');
+
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const fontPopover = within(
+      container.querySelector('[data-voice-footer-popover="font"]') as HTMLElement,
+    );
+    expect(fontPopover.queryByRole('slider', { name: 'Column Spacing' })).toBeNull();
+  });
+
+  it('updates theme mode and built-in/custom theme swatches in Theme popover and stays immune to mouseLeave when HUD is locked', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    const customTheme: CustomTheme = {
+      name: 'custom-sage',
+      label: 'Sage',
+      colors: {
+        light: { bg: '#eef3ec', fg: '#1e2b20', primary: '#2f6f44' },
+        dark: { bg: '#162018', fg: '#d4e2d6', primary: '#63b57d' },
+      },
+    };
+    setupStores();
+    useSettingsStore.setState((prev) => ({
+      settings: {
+        ...prev.settings,
+        globalReadSettings: {
+          ...prev.settings.globalReadSettings,
+          customThemes: [customTheme],
+        },
+      },
+    }));
+
+    const setThemeModeSpy = vi.spyOn(useThemeStore.getState(), 'setThemeMode');
+    const setThemeColorSpy = vi.spyOn(useThemeStore.getState(), 'setThemeColor');
+
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const dock = within(container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+
+    // Open Typography, then switch to Theme (mutually exclusive)
+    fireEvent.click(dock.getByRole('button', { name: 'Typography' }));
+    expect(container.querySelector('[data-voice-footer-popover="font"]')).not.toBeNull();
+    fireEvent.click(dock.getByRole('button', { name: 'Theme' }));
+    expect(container.querySelector('[data-voice-footer-popover="font"]')).toBeNull();
+
+    const themePopoverEl = container.querySelector(
+      '[data-voice-footer-popover="theme"]',
+    ) as HTMLElement;
+    expect(themePopoverEl).not.toBeNull();
+    const themePopover = within(themePopoverEl);
+
+    fireEvent.click(themePopover.getByRole('radio', { name: 'Dark' }));
+    expect(setThemeModeSpy).toHaveBeenCalledWith('dark');
+    fireEvent.click(themePopover.getByRole('radio', { name: 'Auto' }));
+    expect(setThemeModeSpy).toHaveBeenCalledWith('auto');
+    fireEvent.click(themePopover.getByRole('radio', { name: 'Light' }));
+    expect(setThemeModeSpy).toHaveBeenCalledWith('light');
+
+    const paperRadio = themePopover.getByRole('radio', { name: 'Paper' });
+    expect(paperRadio.getAttribute('aria-checked')).toBe('true');
+
+    fireEvent.click(themePopover.getByRole('radio', { name: 'Sepia' }));
+    expect(setThemeColorSpy).toHaveBeenCalledWith('sepia');
+
+    const customRadio = themePopover.getByRole('radio', { name: 'Sage' });
+    fireEvent.click(customRadio);
+    expect(setThemeColorSpy).toHaveBeenCalledWith('custom-sage');
+
+    // HUD lock immunity to mouseLeave on footerBar & hover strip
+    const footerEl = screen.getByRole('contentinfo', { name: 'Footer Bar' });
+    const strip = container.querySelector('div[role="none"]') as HTMLElement;
+    fireEvent.mouseLeave(footerEl);
+    fireEvent.mouseLeave(strip, { clientX: 100, clientY: 100 });
+    expect(useReaderStore.getState().hudLockedBookKey).toBe(BOOK_KEY);
+    expect(useReaderStore.getState().hoveredBookKey).toBe(BOOK_KEY);
+
+    // Clicking active Theme button again closes the popover
+    fireEvent.click(dock.getByRole('button', { name: 'Theme' }));
+    expect(container.querySelector('[data-voice-footer-popover="theme"]')).toBeNull();
+
+    setThemeModeSpy.mockRestore();
+    setThemeColorSpy.mockRestore();
+  });
+
+  it('updates reading layout, animation style, and click zones in Page Turn popover with renderer/turn sync', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    const { view } = setupStores({
+      viewSettingsOverrides: {
+        scrolled: false,
+        maxColumnCount: 2,
+        maxInlineSize: 640,
+        animated: true,
+        pageTurnStyle: 'slide',
+        disableClick: false,
+        clickTurnZone: 'edge',
+      },
+    });
+    const applyTurnSpy = vi.spyOn(capturedTurn, 'applyPageTurnAttributes');
+
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const dock = within(container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+
+    fireEvent.click(dock.getByRole('button', { name: 'Page Turn' }));
+    const popoverEl = container.querySelector(
+      '[data-voice-footer-popover="pageTurn"]',
+    ) as HTMLElement;
+    expect(popoverEl).not.toBeNull();
+    const pageTurnPopover = within(popoverEl);
+
+    // Switch to Single Column
+    fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Single Column' }));
+    let vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    expect(vs.scrolled).toBe(false);
+    expect(vs.maxColumnCount).toBe(1);
+    expect(view.renderer.setAttribute).toHaveBeenCalledWith('flow', 'paginated');
+    expect(view.renderer.setAttribute).toHaveBeenCalledWith('max-column-count', '1');
+    expect(view.renderer.setAttribute).toHaveBeenCalledWith('max-inline-size', '640px');
+    expect(view.renderer.setStyles).toHaveBeenCalled();
+    expect(applyTurnSpy).toHaveBeenCalled();
+
+    // Animation style chips while paginated
+    fireEvent.click(pageTurnPopover.getByRole('button', { name: 'Page Curl' }));
+    vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    expect(vs.pageTurnStyle).toBe('curl');
+    expect(applyTurnSpy).toHaveBeenCalled();
+
+    fireEvent.click(pageTurnPopover.getByRole('button', { name: 'Page Flip' }));
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.pageTurnStyle).toBe('flip');
+
+    fireEvent.click(pageTurnPopover.getByRole('button', { name: 'Push' }));
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.pageTurnStyle).toBe('push');
+
+    // Toggle Page Turn Animation off
+    const animSwitch = pageTurnPopover.getByRole('switch', { name: 'Page Turn Animation' });
+    fireEvent.click(animSwitch);
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.animated).toBe(false);
+    expect(view.renderer.toggleAttribute).toHaveBeenCalledWith('animated', false);
+    expect(applyTurnSpy).toHaveBeenCalled();
+
+    // Switch to Vertical Scroll -> hides Page Turn Animation section
+    fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Vertical Scroll' }));
+    vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    expect(vs.scrolled).toBe(true);
+    expect(view.renderer.setAttribute).toHaveBeenCalledWith('flow', 'scrolled');
+    expect(pageTurnPopover.queryByRole('switch', { name: 'Page Turn Animation' })).toBeNull();
+
+    // Switch back to Two Columns -> restores paginated 2-column & animation controls
+    fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Two Columns' }));
+    vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    expect(vs.scrolled).toBe(false);
+    expect(vs.maxColumnCount).toBe(2);
+    expect(view.renderer.setAttribute).toHaveBeenCalledWith('flow', 'paginated');
+    expect(view.renderer.setAttribute).toHaveBeenCalledWith('max-column-count', '2');
+    expect(pageTurnPopover.getByRole('switch', { name: 'Page Turn Animation' })).toBeTruthy();
+
+    // Click-to-Turn Zone options
+    fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Menu Only' }));
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.disableClick).toBe(true);
+
+    fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Wide Area' }));
+    vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    expect(vs.disableClick).toBe(false);
+    expect(vs.clickTurnZone).toBe('wide');
+
+    fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Edge Only' }));
+    vs = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+    expect(vs.disableClick).toBe(false);
+    expect(vs.clickTurnZone).toBe('edge');
+
+    applyTurnSpy.mockRestore();
+  });
+
+  it('provides Simplified Chinese translations in zh-CN/translation.json for every new Voice dock and popover label', () => {
+    const zhPath = path.resolve(process.cwd(), 'public/locales/zh-CN/translation.json');
+    const zh = JSON.parse(fs.readFileSync(zhPath, 'utf8')) as Record<string, string>;
+
+    const requiredKeys = [
+      'Table of Contents',
+      'Typography',
+      'Theme',
+      'Page Turn',
+      'Read Aloud',
+      'More',
+      'Previous Section',
+      'Next Section',
+      'Go Back',
+      'Go Forward',
+      'Font Size',
+      'Decrease Font Size',
+      'Increase Font Size',
+      'Fonts',
+      'PingFang SC',
+      'Songti SC',
+      'Kaiti SC',
+      'Yuanti SC',
+      'Heiti SC',
+      'Book Default',
+      'Line Spacing',
+      'Outer Margin',
+      'Compact',
+      'Comfortable',
+      'Wide',
+      'Column Spacing',
+      'Paragraph Spacing',
+      'Restore Default Typography',
+      'More Font Settings',
+      'Theme Mode',
+      'Light',
+      'Dark',
+      'Auto',
+      'Theme Color',
+      'Reading Layout',
+      'Two Columns',
+      'Single Column',
+      'Vertical Scroll',
+      'Page Turn Animation',
+      'Slide',
+      'Page Curl',
+      'Page Flip',
+      'Push',
+      'Click-to-Turn Zone',
+      'Edge Only',
+      'Menu Only',
+      'Wide Area',
+      'Click outer edges to turn pages; click the middle to toggle the menu.',
+      'Click anywhere on the page only to toggle the menu.',
+      'Click left or right sides to turn pages; click the center to toggle the menu.',
+    ];
+
+    const missing = requiredKeys.filter((k) => !zh[k] || !zh[k].trim());
+    expect(missing).toEqual([]);
+  });
+});

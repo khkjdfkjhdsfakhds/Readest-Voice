@@ -184,6 +184,10 @@ vi.mock('@/app/reader/components/footerbar/DesktopFooterBar', () => ({
       ),
     ),
 }));
+vi.mock('@/app/reader/components/footerbar/VoiceDesktopFooterBar', async () => {
+  const desktopMod = await import('@/app/reader/components/footerbar/DesktopFooterBar');
+  return { default: desktopMod.default };
+});
 vi.mock('@/app/reader/components/tts/TTSControl', () => ({ default: () => null }));
 vi.mock('@/app/reader/components/rsvp', () => ({ RSVPControl: () => null }));
 
