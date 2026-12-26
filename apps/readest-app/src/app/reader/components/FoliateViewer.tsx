@@ -1041,11 +1041,61 @@ const FoliateViewer: React.FC<{
   const autoscrollAnchor = useMiddleClickAutoscroll(bookKey, viewRef, containerRef);
 
   // Fit Page in vertical scrolling stops at every page (#9247), but not while
-  // something else than the reader's hand moves the strip.
-  const freeScroll = autoScroll.active || !!autoscrollAnchor || !!viewState?.ttsEnabled;
+  // something else than the reader's hand moves the strip. In Voice builds,
+  // hold free-scroll across TTS stop until the next user scroll/turn so turning
+  // Read Aloud off never snaps the page mid-read.
+  const ttsEnabledNow = !!viewState?.ttsEnabled;
+  const prevTtsEnabledRef = useRef(ttsEnabledNow);
+  const heldFreeScrollRef = useRef(false);
+  const activeFreeScrollBase = autoScroll.active || !!autoscrollAnchor || ttsEnabledNow;
   useEffect(() => {
-    viewRef.current?.renderer.toggleAttribute('free-scroll', freeScroll);
-  }, [freeScroll]);
+    const wasTtsEnabled = prevTtsEnabledRef.current;
+    prevTtsEnabledRef.current = ttsEnabledNow;
+
+    if (activeFreeScrollBase) {
+      heldFreeScrollRef.current = false;
+      viewRef.current?.renderer.toggleAttribute('free-scroll', true);
+      return;
+    }
+
+    if (isVoiceAppLocal() && wasTtsEnabled) {
+      heldFreeScrollRef.current = true;
+    }
+
+    if (heldFreeScrollRef.current) {
+      let armed = false;
+      const armTimer = window.setTimeout(() => {
+        armed = true;
+      }, 0);
+      const release = () => {
+        if (!armed || !heldFreeScrollRef.current) return;
+        heldFreeScrollRef.current = false;
+        viewRef.current?.renderer.toggleAttribute('free-scroll', false);
+      };
+      const container = containerRef.current;
+      const view = viewRef.current;
+      window.addEventListener('wheel', release, { capture: true, passive: true });
+      window.addEventListener('pointerdown', release, { capture: true, passive: true });
+      window.addEventListener('keydown', release, { capture: true, passive: true });
+      container?.addEventListener('pointerdown', release, { capture: true, passive: true });
+      view?.addEventListener('wheel', release, { passive: true });
+      eventDispatcher.on('iframe-shortcut-keydown', release);
+      eventDispatcher.on('iframe-single-click', release);
+      return () => {
+        window.clearTimeout(armTimer);
+        window.removeEventListener('wheel', release, true);
+        window.removeEventListener('pointerdown', release, true);
+        window.removeEventListener('keydown', release, true);
+        container?.removeEventListener('pointerdown', release, true);
+        view?.removeEventListener('wheel', release);
+        eventDispatcher.off('iframe-shortcut-keydown', release);
+        eventDispatcher.off('iframe-single-click', release);
+      };
+    }
+
+    viewRef.current?.renderer.toggleAttribute('free-scroll', false);
+    return undefined;
+  }, [activeFreeScrollBase, ttsEnabledNow]);
 
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   // How the page drew that image (its filter and the plate behind its

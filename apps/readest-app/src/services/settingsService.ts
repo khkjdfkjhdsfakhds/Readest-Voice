@@ -120,21 +120,23 @@ export function upgradeVoicePhase3Defaults(
     }
   }
 
-  const rawAnimated = raw?.animated;
-  const rawPageTurnStyle = raw?.pageTurnStyle;
+  const hasSavedAnimated = raw?.animated !== undefined;
+  const hasSavedPageTurnStyle = raw?.pageTurnStyle !== undefined;
+  const effectiveRawAnimated = raw?.animated ?? false;
+  const effectiveRawStyle = raw?.pageTurnStyle ?? 'push';
   if (raw?.disableClick === true) {
-    if (rawAnimated === undefined) {
+    if (!hasSavedAnimated) {
       view.animated = false;
     }
-    if (rawPageTurnStyle === undefined) {
+    if (!hasSavedPageTurnStyle) {
       view.pageTurnStyle = 'push';
     }
-  } else if (
-    (rawAnimated === undefined || rawAnimated === false) &&
-    (rawPageTurnStyle === undefined || rawPageTurnStyle === 'push')
-  ) {
+  } else if (effectiveRawAnimated === false && effectiveRawStyle === 'push') {
     view.animated = true;
     view.pageTurnStyle = 'slide';
+  } else {
+    view.animated = effectiveRawAnimated;
+    view.pageTurnStyle = effectiveRawStyle;
   }
 }
 

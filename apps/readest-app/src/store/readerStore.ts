@@ -41,6 +41,7 @@ import { useLibraryStore } from './libraryStore';
 import { clearBookProgress, getBookProgress, setBookProgress } from './readerProgressStore';
 import { uniqueId } from '@/utils/misc';
 import { getWidePages, type WidePagesOptions } from '@/utils/spread';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 
 export interface ViewState {
   /* Unique key for each book view */
@@ -235,7 +236,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         return {
           hoveredBookKey: key,
           hudLockedBookKey: null,
-          bottomBarTab: '',
+          ...(isVoiceAppLocal() ? { bottomBarTab: '' } : {}),
         };
       }
       const switchingBook = state.hoveredBookKey !== key;
@@ -243,7 +244,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       return {
         hoveredBookKey: key,
         ...(clearingForeignLock ? { hudLockedBookKey: null } : {}),
-        ...(switchingBook ? { bottomBarTab: '' } : {}),
+        ...(switchingBook && isVoiceAppLocal() ? { bottomBarTab: '' } : {}),
       };
     }),
   openLockedHud: (key: string) =>

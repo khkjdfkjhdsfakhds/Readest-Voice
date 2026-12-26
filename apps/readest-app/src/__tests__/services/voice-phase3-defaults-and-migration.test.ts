@@ -597,4 +597,32 @@ describe('Phase 3 horizontal column geometry and zero-edge-clipping audit', () =
       expect(m.sidePaddingRight).toBeGreaterThanOrEqual(12);
     }
   });
+
+  it('P3-3: preserves single-field legacy pageTurnStyle or animated user overrides when migrating settings', async () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+
+    // Only pageTurnStyle: 'curl' saved -> old default animated was false, must stay false + curl
+    const { ctx: curlCtx } = makeContext({
+      version: 1,
+      globalViewSettings: {
+        defaultFontSize: 20,
+        pageTurnStyle: 'curl',
+      },
+    });
+    const curlOnly = await loadSettings(curlCtx);
+    expect(curlOnly.globalViewSettings.pageTurnStyle).toBe('curl');
+    expect(curlOnly.globalViewSettings.animated).toBe(false);
+
+    // Only animated: true saved -> old default pageTurnStyle was 'push', must stay 'push' + true
+    const { ctx: animCtx } = makeContext({
+      version: 1,
+      globalViewSettings: {
+        defaultFontSize: 20,
+        animated: true,
+      },
+    });
+    const animatedOnly = await loadSettings(animCtx);
+    expect(animatedOnly.globalViewSettings.animated).toBe(true);
+    expect(animatedOnly.globalViewSettings.pageTurnStyle).toBe('push');
+  });
 });

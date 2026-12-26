@@ -108,6 +108,7 @@ const useShortcuts = (
 
     if (event instanceof KeyboardEvent) {
       const { key, ctrlKey, altKey, metaKey, shiftKey } = event;
+      if (key === 'Escape' && event.defaultPrevented) return;
 
       if (isNativeActivation(event) && !options.allowInInputs) return;
 
@@ -128,7 +129,12 @@ const useShortcuts = (
         isNoteEditor ? NOTE_EDITOR_ACTIONS : undefined,
       );
       // console.log('Key event handled:', key, handled);
-      if (handled) event.preventDefault();
+      if (handled) {
+        event.preventDefault();
+        if (key === 'Escape') {
+          event.stopImmediatePropagation?.();
+        }
+      }
     } else if (
       event instanceof MessageEvent &&
       event.data &&

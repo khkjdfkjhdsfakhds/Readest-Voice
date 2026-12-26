@@ -308,7 +308,7 @@ describe('VoiceControlDashboard', () => {
 
     // Compact row density in scrollable container fits 9+ rows comfortably with scrollbar clearance.
     const scrollContainer = search.parentElement?.nextElementSibling as HTMLElement;
-    expect(scrollContainer.className).toContain('min-h-0');
+    expect(scrollContainer.className).toContain('min-h-[160px]');
     expect(scrollContainer.className).toContain('flex-1');
     expect(scrollContainer.className).toContain('overflow-y-auto');
     expect(scrollContainer.className).toContain('pe-1.5');
@@ -592,5 +592,19 @@ describe('VoiceControlDashboard', () => {
     expect(props.onSetVoice).not.toHaveBeenCalled();
     expect(props.onClose).toHaveBeenCalledOnce();
     expect(mocks.routerPush).toHaveBeenCalled();
+  });
+
+  it('P2-5: constrains wrapped VoiceServiceTabs height and sets minimum height on VoiceList container', async () => {
+    const props = makeProps({ initialView: 'voices' });
+    render(<VoiceControlDashboard {...props} />);
+    await screen.findAllByText('少女音色');
+
+    const tablist = screen.getByRole('tablist', { name: 'Voice Services' });
+    expect(tablist.parentElement?.className).toContain('max-h-24');
+    expect(tablist.parentElement?.className).toContain('overflow-y-auto');
+
+    const scrollContainer = screen.getByLabelText('Filter voices').parentElement
+      ?.nextElementSibling as HTMLElement;
+    expect(scrollContainer.className).toContain('min-h-[160px]');
   });
 });

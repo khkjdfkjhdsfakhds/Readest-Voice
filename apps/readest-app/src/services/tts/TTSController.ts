@@ -483,9 +483,11 @@ export class TTSController extends EventTarget {
   #pausedAudibleVoice: string | null = null;
   #voiceSwitchSeq = 0;
   #jumpSeq = 0;
+  #selectionJumpSeq = 0;
   #preloadGeneration = 0;
   #activeSwitchInFlight = false;
   #activeSwitchShouldResume = false;
+  #switchSetupPromise: Promise<void> | null = null;
   #committedSwitchRollback: {
     client: TTSClient;
     voiceId: string;
@@ -1792,9 +1794,22 @@ export class TTSController extends EventTarget {
     play = true,
   ): Promise<'ok' | 'cancelled' | 'no-text' | 'init-failed'> {
     const seq = ++this.#jumpSeq;
+    this.#selectionJumpSeq++;
     this.#lastError = null;
     if (play) this.#syncSilentAudio();
-    await this.#stopInternal(false, false, true);
+    if (this.#switchSetupPromise) {
+      // Let an in-flight voice switch finish swapping client/lock before we
+      // stop and jump so a local selection never falls back to a prior cloud engine.
+      this.#currentSpeakAbortController?.abort();
+      await this.#switchSetupPromise.catch(() => {});
+      if (seq !== this.#jumpSeq || this.#terminated) return 'cancelled';
+    }
+    if (this.#failedSwitch?.localOnlyServiceId && !this.#pendingSwitch) {
+      this.state = 'stop-paused';
+      this.#syncAudioKeepAlive();
+      return 'init-failed';
+    }
+    await this.#stopInternal(false, false, true, true);
     if (seq !== this.#jumpSeq || this.#terminated) return 'cancelled';
 
     const targetSection =
@@ -1811,7 +1826,7 @@ export class TTSController extends EventTarget {
     ) {
       let ok = false;
       try {
-        ok = await this.#initTTSForSection(targetSection);
+        ok = await this.#initTTSForSection(targetSection, seq);
       } catch {
         ok = false;
       }
@@ -1849,11 +1864,14 @@ export class TTSController extends EventTarget {
     return 'ok';
   }
 
-  async #initTTSForSection(sectionIndex: number): Promise<boolean> {
+  async #initTTSForSection(sectionIndex: number, expectedJumpSeq?: number): Promise<boolean> {
     const sections = this.view.book.sections;
     if (!sections || sectionIndex < 0 || sectionIndex >= sections.length) {
       return false;
     }
+
+    const isStale = () =>
+      this.#terminated || (expectedJumpSeq !== undefined && expectedJumpSeq !== this.#jumpSeq);
 
     // Captured before #ttsSectionIndex is reassigned below, so the narration
     // retry at the end of this method still knows which way playback is going.
@@ -1886,6 +1904,7 @@ export class TTSController extends EventTarget {
     const currentSection = this.#getPrimaryContent();
     if (currentSection?.index !== sectionIndex) {
       await this.onSectionChange?.(sectionIndex);
+      if (isStale() || this.#ttsSectionIndex !== sectionIndex) return false;
     }
 
     // Prefer a live rendered document for the section, re-queried AFTER the
@@ -1903,20 +1922,16 @@ export class TTSController extends EventTarget {
       live?.querySelector('.textLayer') &&
       !live.querySelector('.textLayer .endOfContent');
     const doc = (undrawn ? undefined : live) ?? (await this.#createSectionDoc(section));
+    if (isStale() || this.#ttsSectionIndex !== sectionIndex) return false;
     this.#setPDFTextLang(doc);
-    // A newer load has moved on: keep its text.
-    if (this.#ttsSectionIndex !== sectionIndex) return true;
-
-    // The section changed (or is initializing): any previous timeline maps a
-    // dead document.
-    this.#sectionTimeline = null;
-    this.#timelineSectionIndex = -1;
-    this.#currentSentenceIndex = -1;
-    if (this.#ttsDoc !== doc) this.#ttsDocSheet++;
-    this.#ttsDoc = doc;
 
     const existing = this.#getTts();
     if (existing && existing.doc === doc) {
+      this.#sectionTimeline = null;
+      this.#timelineSectionIndex = -1;
+      this.#currentSentenceIndex = -1;
+      if (this.#ttsDoc !== doc) this.#ttsDocSheet++;
+      this.#ttsDoc = doc;
       this.#tts = existing;
       this.view.tts = existing;
       this.#ttsTextSectionIndex = sectionIndex;
@@ -1925,7 +1940,13 @@ export class TTSController extends EventTarget {
 
     if (this.narrationActive) {
       const narration = await this.#loadNarrationSection(this.view, sectionIndex, doc);
+      if (isStale() || this.#ttsSectionIndex !== sectionIndex) return false;
       if (narration) {
+        this.#sectionTimeline = null;
+        this.#timelineSectionIndex = -1;
+        this.#currentSentenceIndex = -1;
+        if (this.#ttsDoc !== doc) this.#ttsDocSheet++;
+        this.#ttsDoc = doc;
         this.#mediaOverlaySection = narration;
         this.ttsMediaOverlayClient.setSection(narration);
         this.#ttsGranularity = 'sentence';
@@ -1940,12 +1961,23 @@ export class TTSController extends EventTarget {
       // unnarrated and keep looking; the scan above moves monotonically toward
       // the spine edge, so this terminates.
       console.warn(`[TTS] no usable narration in section ${sectionIndex}`);
-      return await this.#initTTSForSection(sectionIndex + direction);
+      return await this.#initTTSForSection(sectionIndex + direction, expectedJumpSeq);
     }
 
+    const [{ TTS }, { textWalker }] = await Promise.all([
+      import('foliate-js/tts.js'),
+      import('foliate-js/text-walker.js'),
+    ]);
+    if (isStale() || this.#ttsSectionIndex !== sectionIndex) return false;
+
+    // The section changed (or is initializing): any previous timeline maps a
+    // dead document.
+    this.#sectionTimeline = null;
+    this.#timelineSectionIndex = -1;
+    this.#currentSentenceIndex = -1;
+    if (this.#ttsDoc !== doc) this.#ttsDocSheet++;
+    this.#ttsDoc = doc;
     this.#mediaOverlaySection = null;
-    const { TTS } = await import('foliate-js/tts.js');
-    const { textWalker } = await import('foliate-js/text-walker.js');
     let granularity: TTSGranularity = this.view.language.isCJK ? 'sentence' : 'word';
     const supportedGranularities = this.ttsClient.getGranularities();
     if (!supportedGranularities.includes(granularity)) {
@@ -4013,9 +4045,16 @@ export class TTSController extends EventTarget {
     return this.#stopInternal(handover, false, false);
   }
 
-  async #stopInternal(handover = false, forVoiceSwitch = false, preserveJumpSeq = false) {
+  async #stopInternal(
+    handover = false,
+    forVoiceSwitch = false,
+    preserveJumpSeq = false,
+    preservePendingTarget = false,
+  ) {
     this.#awaitingAudioSince = null;
     let needsRollback = false;
+    const keepPendingTarget =
+      !handover && !forVoiceSwitch && preservePendingTarget && this.#pendingSwitch !== null;
     // A handover (the next paragraph starting) keeps them: they are its audio.
     if (!handover) {
       if (!preserveJumpSeq) this.#jumpSeq++;
@@ -4023,7 +4062,7 @@ export class TTSController extends EventTarget {
       this.#currentParagraphMarkNames = [];
       this.#currentParagraphAudibleIndex = -1;
       this.#pausedAudibleVoice = null;
-      if (!forVoiceSwitch) {
+      if (!forVoiceSwitch && !keepPendingTarget) {
         this.#voiceSwitchSeq++;
         needsRollback =
           this.#committedSwitchRollback !== null &&
@@ -4055,6 +4094,15 @@ export class TTSController extends EventTarget {
         (e) => this.error(e),
       );
       this.#currentSpeakPromise = null;
+    }
+    if (keepPendingTarget && this.#pendingSwitch) {
+      this.#applyLocalOnlyLock(this.#pendingSwitch.localOnlyServiceId);
+      if (this.ttsClient.setPendingTargetVoice && !this.#pendingSwitch.isNarration) {
+        this.ttsClient.setPendingTargetVoice({
+          voiceId: this.#pendingSwitch.voiceId,
+          lang: this.#pendingSwitch.lang,
+        });
+      }
     }
     if (needsRollback) {
       await this.#rollbackPendingSwitch();
@@ -4387,6 +4435,7 @@ export class TTSController extends EventTarget {
     options?: { resume?: boolean },
   ): Promise<boolean> {
     this.#jumpSeq++;
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
     const seq = ++this.#voiceSwitchSeq;
     const willResume = this.#activeSwitchInFlight
       ? this.#activeSwitchShouldResume || this.state === 'playing' || !!options?.resume
@@ -4416,16 +4465,35 @@ export class TTSController extends EventTarget {
       this.unblockSilentAudio();
     }
 
-    await this.#stopInternal(false, true);
-    if (seq !== this.#voiceSwitchSeq || this.#terminated) {
+    let applied = false;
+    const setupPromise = (async () => {
+      await this.#stopInternal(false, true);
+      if (seq !== this.#voiceSwitchSeq || this.#terminated) {
+        return;
+      }
+      applied = await this.#applyVoiceTarget(voiceId, lang, {
+        seq,
+        deferPersist: willResume,
+      });
+    })();
+    this.#switchSetupPromise = setupPromise;
+    try {
+      await setupPromise;
+    } finally {
+      if (this.#switchSetupPromise === setupPromise) {
+        this.#switchSetupPromise = null;
+      }
+    }
+    if (!applied || seq !== this.#voiceSwitchSeq || this.#terminated) {
+      if (seq === this.#voiceSwitchSeq && this.#activeSwitchInFlight) {
+        this.#activeSwitchInFlight = false;
+        this.#activeSwitchShouldResume = false;
+      }
       return false;
     }
-
-    const applied = await this.#applyVoiceTarget(voiceId, lang, {
-      seq,
-      deferPersist: willResume,
-    });
-    if (!applied || seq !== this.#voiceSwitchSeq || this.#terminated) {
+    if (this.#selectionJumpSeq !== startSelectionJumpSeq) {
+      this.#activeSwitchInFlight = false;
+      this.#activeSwitchShouldResume = false;
       return false;
     }
 

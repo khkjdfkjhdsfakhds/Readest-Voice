@@ -799,4 +799,102 @@ describe('Three-state voice model (selectedVoice / pendingVoice / audibleVoice) 
       0,
     );
   });
+
+  it('P2-3: discards late async section-A narration init after a newer jump to section B has already completed', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    let resolveNarrationA!: (val: string) => void;
+    const doc0 = parseDoc('<p id="p0">第零章起点。</p>', 'zh-CN');
+    const doc1 = parseDoc('<p id="p1">第一章旧旁白。</p>', 'zh-CN');
+    const doc2 = parseDoc('<p id="p2">第二章新句子。</p>', 'zh-CN');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const view = {
+      book: {
+        sections: [
+          {
+            id: 'sec-0',
+            mediaOverlay: { href: 'OEBPS/ch0.smil' },
+            createDocument: vi.fn(async () => doc0),
+          },
+          {
+            id: 'sec-1',
+            mediaOverlay: { href: 'OEBPS/ch1.smil' },
+            createDocument: vi.fn(async () => doc1),
+          },
+          {
+            id: 'sec-2',
+            mediaOverlay: { href: 'OEBPS/ch2.smil' },
+            createDocument: vi.fn(async () => doc2),
+          },
+        ],
+        getSize: vi.fn(() => 1024),
+        resolveHref: vi.fn((href: string) => href),
+        loadBlob: vi.fn(async () => new Blob([new Uint8Array(64)], { type: 'audio/mpeg' })),
+        loadText: vi.fn((href: string) => {
+          if (href === 'OEBPS/ch0.smil') {
+            return Promise.resolve(
+              '<smil xmlns="http://www.w3.org/ns/SMIL"><body><par id="par0"><text src="#p0"/><audio src="audio0.mp3" clipBegin="0s" clipEnd="2s"/></par></body></smil>',
+            );
+          }
+          if (href === 'OEBPS/ch2.smil') {
+            return Promise.resolve(
+              '<smil xmlns="http://www.w3.org/ns/SMIL"><body><par id="par2"><text src="#p2"/><audio src="audio2.mp3" clipBegin="0s" clipEnd="2s"/></par></body></smil>',
+            );
+          }
+          return new Promise<string>((resolve) => {
+            resolveNarrationA = resolve;
+          });
+        }),
+      },
+      renderer: {
+        getContents: () => [
+          { doc: doc0, index: 0, overlayer: { add: vi.fn(), remove: vi.fn() } },
+          { doc: doc1, index: 1, overlayer: { add: vi.fn(), remove: vi.fn() } },
+          { doc: doc2, index: 2, overlayer: { add: vi.fn(), remove: vi.fn() } },
+        ],
+        primaryIndex: 0,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.useNarration = true;
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+
+    // Jump to narrated section 1 (suspends awaiting ch1 SMIL load)
+    const r1 = doc1.createRange();
+    r1.selectNodeContents(doc1.getElementById('p1')!.firstChild!);
+    const jumpA = controller.jumpToRange(r1, 1, false);
+    await flush(5);
+
+    // Rapidly jump to narrated section 2, which settles immediately
+    const r2 = doc2.createRange();
+    r2.selectNodeContents(doc2.getElementById('p2')!.firstChild!);
+    const jumpBStatus = await controller.jumpToRange(r2, 2, false);
+    expect(jumpBStatus).toBe('ok');
+    const viewTtsAfterB = view.tts;
+
+    // Now resolve late section-1 narration load -> MUST NOT overwrite section 2!
+    resolveNarrationA(
+      '<smil xmlns="http://www.w3.org/ns/SMIL"><body><par id="par1"><text src="#p1"/><audio src="audio1.mp3" clipBegin="0s" clipEnd="2s"/></par></body></smil>',
+    );
+    const jumpAStatus = await jumpA;
+    await flush();
+
+    expect(jumpAStatus).toBe('cancelled');
+    expect(view.tts).toBe(viewTtsAfterB);
+    expect(view.tts?.doc).toBe(doc2);
+  });
 });

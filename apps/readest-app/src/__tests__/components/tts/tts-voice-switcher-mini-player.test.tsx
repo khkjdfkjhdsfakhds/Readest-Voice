@@ -526,4 +526,18 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
     rerender(<TTSMiniPlayer {...makeProps()} />);
     expect(screen.getByRole('status').style.bottom).toBe('52px');
   });
+
+  test('P3-2: marks hidden Voice mini-player inert when a dock popover hides it', () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    readerState.hoveredBookKey = 'b1';
+    readerState.bottomBarTab = '';
+
+    const { rerender } = render(<TTSMiniPlayer {...makeProps({ visible: true })} />);
+    const status = screen.getByRole('status') as HTMLElement;
+    expect(status.inert).toBe(false);
+
+    readerState.bottomBarTab = 'font';
+    rerender(<TTSMiniPlayer {...makeProps({ visible: true })} />);
+    expect(status.inert).toBe(true);
+  });
 });

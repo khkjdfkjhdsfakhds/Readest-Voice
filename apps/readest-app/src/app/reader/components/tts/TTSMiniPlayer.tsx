@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { useEffect, useLayoutEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   MdAlarm,
   MdClose,
@@ -342,11 +342,22 @@ const TTSMiniPlayer = ({
   const timeTextSize = (rem: number) =>
     timeTextScale < 1 ? { fontSize: `${rem * timeTextScale}rem` } : undefined;
   const isHudProtected = !!hudLockedBookKey || (!!bottomBarTab && !!hoveredBookKey);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (effectiveVisible) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (active && containerRef.current?.contains(active)) {
+      active.blur();
+    }
+  }, [effectiveVisible]);
 
   return (
     <div
+      ref={containerRef}
       role='status'
       aria-label={`${_('Reading aloud')}: ${book?.title ?? ''}`}
+      inert={!effectiveVisible}
       className={clsx(
         // The Paragraph Mode overlay covers the window, sidebar included, and
         // centers its paragraph and bar there (#4474); center the card on the

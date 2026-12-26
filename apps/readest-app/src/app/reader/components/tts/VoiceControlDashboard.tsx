@@ -893,15 +893,17 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
 
             {renderErrorAlert()}
 
-            {/* Spacious Picker Body: Wrapped Service Tabs + Compact Search + Scrollable VoiceList */}
+            {/* Spacious Picker Body: Wrapped Service Tabs (height-capped) + Compact Search + Scrollable VoiceList */}
             <div className='flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden px-4 py-1.5'>
-              <VoiceServiceTabs
-                groups={offeredGroups}
-                activeSection={activeSection}
-                onSelectSection={setVoiceSection}
-                scrollable={false}
-                compact
-              />
+              <div className='max-h-24 shrink-0 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden'>
+                <VoiceServiceTabs
+                  groups={offeredGroups}
+                  activeSection={activeSection}
+                  onSelectSection={setVoiceSection}
+                  scrollable={false}
+                  compact
+                />
+              </div>
               <div className='eink-bordered bg-base-200/60 focus-within:ring-base-content/15 flex h-8 shrink-0 items-center rounded-lg focus-within:ring-2'>
                 <MdSearch className='text-base-content/50 ms-2.5 h-4 w-4 shrink-0' />
                 <input
@@ -936,7 +938,7 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
                   </button>
                 )}
               </div>
-              <div className='min-h-0 flex-1 overflow-y-auto pe-1.5'>
+              <div className='min-h-[160px] flex-1 overflow-y-auto pe-1.5'>
                 <VoiceList
                   compact
                   groups={shownGroups}

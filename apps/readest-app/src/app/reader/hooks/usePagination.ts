@@ -579,7 +579,7 @@ export const usePagination = (
         clientY,
         viewRect,
         view: viewRef.current,
-        viewSettings,
+        viewSettings: isVoiceMode ? viewSettings : { ...viewSettings, clickTurnZone: 'wide' },
         isFixedLayout: !!bookData.isFixedLayout,
         hoveredBookKey: activeHoveredBookKey,
         hudLockedBookKey: activeHudLockedBookKey,

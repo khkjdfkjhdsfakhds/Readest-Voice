@@ -1,7 +1,7 @@
 # Phase 3 Specification: WeRead-Aligned Reading UX, Click-Locked Desktop Controls & Separated Voice Picker
 
-**Status:** ready-for-agent  
-**Target Branch:** `feat/readest-voice-phase3-weread-ux` (integrating onto `feat/readest-voice-fast-tts`)  
+**Status:** ready-for-agent
+**Target Branch:** `feat/readest-voice-phase3-weread-ux` (integrating onto `feat/readest-voice-fast-tts`)
 **Audited By:** Codex Round 0 (`gpt-6.2-sol`, `--mode subscription`) — all 12 P0/P1/P2 architectural findings incorporated below.
 
 ## Problem Statement

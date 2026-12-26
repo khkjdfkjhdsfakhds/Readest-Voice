@@ -133,6 +133,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const resumePageFollowRef = useRef<() => void>(() => {});
   const previousSectionLabelRef = useRef<string | undefined>(undefined);
   const ttsControllerRef = useRef<TTSController | null>(null);
+  const initializingControllerRef = useRef<TTSController | null>(null);
   const isStartingTTSRef = useRef(false);
   const pendingSelectionSpeakRef = useRef<{
     range: Range;
@@ -437,7 +438,11 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         const controller = ttsControllerRef.current;
         const bookHash = getBookHashFromKey(bookKey);
         const session = ttsSessionManager.getSessionByHash(bookHash);
-        if (session?.controller === controller && !controller.terminated) {
+        const stillInitializing = initializingControllerRef.current === controller;
+        if (stillInitializing) {
+          initializingControllerRef.current = null;
+        }
+        if (!stillInitializing && session?.controller === controller && !controller.terminated) {
           // Ownership transfers to the manager: the session keeps playing
           // headless (route unmount, deep-link book switch, split-view pane
           // close all funnel through this cleanup).
@@ -469,6 +474,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         return;
       }
       ttsControllerRef.current = null;
+      initializingControllerRef.current = null;
       startGenerationRef.current++;
       pendingSelectionSpeakRef.current = null;
       voiceSwitchSeqRef.current++;
@@ -1403,6 +1409,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       // must never block or skip these resets if it hangs or throws, which was
       // observed with iOS system TTS (Edge TTS was unaffected). See #4676.
       ttsControllerRef.current = null;
+      initializingControllerRef.current = null;
       // Cancels a start still initializing, and lets the next one through.
       startGenerationRef.current++;
       pendingSelectionSpeakRef.current = null;
@@ -1588,6 +1595,16 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         ttsController.bookKey = bookKey;
         ttsController.pairedAudiobook = bookData.config?.audiobook;
         const { book } = bookData;
+        const cancelAbandonedInit = () => {
+          if (initializingControllerRef.current === ttsController) {
+            initializingControllerRef.current = null;
+          }
+          if (ttsControllerRef.current === ttsController) {
+            ttsControllerRef.current = null;
+          }
+          void ttsSessionManager.stopController(getBookHashFromKey(bookKey), ttsController, 'user');
+        };
+        initializingControllerRef.current = ttsController;
         ttsController.loadOverlayRecording = () =>
           loadOverlayRecording(appService, book, view.book, bookData.config?.audiobook);
         ttsControllerRef.current = ttsController;
@@ -1619,15 +1636,15 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         // own narration or a synthesized voice.
         ttsController.useNarration = viewSettings.ttsUseNarration ?? true;
         await ttsController.init();
-        // Turned off while the engines initialized: never touch the view a
-        // newer session may own.
+        // Turned off while the engines initialized: never touch the view or
+        // leave a headless session behind.
         if (startGenerationRef.current !== generation) {
-          void ttsController.shutdown();
+          cancelAbandonedInit();
           return;
         }
         await ttsController.initViewTTS(ttsFromIndex);
         if (startGenerationRef.current !== generation) {
-          void ttsController.shutdown();
+          cancelAbandonedInit();
           return;
         }
         const speechSection = view.renderer.getContents().find((x) => x.index === ttsFromIndex);
@@ -1661,7 +1678,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           setTtsLang(initialLang);
           await ttsController.setLang(initialLang);
           if (startGenerationRef.current !== generation) {
-            void ttsController.shutdown();
+            cancelAbandonedInit();
             return;
           }
           const latestSelection = takePendingSelectionSpeak(generation);
@@ -1677,6 +1694,9 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           setTtsClientsInitialized(true);
           syncClientCapabilities();
           setTTSEnabled(bookKey, true);
+          if (initializingControllerRef.current === ttsController) {
+            initializingControllerRef.current = null;
+          }
           const startsPaused = !!pausedStartRef.current;
           pausedStartRef.current = null;
           if (startGenerationRef.current === generation) {
@@ -1740,9 +1760,15 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           setTtsClientsInitialized(true);
           syncClientCapabilities();
           setTTSEnabled(bookKey, true);
+          if (initializingControllerRef.current === ttsController) {
+            initializingControllerRef.current = null;
+          }
         } else {
           // Nothing to speak: roll back the optimistic playing state and tear
           // down the unused controller so a dead session is never left active.
+          if (initializingControllerRef.current === ttsController) {
+            initializingControllerRef.current = null;
+          }
           onRequestHidePanel?.();
           setShowIndicator(false);
           setIsPlaying(false);
@@ -1760,8 +1786,22 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           });
         }
       } catch (error) {
-        // A start the user cancelled must not touch the session after it.
-        if (startGenerationRef.current !== generation) return;
+        // A start the user cancelled must not touch the UI or leave a claimed
+        // session in ttsSessionManager.
+        if (startGenerationRef.current !== generation) {
+          if (ttsControllerRef.current) {
+            const abandoned = ttsControllerRef.current;
+            if (initializingControllerRef.current === abandoned) {
+              initializingControllerRef.current = null;
+            }
+            ttsControllerRef.current = null;
+            void ttsSessionManager.stopController(getBookHashFromKey(bookKey), abandoned, 'user');
+          }
+          return;
+        }
+        if (initializingControllerRef.current) {
+          initializingControllerRef.current = null;
+        }
         takePendingSelectionSpeak(generation);
         // The full player may already be open (it opens before init): close
         // it with the mini player rather than leave dead controls up.

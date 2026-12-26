@@ -168,6 +168,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   refreshTtsLangRef.current = tts.refreshTtsLang;
 
   useEffect(() => {
+    if (!isVoiceAppLocal()) return;
     const handleOpenDashboard = (event: CustomEvent) => {
       const detail = event.detail as { bookKey?: string; view?: 'controls' | 'voices' } | undefined;
       if (detail?.bookKey !== bookKey) return;

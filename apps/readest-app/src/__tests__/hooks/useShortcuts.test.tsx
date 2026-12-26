@@ -296,4 +296,21 @@ describe('useShortcuts input handling', () => {
     expect(contentHandled).toBe(true);
     expect(onOpenCommandPalette).toHaveBeenCalledOnce();
   });
+
+  it('P3-1: stops subsequent window Escape listeners when the higher-priority listener handles Escape', () => {
+    const firstEscape = vi.fn(() => true);
+    const secondEscape = vi.fn(() => true);
+    const TwoLayerHarness = () => {
+      useShortcuts({ onEscape: firstEscape }, []);
+      useShortcuts({ onEscape: secondEscape }, []);
+      return <div />;
+    };
+    render(<TwoLayerHarness />);
+
+    const ev = keyboardEventFor(document.body, { key: 'Escape' });
+
+    expect(ev.defaultPrevented).toBe(true);
+    expect(firstEscape).toHaveBeenCalledOnce();
+    expect(secondEscape).not.toHaveBeenCalled();
+  });
 });

@@ -204,10 +204,11 @@ const FooterBar: React.FC<FooterBarProps> = ({
     eventDispatcher.dispatch(eventType, { bookKey });
   }, [view, getViewState, bookKey, isVoiceMode, closeBookHud]);
 
-  const isHudLockedForBook = hudLockedBookKey === bookKey;
+  const isHudLockedForBook = isVoiceMode && hudLockedBookKey === bookKey;
   const hasForeignHudLock =
-    (!!hudLockedBookKey && hudLockedBookKey !== bookKey) ||
-    (!!bottomBarTab && !!hoveredBookKey && hoveredBookKey !== bookKey);
+    isVoiceMode &&
+    ((!!hudLockedBookKey && hudLockedBookKey !== bookKey) ||
+      (!!bottomBarTab && !!hoveredBookKey && hoveredBookKey !== bookKey));
   const isHudPinnedOpen = isHudLockedForBook || (hoveredBookKey === bookKey && bottomBarTab !== '');
 
   const handleSetActionTab = useCallback(
@@ -286,9 +287,10 @@ const FooterBar: React.FC<FooterBarProps> = ({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent | CustomEvent) => {
+      const liveBottomBarTab = useReaderStore.getState().bottomBarTab;
       if (event instanceof CustomEvent) {
         if (event.detail.keyName === 'Back') {
-          if (bottomBarTab && hoveredBookKey === bookKey) {
+          if (liveBottomBarTab && hoveredBookKey === bookKey) {
             setBottomBarTab('');
           } else {
             closeBookHud();
@@ -298,7 +300,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
         }
       } else {
         if (event.key === 'Escape') {
-          if (bottomBarTab && hoveredBookKey === bookKey) {
+          if (liveBottomBarTab && hoveredBookKey === bookKey) {
             setBottomBarTab('');
           } else {
             closeBookHud();
@@ -309,27 +311,35 @@ const FooterBar: React.FC<FooterBarProps> = ({
       }
       return false;
     },
-    [bookKey, bottomBarTab, closeBookHud, hoveredBookKey, setBottomBarTab],
+    [bookKey, closeBookHud, hoveredBookKey, setBottomBarTab],
   );
 
-  useEffect(() => {
-    if (!appService?.isAndroidApp) return;
+  const handleKeyDownRef = useRef(handleKeyDown);
+  handleKeyDownRef.current = handleKeyDown;
+  const isActiveHoverForBook = hoveredBookKey === bookKey;
 
-    if (hoveredBookKey) {
-      acquireBackKeyInterception();
-      eventDispatcher.onSync('native-key-down', handleKeyDown);
-    }
+  useEffect(() => {
+    if (!appService?.isAndroidApp || !isActiveHoverForBook) return;
+
+    const listener = (event: CustomEvent) => handleKeyDownRef.current(event);
+    acquireBackKeyInterception();
+    eventDispatcher.onSync('native-key-down', listener);
     return () => {
-      if (hoveredBookKey) {
-        releaseBackKeyInterception();
-        eventDispatcher.offSync('native-key-down', handleKeyDown);
-      }
+      releaseBackKeyInterception();
+      eventDispatcher.offSync('native-key-down', listener);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hoveredBookKey]);
+  }, [appService?.isAndroidApp, isActiveHoverForBook]);
 
   const footerBarRef = useRef<HTMLDivElement>(null);
   useSpatialNavigation(footerBarRef, isVisible);
+
+  useEffect(() => {
+    if (isVisible) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (active && footerBarRef.current?.contains(active)) {
+      active.blur();
+    }
+  }, [isVisible]);
 
   const forceMobileLayout = isForcedMobileLayout(appService?.isMobile, isIPhoneDuo);
 
@@ -442,6 +452,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
         ref={footerBarRef}
         role='contentinfo'
         aria-label={_('Footer Bar')}
+        inert={!isVisible}
         className={containerClasses}
         // Android's navigation buttons (#9231): the desktop row, on a tablet in
         // landscape, sits above them. The mobile layout reaches behind them and
@@ -459,6 +470,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
         }
         onFocus={() =>
           !appService?.isMobile &&
+          isVisible &&
           !isWindowFocusRestore() &&
           !hasForeignHudLock &&
           setHoveredBookKey(bookKey)

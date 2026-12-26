@@ -304,6 +304,7 @@ vi.mock('@/store/readerProgressStore', () => ({
 
 import { useTTSControl } from '@/app/reader/hooks/useTTSControl';
 import { TTSController } from '@/services/tts';
+import { ttsSessionManager } from '@/services/tts/TTSSessionManager';
 import { TTSUtils } from '@/services/tts/TTSUtils';
 import { eventDispatcher } from '@/utils/event';
 
@@ -908,5 +909,115 @@ describe('useTTSControl selection speak-and-continue', () => {
     // Non-Voice oneTime speaks only the selection and stops without advancing to p2.
     expect(spokenInputs).toHaveLength(1);
     expect(spokenInputs[0]!.trim()).toBe('第二句被选中');
+  });
+
+  it('P0: never falls back to prior cloud engine when selection Speak fires during an in-flight switch to a local voice', async () => {
+    TTSUtils.setPreferredClient('edge-tts', 'zh-CN');
+    TTSUtils.setPreferredVoice('edge-tts', 'zh-CN', 'zh-CN-XiaoxiaoNeural');
+
+    const localSpokenInputs: string[] = [];
+    let releaseFirstLocalFetch!: () => void;
+    let blockFirstLocalFetch = false;
+
+    fetchMock.mockImplementation((rawUrl: string, init?: RequestInit) => {
+      const url = String(rawUrl);
+      if (url.includes('/audio/voices')) {
+        return Promise.resolve(
+          Response.json({
+            voices: [{ id: 'sweet', name: '清甜少女音', lang: 'zh-CN', gender: 'female' }],
+          }),
+        );
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string };
+      localSpokenInputs.push(body.input);
+      if (blockFirstLocalFetch) {
+        return new Promise<Response>((resolve) => {
+          releaseFirstLocalFetch = () =>
+            resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+        });
+      }
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    let hook!: ReturnType<typeof useTTSControl>;
+    const ApiHarness = () => {
+      hook = useTTSControl({ bookKey: 'book-1' });
+      return null;
+    };
+    render(<ApiHarness />);
+
+    await act(async () => {
+      await eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      await flush(20);
+    });
+    expect(edgeSynthesizeMock).toHaveBeenCalled();
+
+    // Start switching to local-voxcpm2 while first local synthesis is blocked (uncommitted)
+    edgeSynthesizeMock.mockClear();
+    blockFirstLocalFetch = true;
+    await act(async () => {
+      await hook.handleSetVoice('local-voxcpm2:sweet', 'zh-CN', true);
+      await flush(3);
+    });
+    expect(controllerInstances[0]!.pendingVoice).toBe('local-voxcpm2:sweet');
+    expect(controllerInstances[0]!.audibleVoice).toBeNull();
+
+    // Before first local audio becomes audible, trigger selection Speak
+    blockFirstLocalFetch = false;
+    const selectionSpeakPromise = act(async () => {
+      await eventDispatcher.dispatch('tts-speak', {
+        bookKey: 'book-1',
+        oneTime: false,
+        fromSelection: true,
+        range: rangeOfText(sectionDocs[0]!, '第二句被选中'),
+        index: 0,
+      });
+    });
+    await flush(5);
+    releaseFirstLocalFetch?.();
+    await selectionSpeakPromise;
+    await flush(25);
+
+    // Cloud Edge client MUST NOT receive selection text or roll back!
+    expect(edgeSynthesizeMock).not.toHaveBeenCalled();
+    expect(localSpokenInputs.some((t) => t.includes('第二句被选中'))).toBe(true);
+    expect(controllerInstances[0]!.isLocalOnlyLocked).toBe(true);
+  });
+
+  it('P1: cancels initializing TTS session cleanly on unmount instead of leaving a dead session in ttsSessionManager', async () => {
+    TTSUtils.setPreferredClient('custom-tts', 'zh-CN');
+    TTSUtils.setPreferredVoice('custom-tts', 'zh-CN', 'local-voxcpm2:sweet');
+
+    let resolveCatalog!: (res: Response) => void;
+    fetchMock.mockImplementation((rawUrl: string) => {
+      if (String(rawUrl).includes('/audio/voices')) {
+        return new Promise<Response>((resolve) => {
+          resolveCatalog = resolve;
+        });
+      }
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const { unmount } = render(<Harness />);
+    let speakPromise!: Promise<unknown>;
+    await act(async () => {
+      speakPromise = eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      await flush(6);
+    });
+
+    // Unmount while controller.init() is still awaiting voice catalog fetch
+    unmount();
+
+    await act(async () => {
+      resolveCatalog(
+        Response.json({
+          voices: [{ id: 'sweet', name: '清甜少女音', lang: 'zh-CN', gender: 'female' }],
+        }),
+      );
+      await speakPromise;
+      await flush(10);
+    });
+
+    expect(ttsSessionManager.getActiveSession()).toBeNull();
   });
 });

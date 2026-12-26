@@ -57,6 +57,25 @@ vi.mock('@/app/reader/hooks/useWindowFocusRestore', () => ({
 }));
 vi.mock('@/app/reader/components/tts/TTSControl', () => ({ default: () => null }));
 vi.mock('@/app/reader/components/rsvp', () => ({ RSVPControl: () => null }));
+vi.mock('@/store/deviceStore', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/store/deviceStore')>();
+  const mockAcquire = vi.fn();
+  const mockRelease = vi.fn();
+  const origUseDeviceControlStore = actual.useDeviceControlStore;
+  const wrappedStore = (selector?: (s: Record<string, unknown>) => unknown) => {
+    const state = origUseDeviceControlStore();
+    const patched = {
+      ...state,
+      acquireBackKeyInterception: mockAcquire,
+      releaseBackKeyInterception: mockRelease,
+    };
+    return selector ? selector(patched) : patched;
+  };
+  return {
+    ...actual,
+    useDeviceControlStore: Object.assign(wrappedStore, origUseDeviceControlStore),
+  };
+});
 
 const BOOK_KEY = 'book1-0';
 const BOOK_ID = 'book1';
@@ -1048,5 +1067,98 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
 
     const missing = requiredKeys.filter((k) => !zh[k] || !zh[k].trim());
     expect(missing).toEqual([]);
+  });
+
+  it('P2-1: keeps standard non-Voice mobile bottomBarTab memory across hide/show and avoids foreign HUD lock', () => {
+    delete window.__READEST_VOICE_APP_LOCAL;
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'false');
+    useReaderStore.setState({
+      hoveredBookKey: 'book1-0',
+      bottomBarTab: 'font',
+      hudLockedBookKey: null,
+    });
+
+    // Hiding toolbar in non-Voice must retain mobile bottomBarTab memory
+    useReaderStore.getState().setHoveredBookKey(null);
+    expect(useReaderStore.getState().bottomBarTab).toBe('font');
+
+    // Foreign pane tab/hover must not block desktop hover strip in non-Voice
+    setupStores();
+    appServiceMock.isMobile = false;
+    useReaderStore.setState({ hoveredBookKey: 'book2-0', bottomBarTab: 'font' });
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const hoverArea = container.querySelector('[role="none"]') as HTMLElement;
+    expect(hoverArea.className).not.toContain('pointer-events-none');
+    fireEvent.mouseEnter(hoverArea);
+    expect(useReaderStore.getState().hoveredBookKey).toBe(BOOK_KEY);
+  });
+
+  it('P2-4: Android Back closes open popover first, then HUD, using latest active pane state', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    setupStores();
+    appServiceMock.isAndroidApp = true;
+    useReaderStore.setState({
+      hoveredBookKey: BOOK_KEY,
+      hudLockedBookKey: BOOK_KEY,
+      bottomBarTab: '',
+    });
+
+    try {
+      render(
+        <>
+          <FooterBar
+            bookKey={BOOK_KEY}
+            bookFormat='EPUB'
+            isHoveredAnim={false}
+            gridInsets={insets}
+          />
+          <FooterBar
+            bookKey='book2-0'
+            bookFormat='EPUB'
+            isHoveredAnim={false}
+            gridInsets={insets}
+          />
+        </>,
+      );
+
+      // Open popover AFTER initial Back registration
+      act(() => {
+        useReaderStore.getState().setBottomBarTab('font');
+      });
+
+      const firstConsumed = eventDispatcher.dispatchSync('native-key-down', { keyName: 'Back' });
+      expect(firstConsumed).toBe(true);
+      expect(useReaderStore.getState().bottomBarTab).toBe('');
+      expect(useReaderStore.getState().hoveredBookKey).toBe(BOOK_KEY);
+
+      const secondConsumed = eventDispatcher.dispatchSync('native-key-down', { keyName: 'Back' });
+      expect(secondConsumed).toBe(true);
+      expect(useReaderStore.getState().hoveredBookKey).toBeNull();
+      expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+    } finally {
+      appServiceMock.isAndroidApp = false;
+    }
+  });
+
+  it('P3-2: marks hidden FooterBar container inert so keyboard focus cannot enter invisible controls', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    setupStores();
+    useReaderStore.getState().dismissHud();
+
+    const { container, rerender } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const footerEl = container.querySelector('.footer-bar') as HTMLElement;
+    expect(footerEl.inert).toBe(true);
+
+    act(() => {
+      useReaderStore.getState().openLockedHud(BOOK_KEY);
+    });
+    rerender(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    expect(footerEl.inert).toBe(false);
   });
 });

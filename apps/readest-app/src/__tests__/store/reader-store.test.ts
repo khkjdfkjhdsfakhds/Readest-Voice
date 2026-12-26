@@ -159,7 +159,15 @@ describe('readerStore', () => {
       expect(useReaderStore.getState().hoveredBookKey).toBeNull();
     });
 
-    test('clears hudLockedBookKey and bottomBarTab when cleared with null or empty string', () => {
+    test('preserves bottomBarTab in non-Voice mode and clears hudLockedBookKey/bottomBarTab in Voice mode when cleared with null or empty string', () => {
+      vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'false');
+      useReaderStore.getState().setHoveredBookKey('book-1');
+      useReaderStore.getState().setBottomBarTab('font');
+      useReaderStore.getState().setHoveredBookKey(null);
+      expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+      expect(useReaderStore.getState().bottomBarTab).toBe('font');
+
+      vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
       useReaderStore.getState().openLockedHud('book-1');
       useReaderStore.getState().setBottomBarTab('font');
       useReaderStore.getState().setHoveredBookKey(null);
@@ -172,15 +180,18 @@ describe('readerStore', () => {
       expect(useReaderStore.getState().hoveredBookKey).toBe('');
       expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
       expect(useReaderStore.getState().bottomBarTab).toBe('');
+      vi.unstubAllEnvs();
     });
 
-    test('clears foreign hudLockedBookKey and bottomBarTab when switching hovered book', () => {
+    test('clears foreign hudLockedBookKey and Voice bottomBarTab when switching hovered book', () => {
+      vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
       useReaderStore.getState().openLockedHud('book-1');
       useReaderStore.getState().setBottomBarTab('font');
       useReaderStore.getState().setHoveredBookKey('book-2');
       expect(useReaderStore.getState().hoveredBookKey).toBe('book-2');
       expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
       expect(useReaderStore.getState().bottomBarTab).toBe('');
+      vi.unstubAllEnvs();
     });
 
     test('preserves hudLockedBookKey and bottomBarTab when re-setting same locked book', () => {

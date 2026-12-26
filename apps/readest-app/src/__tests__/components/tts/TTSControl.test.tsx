@@ -434,4 +434,18 @@ describe('TTSControl', () => {
       delete window.__READEST_VOICE_APP_LOCAL;
     }
   });
+
+  test('P3-4: ignores tts-open-dashboard completely in standard non-Voice builds', async () => {
+    delete window.__READEST_VOICE_APP_LOCAL;
+    render(<TTSControl bookKey='b1' gridInsets={gridInsets} />);
+
+    (ttsState['refreshTtsLang'] as ReturnType<typeof vi.fn>).mockClear();
+    await act(async () => {
+      await eventDispatcher.dispatch('tts-open-dashboard', { bookKey: 'b1', view: 'controls' });
+    });
+
+    expect(ttsState['refreshTtsLang']).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('voice-dashboard-mock')).toBeNull();
+    expect(screen.queryByTestId('tts-player-sheet-mock')).toBeNull();
+  });
 });

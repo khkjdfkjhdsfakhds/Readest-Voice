@@ -211,6 +211,9 @@ const useBookShortcuts = ({ sideBarBookKey, bookKeys }: UseBookShortcutsProps) =
   };
 
   const handleEscape = (event?: KeyboardEvent | MessageEvent) => {
+    if (event instanceof KeyboardEvent && event.defaultPrevented) {
+      return false;
+    }
     if (!isVoiceAppLocal()) {
       return exitVimFind();
     }

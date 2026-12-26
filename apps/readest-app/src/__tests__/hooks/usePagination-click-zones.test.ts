@@ -1043,4 +1043,16 @@ describe('Prioritized Escape chain and flipToolbar in useBookShortcuts', () => {
     expect(useReaderStore.getState().hoveredBookKey).toBe('book-a');
     expect(useReaderStore.getState().bottomBarTab).toBe('font');
   });
+
+  test('P2-1: non-Voice builds ignore persisted clickTurnZone: edge and keep standard wide zones', async () => {
+    delete window.__READEST_VOICE_APP_LOCAL;
+    const view = makeView();
+    const { iframeClick } = setupPagination('book-a', { left: 0, width: 1000 }, view);
+    h.viewSettingsByBook['book-a']!.clickTurnZone = 'edge';
+
+    // 25% lies inside standard 'wide' left turn zone (0..37.5%), outside 15% edge zone
+    await iframeClick(250);
+    expect(view.prev).toHaveBeenCalledTimes(1);
+    expect(useReaderStore.getState().hoveredBookKey).toBeNull();
+  });
 });
