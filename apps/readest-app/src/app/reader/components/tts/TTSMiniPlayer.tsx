@@ -546,7 +546,7 @@ const TTSMiniPlayer = ({
             {showVoiceSwitcher && voiceDisplay && (
               <div
                 data-testid='tts-mini-voice-bar'
-                className='border-base-content/10 flex h-8 w-full min-w-0 items-center justify-center border-b px-3'
+                className='border-base-content/10 flex h-8 w-full min-w-0 items-center justify-between gap-1.5 border-b px-2.5'
               >
                 <button
                   type='button'
@@ -558,7 +558,7 @@ const TTSMiniPlayer = ({
                   onClick={handleOpenVoices}
                   className={clsx(
                     'eink-bordered text-base-content/85 hover:text-base-content hover:bg-base-200/70',
-                    'flex h-6 max-w-full min-w-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors',
+                    'flex h-6 max-w-full min-w-0 flex-1 items-center justify-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors',
                     'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
                   )}
                 >
@@ -574,20 +574,37 @@ const TTSMiniPlayer = ({
                   <span className='min-w-0 truncate'>{voiceDisplay.label}</span>
                   <MdKeyboardArrowDown className='h-4 w-4 shrink-0 opacity-60' aria-hidden='true' />
                 </button>
+                <button
+                  type='button'
+                  data-testid='tts-mini-speed-pill'
+                  aria-label={_('Speed')}
+                  title={_('Voice Control Dashboard')}
+                  onClick={onExpand}
+                  className='eink-bordered text-base-content/80 hover:text-base-content hover:bg-base-200/70 flex h-6 shrink-0 items-center rounded-full px-2 text-xs font-semibold tabular-nums transition-colors'
+                >
+                  {formatRate(viewSettings?.ttsRate ?? 1.0)}
+                </button>
+                <button
+                  type='button'
+                  data-testid='tts-mini-stop-btn'
+                  aria-label={_('Stop reading aloud')}
+                  title={_('Stop reading aloud')}
+                  onClick={onStop}
+                  className='text-base-content/70 hover:text-base-content hover:bg-base-200/70 flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors'
+                >
+                  <MdClose className='h-4 w-4' aria-hidden='true' />
+                </button>
               </div>
             )}
             <div
               dir='ltr'
               className='text-base-content flex h-14 items-center justify-between px-3'
             >
-              {/* Highlight, one tap while listening, whenever the sheet offers
-                it (#8498); the speed stays in the sheet, and the time box at
-                the other end still opens it. Otherwise (a paired audiobook)
-                a visible route into the full player: a settings glyph
-                carrying the live speed as a superscript (the sheet is where
-                speed and voice live). The time text expands too, but text
-                alone reads as a label, not an affordance. */}
-              {onHighlight ? (
+              {/* In Readest Voice builds (showVoiceSwitcher), keep the far-left
+                slot dedicated to opening the Voice Control Dashboard so users
+                never accidentally create yellow book notes when reaching for
+                speed/voice controls. Standard Readest preserves #8498 Highlight. */}
+              {onHighlight && !showVoiceSwitcher ? (
                 <button
                   type='button'
                   aria-label={_('Highlight')}

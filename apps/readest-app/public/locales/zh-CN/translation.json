@@ -3266,5 +3266,19 @@
   "Selected local TTS service is unavailable. Playback paused without falling back to cloud.": "所选本机语音服务暂不可用，已暂停朗读，未自动切换至云端语音。",
   "Selected local voice does not support this language. Playback paused without falling back to cloud.": "所选本机音色不支持当前语言，已暂停朗读，未自动切换至云端语音。",
   "Blocked non-local target URL for offline TTS service. Playback paused to protect privacy.": "已拦截离线语音服务的非本机地址，已暂停朗读以保护隐私。",
-  "Cloud TTS request timed out. Playback paused to avoid duplicate charges — tap Retry to try again.": "云端语音请求超时，已暂停朗读以避免重复扣费，请手动点击重试。"
+  "Cloud TTS request timed out. Playback paused to avoid duplicate charges — tap Retry to try again.": "云端语音请求超时，已暂停朗读以避免重复扣费，请手动点击重试。",
+  "Voice Control Dashboard": "语音控制看板",
+  "Read from Current Page": "从当前页开读",
+  "TTS Settings": "语音设置",
+  "Volume": "音量",
+  "Mute": "静音",
+  "Unmute": "取消静音",
+  "Timer": "定时",
+  "{{value}}m": "{{value}}分",
+  "Favorite Voices": "收藏音色",
+  "Default Voice": "默认",
+  "Set Default": "设为默认",
+  "{{voice}} is Default": "{{voice}} 已是默认音色",
+  "Set {{voice}} as Default": "将 {{voice}} 设为默认音色",
+  "Tap the heart next to any voice below for 1-click quick switching here.": "点击下方任意音色旁的红心收藏后，即可在这里一键秒切。"
 }

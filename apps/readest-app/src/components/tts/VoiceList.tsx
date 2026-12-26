@@ -55,6 +55,11 @@ interface VoiceListProps {
   // Optional refresh handler surfaced inside offline empty service groups.
   onRefresh?: () => void;
   refreshing?: boolean;
+  // Optional explicit global default voice indicator + setter (Voice dashboard).
+  defaultVoice?: { engine?: string; voiceId: string } | null;
+  onSetDefault?: (group: TTSVoicesGroup, voice: TTSVoice) => void;
+  // Optional callback fired immediately after toggling a favorite heart.
+  onFavoritesChange?: (favorites: string[]) => void;
 }
 
 // Every group names its engine, though the type leaves it optional.
@@ -80,6 +85,9 @@ const VoiceList: React.FC<VoiceListProps> = ({
   favoritesOnly = false,
   onRefresh,
   refreshing = false,
+  defaultVoice = null,
+  onSetDefault,
+  onFavoritesChange,
 }) => {
   const _ = useTranslation();
   const [gender, setGender] = useState<GenderFilter>('all');
@@ -94,6 +102,13 @@ const VoiceList: React.FC<VoiceListProps> = ({
     const latest = TTSUtils.getFavoriteVoices();
     setFavorites(latest);
     setListed(latest);
+  }, [favoritesOnly]);
+  useEffect(() => {
+    return TTSUtils.subscribePreferences?.(() => {
+      const latest = TTSUtils.getFavoriteVoices();
+      setFavorites(latest);
+      if (favoritesOnly) setListed(latest);
+    });
   }, [favoritesOnly]);
   // A name a user's own service gave is shown as is; built-in names are UI strings.
   const nameOf = (item: TTSVoice | TTSVoicesGroup) => (item.literalName ? item.name : _(item.name));
@@ -143,7 +158,9 @@ const VoiceList: React.FC<VoiceListProps> = ({
 
   const toggleFavorite = (group: TTSVoicesGroup, voice: TTSVoice) => {
     TTSUtils.toggleFavoriteVoice(engineOf(group), voice.id);
-    setFavorites(TTSUtils.getFavoriteVoices());
+    const next = TTSUtils.getFavoriteVoices();
+    setFavorites(next);
+    onFavoritesChange?.(next);
   };
 
   const renderRow = (group: TTSVoicesGroup, voice: TTSVoice, section: string) => {
@@ -151,6 +168,10 @@ const VoiceList: React.FC<VoiceListProps> = ({
       !!selected &&
       selected.voiceId === voice.id &&
       (!selected.engine || selected.engine === group.engine);
+    const isDefault =
+      !!defaultVoice &&
+      defaultVoice.voiceId === voice.id &&
+      (!defaultVoice.engine || defaultVoice.engine === engineOf(group));
     // A voice the plan lacks stays tappable: it leads to the upgrade.
     const locked = !!voice.disabled && !!voice.tier;
     const status = preview.statusOf(group, voice);
@@ -227,6 +248,32 @@ const VoiceList: React.FC<VoiceListProps> = ({
             {isSelected && <MdCheck className='h-5 w-5' aria-hidden='true' />}
           </span>
         </button>
+        {onSetDefault && !isNarration(voice) && (
+          <button
+            type='button'
+            disabled={voice.disabled && !locked}
+            aria-pressed={isDefault}
+            aria-label={
+              isDefault
+                ? _('{{voice}} is Default', { voice: nameOf(voice) })
+                : _('Set {{voice}} as Default', { voice: nameOf(voice) })
+            }
+            onClick={(e) => {
+              e.stopPropagation();
+              if (locked) onUpgrade();
+              else onSetDefault(group, voice);
+            }}
+            className={clsx(
+              'shrink-0 rounded-full px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors',
+              'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
+              isDefault
+                ? 'bg-base-content text-base-100 eink-inverted'
+                : 'not-eink:bg-base-200 eink-bordered text-base-content/75 hover:bg-base-300 hover:text-base-content',
+            )}
+          >
+            {isDefault ? _('Default Voice') : _('Set Default')}
+          </button>
+        )}
         {isNarration(voice) ? (
           // Keeps the check at the same place as in the rows with a heart.
           <span className='w-10 shrink-0' aria-hidden='true' />

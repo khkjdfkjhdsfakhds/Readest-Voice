@@ -328,11 +328,13 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
     expect(pill.getAttribute('title')).toContain(LONG_CN_VOICE_NAME);
 
     // Transport row remains strictly 7 mirrored slots with Play/Pause dead center (index 3).
+    // In Voice builds, slot 0 opens the Voice Control Dashboard instead of accidentally
+    // creating yellow book highlights.
     const play = screen.getByLabelText('Pause');
     const row = play.parentElement!;
     expect(row.className).toContain('justify-between');
     expect(row.children).toHaveLength(7);
-    expect(row.children[0]).toBe(screen.getByLabelText('Highlight'));
+    expect(row.children[0]).toBe(screen.getByLabelText('Playback settings'));
     expect(row.children[0]!.className).toContain('w-14');
     expect(row.children[3]).toBe(play);
     expect(row.children[6]).toBe(screen.getByLabelText('Open Read Aloud player'));
@@ -348,10 +350,14 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
       expect(parseInt(btn.style.width, 10)).toBeGreaterThanOrEqual(32);
     }
 
-    // Highlight button still works independently of voice pill.
-    fireEvent.click(screen.getByLabelText('Highlight'));
-    expect(onHighlight).toHaveBeenCalledOnce();
+    // Slot 0 dashboard button opens the Voice Control Dashboard without creating a highlight.
+    fireEvent.click(screen.getByLabelText('Playback settings'));
+    expect(props.onExpand).toHaveBeenCalledOnce();
+    expect(onHighlight).not.toHaveBeenCalled();
     expect(props.onOpenVoices).not.toHaveBeenCalled();
+    // Top bar also surfaces quick speed pill & stop button.
+    expect(screen.getByTestId('tts-mini-speed-pill')).toBeTruthy();
+    expect(screen.getByTestId('tts-mini-stop-btn')).toBeTruthy();
   });
 
   test.each([

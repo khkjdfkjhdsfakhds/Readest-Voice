@@ -247,7 +247,8 @@ const requestVoiceList = async (
   force = false,
 ): Promise<ListedVoice[] | null> => {
   const isLocalHub = isLocalTTSHubService(service);
-  const isLocalOnly = isLocalOnlyCustomService(service);
+  const isLocalOnly =
+    isLocalOnlyCustomService(service) || !!TTSUtils.isRememberedLocalOnlyService?.(service.id);
   const targetUrl = voicesEndpoint(service, force);
   if (isLocalOnly && !isValidLocalOnlyTargetUrl(service, targetUrl)) {
     return null;
@@ -633,7 +634,11 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
   getMaxSynthesisAttempts(voiceId: string): number | null {
     const resolved = this.#resolve(voiceId);
     if (!resolved) return null;
-    if (isMiniMaxCustomService(resolved.service) || isLocalOnlyCustomService(resolved.service)) {
+    if (
+      isMiniMaxCustomService(resolved.service) ||
+      isLocalOnlyCustomService(resolved.service) ||
+      TTSUtils.isRememberedLocalOnlyService?.(resolved.service.id)
+    ) {
       return 1;
     }
     return null;
@@ -686,7 +691,8 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     }
     if (signal.aborted) throw abortError();
     const { service, voice } = resolved;
-    const isLocalOnly = isLocalOnlyCustomService(service);
+    const isLocalOnly =
+      isLocalOnlyCustomService(service) || !!TTSUtils.isRememberedLocalOnlyService?.(service.id);
     const isMiniMax = isMiniMaxCustomService(service);
     const isMiMo = isMiMoService(service);
     const isFish = isFishService(service);

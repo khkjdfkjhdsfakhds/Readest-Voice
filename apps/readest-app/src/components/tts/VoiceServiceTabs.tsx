@@ -32,12 +32,14 @@ interface VoiceServiceTabsProps {
   groups: TTSVoicesGroup[];
   activeSection: string;
   onSelectSection: (section: string) => void;
+  scrollable?: boolean;
 }
 
 const VoiceServiceTabs: React.FC<VoiceServiceTabsProps> = ({
   groups,
   activeSection,
   onSelectSection,
+  scrollable = false,
 }) => {
   const _ = useTranslation();
 
@@ -55,7 +57,10 @@ const VoiceServiceTabs: React.FC<VoiceServiceTabsProps> = ({
     <div
       role='tablist'
       aria-label={_('Voice Services')}
-      className='flex w-full flex-wrap items-center gap-1.5'
+      className={clsx(
+        'flex w-full items-center gap-1.5',
+        scrollable ? 'shrink-0 flex-nowrap overflow-x-auto pb-0.5' : 'flex-wrap',
+      )}
     >
       {tabs.map((tab) => {
         const selected = activeSection === tab.key;

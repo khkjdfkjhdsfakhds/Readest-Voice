@@ -53,6 +53,7 @@ export interface TTSAudioGainNode {
     linearRampToValueAtTime(value: number, time: number): unknown;
   };
   connect(destination: unknown): void;
+  disconnect?(): void;
 }
 
 export interface TTSAudioContext {
@@ -97,7 +98,11 @@ interface ScheduledChunk {
   index: number;
   buffer: TTSAudioBuffer;
   // Null when scheduled while paused: it starts on Play.
-  output: { source: TTSAudioBufferSourceNode; gain: TTSAudioGainNode['gain'] } | null;
+  output: {
+    source: TTSAudioBufferSourceNode;
+    gainNode: TTSAudioGainNode;
+    gain: TTSAudioGainNode['gain'];
+  } | null;
   startTime: number;
   duration: number;
   timing: ChunkTiming;
@@ -280,6 +285,10 @@ export class WebAudioPlayer implements TTSAudioPlayer {
   #generation = 0;
   #session: PlayerSession | null = null;
   #userPaused = false;
+  #volume = 1;
+  // Separate master volume gain node so user volume sliders never cancel or
+  // collide with per-chunk pause/resume fade ramps.
+  #masterGain: TTSAudioGainNode | null = null;
   // Audio-clock time the last naturally-ended session stopped sounding, or 0
   // when there is nothing to hand over (first session, or one that was aborted
   // mid-playback by a stop/seek/skip). Consumed by the next startSession.
@@ -448,6 +457,45 @@ export class WebAudioPlayer implements TTSAudioPlayer {
     return this.#userPaused;
   }
 
+  getVolume(): number {
+    return this.#volume;
+  }
+
+  #ensureMasterGain(ctx: TTSAudioContext, initialLevel = this.#volume): TTSAudioGainNode {
+    if (!this.#masterGain) {
+      const node = ctx.createGain();
+      node.gain.setValueAtTime(initialLevel, ctx.currentTime);
+      node.connect(ctx.destination);
+      this.#masterGain = node;
+    }
+    return this.#masterGain;
+  }
+
+  setVolume(volume: number): void {
+    const clamped = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1;
+    const prevVolume = this.#volume;
+    this.#volume = clamped;
+    const ctx = this.#ctx;
+    if (!ctx) return;
+    const hadMaster = this.#masterGain !== null;
+    // If chunks were already scheduled directly to ctx.destination at default
+    // 100% volume, lazily insert the master gain node at prevVolume and
+    // re-route every live chunk's fade gain through it before ramping.
+    const master = this.#ensureMasterGain(ctx, hadMaster ? clamped : prevVolume);
+    if (!hadMaster && this.#session) {
+      for (const chunk of this.#session.chunks) {
+        if (chunk.ended || !chunk.output) continue;
+        chunk.output.gainNode.disconnect?.();
+        chunk.output.gainNode.connect(master);
+      }
+    }
+    const now = ctx.currentTime;
+    const current = master.gain.value;
+    master.gain.cancelScheduledValues(now);
+    master.gain.setValueAtTime(current, now);
+    master.gain.linearRampToValueAtTime(clamped, now + FADE_SEC);
+  }
+
   getPlaybackPosition(generation: number): { chunkIndex: number; mediaTimeSec: number } | null {
     const session = this.#session;
     const ctx = this.#ctx;
@@ -481,11 +529,14 @@ export class WebAudioPlayer implements TTSAudioPlayer {
       // stays alive for the whole page (see module comment).
       await this.#ctx.close().catch(() => {});
     }
+    this.#masterGain = null;
     this.#ctx = null;
   }
 
   // Each chunk fades on its own gain node: a shared one can stay at 0, since the
   // browser skips a gain change that comes due while nothing plays through it.
+  // Chunk fades run strictly 0 <-> 1 and feed into a separate master volume
+  // gain node so live volume changes never cancel a scheduled resume fade-in.
   #startChunk(ctx: TTSAudioContext, session: PlayerSession, chunk: ScheduledChunk, offset = 0) {
     const start = chunk.startTime + offset;
     const source = ctx.createBufferSource();
@@ -493,7 +544,9 @@ export class WebAudioPlayer implements TTSAudioPlayer {
     const { gain } = gainNode;
     source.buffer = chunk.buffer;
     source.connect(gainNode);
-    gainNode.connect(ctx.destination);
+    const destination =
+      this.#masterGain || this.#volume !== 1 ? this.#ensureMasterGain(ctx) : ctx.destination;
+    gainNode.connect(destination);
     source.onended = () => this.#handleChunkEnded(session, chunk);
     if (offset > 0) {
       gain.setValueAtTime(0, ctx.currentTime);
@@ -501,7 +554,7 @@ export class WebAudioPlayer implements TTSAudioPlayer {
       gain.linearRampToValueAtTime(1, start + FADE_SEC);
     }
     source.start(start, offset);
-    chunk.output = { source, gain };
+    chunk.output = { source, gainNode, gain };
   }
 
   #fadeOut(ctx: TTSAudioContext, session: PlayerSession): void {

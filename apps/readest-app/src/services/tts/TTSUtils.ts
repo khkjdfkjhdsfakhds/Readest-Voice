@@ -3,14 +3,130 @@ import { speechLangCode } from '@/utils/lang';
 import { parseCustomVoiceId } from './localVoicePrivacy';
 import { MULTILINGUAL_LANG, TTSVoice } from './types';
 
+export interface GlobalDefaultVoice {
+  engine: string;
+  voiceId: string;
+  lang: string;
+  localOnly?: boolean;
+}
+
 export class TTSUtils {
   private static readonly LOCAL_STORAGE_KEY = 'ttsPreferredVoices';
   private static readonly PREFERRED_CLIENT_KEY = 'preferredClient';
   private static readonly PREFERRED_CUSTOM_SERVICE_KEY = 'preferredCustomService';
   private static readonly LOCAL_ONLY_SERVICES_KEY = 'ttsLocalOnlyServices';
   private static readonly FAVORITE_VOICES_KEY = 'ttsFavoriteVoices';
+  private static readonly GLOBAL_DEFAULT_VOICE_KEY = 'ttsGlobalDefaultVoice';
+  private static readonly VOLUME_KEY = 'ttsVolume';
   private static readonly EDGE_ENGINE = 'edge-tts';
   private static readonly CUSTOM_ENGINE = 'custom-tts';
+  private static readonly preferenceListeners = new Set<() => void>();
+
+  private static notifyPreferencesChanged(): void {
+    for (const listener of this.preferenceListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore subscriber errors.
+      }
+    }
+  }
+
+  static subscribePreferences(listener: () => void): () => void {
+    this.preferenceListeners.add(listener);
+    return () => {
+      this.preferenceListeners.delete(listener);
+    };
+  }
+
+  static getVolume(): number {
+    try {
+      const raw = localStorage.getItem(this.VOLUME_KEY);
+      if (raw == null) return 1;
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed)) return 1;
+      return Math.min(1, Math.max(0, parsed));
+    } catch {
+      return 1;
+    }
+  }
+
+  static setVolume(volume: number): number {
+    const clamped = Number.isFinite(volume)
+      ? Math.round(Math.min(1, Math.max(0, volume)) * 100) / 100
+      : 1;
+    try {
+      localStorage.setItem(this.VOLUME_KEY, String(clamped));
+    } catch {
+      // Storage full or unavailable.
+    }
+    this.notifyPreferencesChanged();
+    return clamped;
+  }
+
+  static getGlobalDefaultVoice(): GlobalDefaultVoice | null {
+    try {
+      const raw = localStorage.getItem(this.GLOBAL_DEFAULT_VOICE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<GlobalDefaultVoice> | null;
+      if (!parsed || typeof parsed.engine !== 'string' || typeof parsed.voiceId !== 'string') {
+        return null;
+      }
+      if (!parsed.engine || !parsed.voiceId) return null;
+      const voiceId =
+        parsed.engine === this.EDGE_ENGINE
+          ? this.upgradeEdgeVoiceId(parsed.voiceId)
+          : parsed.voiceId;
+      return {
+        engine: parsed.engine,
+        voiceId,
+        lang: typeof parsed.lang === 'string' && parsed.lang ? parsed.lang : MULTILINGUAL_LANG,
+        ...(parsed.localOnly ? { localOnly: true } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  static setGlobalDefaultVoice(
+    engine: string,
+    voiceId: string,
+    lang = MULTILINGUAL_LANG,
+    options?: { localOnly?: boolean },
+  ): void {
+    if (!engine || !voiceId) return;
+    const resolvedLang = lang || MULTILINGUAL_LANG;
+    const record: GlobalDefaultVoice = {
+      engine,
+      voiceId,
+      lang: resolvedLang,
+      ...(options?.localOnly ? { localOnly: true } : {}),
+    };
+    try {
+      localStorage.setItem(this.GLOBAL_DEFAULT_VOICE_KEY, JSON.stringify(record));
+    } catch {
+      // Storage full or unavailable.
+    }
+    if (engine === this.CUSTOM_ENGINE && options?.localOnly) {
+      const parsed = parseCustomVoiceId(voiceId);
+      if (parsed) this.markLocalOnlyCustomService(parsed.serviceId);
+    }
+    this.setPreferredClient(engine, resolvedLang);
+    this.setPreferredVoice(engine, resolvedLang, voiceId);
+    if (resolvedLang !== MULTILINGUAL_LANG) {
+      this.setDefaultVoice(engine, resolvedLang, voiceId);
+    }
+    this.notifyPreferencesChanged();
+  }
+
+  static clearGlobalDefaultVoice(): void {
+    try {
+      localStorage.removeItem(this.GLOBAL_DEFAULT_VOICE_KEY);
+    } catch {
+      // Ignore storage errors.
+    }
+    this.notifyPreferencesChanged();
+  }
 
   // An Edge voice saved before Microsoft retired it reads back as its successor.
   private static upgradeEdgeVoiceId(voiceId: string): string {
@@ -206,6 +322,7 @@ export class TTSUtils {
       // Storage full or blocked: nothing changed.
       return !isFavorite;
     }
+    this.notifyPreferencesChanged();
     return isFavorite;
   }
 

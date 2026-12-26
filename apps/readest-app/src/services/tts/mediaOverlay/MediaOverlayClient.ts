@@ -24,6 +24,7 @@ import { stubTranslation as _ } from '@/utils/misc';
 import { parseSSMLMarks } from '@/utils/ssml';
 import type { TTSCapabilities, TTSClient, TTSMessageEvent } from '../TTSClient';
 import type { TTSController } from '../TTSController';
+import { TTSUtils } from '../TTSUtils';
 import type { TTSGranularity, TTSVoice, TTSVoicesGroup } from '../types';
 import type { MediaOverlaySection, NarrationPar } from './MediaOverlaySection';
 import {
@@ -223,6 +224,7 @@ export class MediaOverlayClient implements TTSClient {
   #pauseCount = 0;
   #resumeWaiters = new Set<() => void>();
   #rate = 1;
+  #volume = TTSUtils.getVolume?.() ?? 1;
   #lang = 'en';
 
   constructor(
@@ -471,6 +473,7 @@ export class MediaOverlayClient implements TTSClient {
     // Speed changes must not raise the narrator's pitch.
     audio.preservesPitch = true;
     audio.playbackRate = this.#rate;
+    audio.volume = this.#volume;
     this.#audio = audio;
     this.#audioHref = href;
     return audio;
@@ -1066,6 +1069,14 @@ export class MediaOverlayClient implements TTSClient {
   getGranularities(): TTSGranularity[] {
     // The recording's own sync granularity decides the unit; nothing to choose.
     return ['sentence'];
+  }
+
+  setVolume(volume: number): void {
+    const clamped = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1;
+    this.#volume = clamped;
+    if (this.#audio && 'volume' in this.#audio) {
+      (this.#audio as HTMLAudioElement).volume = clamped;
+    }
   }
 
   getCapabilities(): TTSCapabilities {

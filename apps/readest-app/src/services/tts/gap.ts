@@ -41,12 +41,29 @@ export const scaleGapForRate = (baseGapSec: number, rate: number): number => {
   return Math.round((baseGapSec / Math.pow(rate, RATE_EXPONENT)) * 100) / 100;
 };
 
+import { isVoiceAppLocal } from '@/utils/voiceApp';
+
 // A question, exclamation or trailing-off ellipsis gets a longer pause than a
 // period, the way a narrator lets it land (#6412). The factor applies to the
 // already rate-scaled gap, so it shrinks with the rate like the gap itself.
 // Closing quotes and brackets are skipped so `"Really?"` still counts.
 const EMPHATIC_END_RE = /(?:[?!…‽？！]|\.\.\.)["'”’»›)\]}）」』》\s]*$/u;
 const EMPHATIC_GAP_FACTOR = 2;
+// Mid-sentence CJK clause break (from smart clause splitting on long Chinese
+// paragraphs in Readest Voice): keep a brief breath pause instead of a full
+// sentence stop so adjacent clauses flow seamlessly without altering upstream
+// non-Voice builds.
+const CJK_CLAUSE_END_RE = /(?:[，、；：]|——)["'”’»›)\]}）」』》\s]*$/u;
+const CJK_CLAUSE_GAP_FACTOR = 0.35;
 
-export const gapAfterSentence = (gapSec: number, text: string): number =>
-  EMPHATIC_END_RE.test(text) ? gapSec * EMPHATIC_GAP_FACTOR : gapSec;
+export const gapAfterSentence = (
+  gapSec: number,
+  text: string,
+  useClausePause: boolean = isVoiceAppLocal(),
+): number => {
+  if (EMPHATIC_END_RE.test(text)) return gapSec * EMPHATIC_GAP_FACTOR;
+  if (useClausePause && CJK_CLAUSE_END_RE.test(text)) {
+    return Math.round(gapSec * CJK_CLAUSE_GAP_FACTOR * 100) / 100;
+  }
+  return gapSec;
+};

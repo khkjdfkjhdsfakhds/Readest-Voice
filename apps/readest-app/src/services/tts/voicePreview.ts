@@ -9,6 +9,7 @@ import {
   OpenAICompatibleSpeechProvider,
 } from './providers/openaiCompatible';
 import { fetchReadestVoicePreview } from './providers/readest';
+import { TTSUtils } from './TTSUtils';
 import { getSpokenText } from './spokenText';
 import { asTTSController, ttsSessionManager } from './TTSSessionManager';
 
@@ -104,7 +105,12 @@ const playAudio = (data: ArrayBuffer, rate: number, signal: AbortSignal, onStart
   new Promise<void>((resolve, reject) => {
     const element = (audio ??= new Audio());
     const url = URL.createObjectURL(new Blob([data], { type: audioType(data) }));
+    const syncVolume = () => {
+      element.volume = TTSUtils.getVolume?.() ?? 1;
+    };
+    const unsubscribeVolume = TTSUtils.subscribePreferences?.(syncVolume);
     const done = (error?: unknown) => {
+      unsubscribeVolume?.();
       element.onplaying = element.onended = element.onerror = null;
       signal.removeEventListener('abort', onAbort);
       URL.revokeObjectURL(url);
@@ -120,6 +126,7 @@ const playAudio = (data: ArrayBuffer, rate: number, signal: AbortSignal, onStart
     element.onended = () => done();
     element.onerror = () => done(new Error('PLAYBACK_FAILED'));
     element.src = url;
+    syncVolume();
     // Setting src resets playbackRate to the default rate.
     element.defaultPlaybackRate = element.playbackRate = rate;
     element.play().catch((error) => {
@@ -152,6 +159,7 @@ const speakWebSpeech = ({ voiceId, lang, text }: VoicePreview, rate: number, sig
     if (voice) current.voice = voice;
     current.lang = voice?.lang ?? lang;
     current.rate = rate;
+    current.volume = TTSUtils.getVolume?.() ?? 1;
     const onAbort = () => synth.cancel();
     const done = (error?: Error) => {
       signal.removeEventListener('abort', onAbort);

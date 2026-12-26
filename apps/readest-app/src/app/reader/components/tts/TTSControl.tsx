@@ -14,8 +14,10 @@ import {
 } from '@/services/tts/localVoicePrivacy';
 import type { TTSVoicesGroup } from '@/services/tts/types';
 import { eventDispatcher } from '@/utils/event';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import TTSMiniPlayer from './TTSMiniPlayer';
 import TTSPlayerSheet from './TTSPlayerSheet';
+import VoiceControlDashboard from './VoiceControlDashboard';
 import { useSpeakerSearch } from './useSpeakerSearch';
 import { useMiniPlayerAutoHide } from './useMiniPlayerAutoHide';
 
@@ -256,7 +258,42 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           onPointerHoverChange={setMiniPlayerHovered}
         />
       )}
-      {showPlayerSheet && (
+      {showPlayerSheet && isVoiceAppLocal() && (
+        <VoiceControlDashboard
+          bookKey={bookKey}
+          isOpen={showPlayerSheet}
+          clientsReady={tts.ttsClientsInited}
+          ttsLang={tts.ttsLang}
+          isPlaying={tts.isPlaying}
+          buffering={buffering}
+          isEink={isEink}
+          stepsByPage={tts.stepsByPage}
+          timeoutOption={tts.timeoutOption}
+          timeoutTimestamp={tts.timeoutTimestamp}
+          volume={tts.ttsVolume ?? 1}
+          selectedVoice={tts.selectedVoice ?? (tts.voiceId || null)}
+          pendingVoice={tts.pendingVoice ?? null}
+          audibleVoice={tts.audibleVoice ?? null}
+          voiceId={tts.voiceId}
+          ttsError={tts.ttsError}
+          onClose={handleCloseSheet}
+          onTogglePlay={tts.handleTogglePlay}
+          onStop={handleStop}
+          onBackward={tts.handleBackward}
+          onForward={tts.handleForward}
+          onReadFromCurrentPage={tts.handleReadFromCurrentPage}
+          onSetRate={tts.handleSetRate}
+          onSetVolume={tts.handleSetVolume}
+          onGetVoices={tts.handleGetVoices}
+          onRefreshVoices={
+            typeof tts.handleRefreshVoices === 'function' ? handleRefreshVoices : undefined
+          }
+          onSetVoice={tts.handleSetVoice}
+          onSelectTimeout={tts.handleSelectTimeout}
+          onRetry={tts.handleRetry}
+        />
+      )}
+      {showPlayerSheet && !isVoiceAppLocal() && (
         <TTSPlayerSheet
           bookKey={bookKey}
           isOpen={showPlayerSheet}

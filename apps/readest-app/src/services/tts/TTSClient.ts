@@ -73,10 +73,14 @@ export interface TTSClient {
   setPrimaryLang(lang: string): void;
   setRate(rate: number): Promise<void>;
   setPitch(pitch: number): Promise<void>;
+  setVolume?(volume: number): void;
   setVoice(voice: string): Promise<void>;
   // Optional in-memory target voice used during an uncommitted playing switch
   // so synthesis targets the clicked voice without prematurely persisting it.
   setPendingTargetVoice?(target: VoiceSwitchTarget | null): void;
+  // Optional explicit global default voice armed at session init until the user
+  // performs an in-session voice switch.
+  setExplicitDefaultVoice?(target: VoiceSwitchTarget | null): void;
   getAllVoices(): Promise<TTSVoice[]>;
   getVoices(lang: string): Promise<TTSVoicesGroup[]>;
   getGranularities(): TTSGranularity[];

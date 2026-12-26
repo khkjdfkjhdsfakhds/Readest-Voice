@@ -134,10 +134,13 @@ export class BufferedTTSClient implements TTSClient {
   // In-memory target voice used while a playing voice switch is loading so
   // synthesis targets the clicked voice without prematurely mutating TTSUtils.
   #pendingVoiceTarget: VoiceSwitchTarget | null = null;
+  // Explicit global default voice armed at session init until an in-session switch.
+  #explicitDefaultVoice: VoiceSwitchTarget | null = null;
   #lockedServiceId: string | null = null;
   #downloadVoice?: { lang: string; id: string };
   #rate = 1.0;
   #pitch = 1.0;
+  #volume = 1.0;
   #sentenceGapSec = DEFAULT_SENTENCE_GAP_SEC;
   #paragraphGapSec = DEFAULT_PARAGRAPH_GAP_SEC;
 
@@ -150,6 +153,8 @@ export class BufferedTTSClient implements TTSClient {
   #activeGeneration: number | null = null;
   #activeQueue: AsyncQueue<SpeakQueueEvent> | null = null;
   #chunkMeta: ChunkMeta[] = [];
+  #audibleMarkName: string | null = null;
+  #markParts = new Map<string, TTSMark[]>();
   #isPlaying = false;
   #wordTrackingRafId: number | null = null;
   // Run of consecutive unreachable sentences (offline misses / persistent
@@ -197,6 +202,10 @@ export class BufferedTTSClient implements TTSClient {
     this.controller = controller;
     this.appService = appService;
     this.#player = appService?.isIOSApp ? new NativeAudioPlayer() : new WebAudioPlayer();
+    this.#volume = TTSUtils.getVolume?.() ?? 1;
+    if (this.#player instanceof WebAudioPlayer) {
+      this.#player.setVolume(this.#volume);
+    }
   }
 
   async init(): Promise<boolean> {
@@ -470,14 +479,25 @@ export class BufferedTTSClient implements TTSClient {
     this.#pendingVoiceTarget = target;
   }
 
-  #matchesPendingTarget(lang: string): string | null {
-    const target = this.#pendingVoiceTarget;
+  setExplicitDefaultVoice(target: VoiceSwitchTarget | null): void {
+    this.#explicitDefaultVoice = target;
+  }
+
+  #matchesTarget(target: VoiceSwitchTarget | null, lang: string): string | null {
     if (!target?.voiceId) return null;
     if (target.lang === MULTILINGUAL_LANG) return target.voiceId;
     const targetCode = speechLangCode(target.lang);
     const reqCode = speechLangCode(lang);
     if (!targetCode || !reqCode || targetCode === reqCode) return target.voiceId;
     return null;
+  }
+
+  #matchesPendingTarget(lang: string): string | null {
+    return this.#matchesTarget(this.#pendingVoiceTarget, lang);
+  }
+
+  #matchesExplicitDefault(lang: string): string | null {
+    return this.#matchesTarget(this.#explicitDefaultVoice, lang);
   }
 
   // A library batch keeps the voice shown when it was queued, even if
@@ -523,12 +543,17 @@ export class BufferedTTSClient implements TTSClient {
       v.lang === MULTILINGUAL_LANG || (!!code && speechLangCode(v.lang) === code);
 
     const pendingVoice = this.#matchesPendingTarget(lang);
+    const explicitDefault = this.#matchesExplicitDefault(lang);
     const preferredForLang = TTSUtils.getPreferredVoice(this.name, lang);
     const preferredMul = TTSUtils.getPreferredVoice(this.name, MULTILINGUAL_LANG);
     const preferred =
       (pendingVoice?.startsWith(prefix) ? pendingVoice : null) ??
       (this.#pendingVoiceTarget?.voiceId.startsWith(prefix)
         ? this.#pendingVoiceTarget.voiceId
+        : null) ??
+      (explicitDefault?.startsWith(prefix) ? explicitDefault : null) ??
+      (this.#explicitDefaultVoice?.voiceId.startsWith(prefix)
+        ? this.#explicitDefaultVoice.voiceId
         : null) ??
       (preferredForLang?.startsWith(prefix) ? preferredForLang : null) ??
       (preferredMul?.startsWith(prefix) ? preferredMul : null);
@@ -609,6 +634,11 @@ export class BufferedTTSClient implements TTSClient {
       const listed = this.voices.find((v) => v.id === pendingVoiceId && !v.disabled);
       if (listed) return listed.id;
     }
+    const explicitDefaultId = this.#matchesExplicitDefault(lang);
+    if (explicitDefaultId) {
+      const listed = this.voices.find((v) => v.id === explicitDefaultId && !v.disabled);
+      if (listed) return listed.id;
+    }
     // A multilingual voice is remembered under its own language and reads any.
     const preferredVoiceId =
       TTSUtils.getPreferredVoice(this.name, lang) ??
@@ -681,6 +711,13 @@ export class BufferedTTSClient implements TTSClient {
     };
     this.#activeQueue = queue;
     this.#chunkMeta = chunkMeta;
+    this.#audibleMarkName = null;
+    this.#markParts = new Map();
+    for (const m of marks) {
+      const list = this.#markParts.get(m.name);
+      if (list) list.push(m);
+      else this.#markParts.set(m.name, [m]);
+    }
 
     // startSession before ensureContext: starting a session declares playback
     // intent, clearing any lingering user-pause so the context may resume.
@@ -736,6 +773,7 @@ export class BufferedTTSClient implements TTSClient {
           // the voice for resume() rather than reporting it audible while silent.
           this.#currentVoiceId = meta.readingVoiceId;
           this.#speakingLang = meta.mark.language;
+          this.#audibleMarkName = meta.mark.name;
           if (this.#player instanceof WebAudioPlayer && this.#player.isUserPaused?.()) {
             this.#pausedAudibleVoiceId = meta.req.voice;
             this.#audibleVoiceId = null;
@@ -1342,6 +1380,8 @@ export class BufferedTTSClient implements TTSClient {
   protected async stopInternal() {
     this.#stopWordTracking();
     this.#isPlaying = false;
+    this.#audibleMarkName = null;
+    this.#markParts.clear();
     if (this.#activeGeneration !== null) {
       this.#activeGeneration = null;
       // Unblock a generator awaiting the queue; without this a stop() outside
@@ -1374,6 +1414,50 @@ export class BufferedTTSClient implements TTSClient {
     return before + within;
   }
 
+  getChunkProgress(): number | null {
+    const generation = this.#activeGeneration;
+    if (generation === null) return null;
+    const pos = this.#player.getPlaybackPosition(generation);
+    if (!pos) return null;
+    const meta = this.#chunkMeta[pos.chunkIndex];
+    if (!meta) return null;
+    // chunk-start fires on prior onended while the inter-sentence gap is still
+    // elapsing, so the player's media clock can briefly still report the end of
+    // the previous sentence. Report 0 until the newly highlighted mark sounds.
+    if (this.#audibleMarkName !== null && meta.mark.name !== this.#audibleMarkName) {
+      return 0;
+    }
+    if (!(meta.trimmedDurationSec > 0)) return null;
+    const within = Math.min(
+      Math.max(pos.mediaTimeSec - meta.trimStartSec, 0),
+      meta.trimmedDurationSec,
+    );
+    const partFraction = Math.min(Math.max(within / meta.trimmedDurationSec, 0), 1);
+
+    const allParts = this.#markParts.get(meta.mark.name);
+    if (!allParts || allParts.length <= 1) {
+      return partFraction;
+    }
+
+    // For a multi-part sentence (split by inline tags), compute progress using
+    // fixed character-length weights across all parts of the mark so progress
+    // stays strictly monotonic even while trailing parts are still synthesizing.
+    let partIdx = 0;
+    for (let i = 0; i < pos.chunkIndex; i++) {
+      if (this.#chunkMeta[i]?.mark.name === meta.mark.name) partIdx += 1;
+    }
+    const clampedIdx = Math.min(partIdx, allParts.length - 1);
+    const weights = allParts.map((part) => Math.max(1, part.text.trim().length));
+    const totalWeight = weights.reduce((acc, w) => acc + w, 0);
+    if (!(totalWeight > 0)) return partFraction;
+    let beforeWeight = 0;
+    for (let i = 0; i < clampedIdx; i++) {
+      beforeWeight += weights[i]!;
+    }
+    const currentWeight = weights[clampedIdx]!;
+    return Math.min(Math.max((beforeWeight + currentWeight * partFraction) / totalWeight, 0), 1);
+  }
+
   async setRate(rate: number) {
     // Web path: applied client-side via time-stretch (Sonic) at schedule time;
     // takes effect on the next speak() session (the controller restarts
@@ -1391,6 +1475,14 @@ export class BufferedTTSClient implements TTSClient {
     // Passed through to the provider per synthesis request (Edge accepts
     // pitch in [0.5 .. 1.5]).
     this.#pitch = pitch;
+  }
+
+  setVolume(volume: number) {
+    const clamped = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1;
+    this.#volume = clamped;
+    if (this.#player instanceof WebAudioPlayer) {
+      this.#player.setVolume(clamped);
+    }
   }
 
   async setVoice(voice: string) {
@@ -1639,6 +1731,7 @@ export class BufferedTTSClient implements TTSClient {
     this.#audibleVoiceId = null;
     this.#pausedAudibleVoiceId = null;
     this.#pendingVoiceTarget = null;
+    this.#explicitDefaultVoice = null;
     await this.#player.shutdown();
     await this.closeProvider();
     this.initialized = false;

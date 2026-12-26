@@ -24,6 +24,7 @@ async function* speakWithMarks(
   primaryLang: string,
   getRate: () => number,
   getPitch: () => number,
+  getVolume: () => number,
   getVoice: (lang: string) => Promise<SpeechSynthesisVoice | null>,
   getRoleVoice: (mark: TTSMark) => Promise<SpeechSynthesisVoice | null>,
   setCurrentVoice: (voiceId: string) => void,
@@ -39,6 +40,7 @@ async function* speakWithMarks(
     utterance.text = getSpokenText(mark.text, voiceLang)?.text ?? mark.text;
     utterance.rate = getRate();
     utterance.pitch = getPitch();
+    utterance.volume = getVolume();
     const voice = await getVoice(voiceLang);
     if (voice) {
       utterance.voice = (await getRoleVoice(mark)) ?? voice;
@@ -99,6 +101,7 @@ export class WebSpeechClient implements TTSClient {
   #currentVoiceId = '';
   #rate = 1.0;
   #pitch = 1.0;
+  #volume = TTSUtils.getVolume?.() ?? 1.0;
 
   #synth = window.speechSynthesis;
 
@@ -177,6 +180,7 @@ export class WebSpeechClient implements TTSClient {
       this.#primaryLang,
       () => this.#rate,
       () => this.#pitch,
+      () => this.#volume,
       this.getWebSpeechVoiceFromLang,
       async ({ voice, language }) =>
         voice && offersVoice(await this.getVoices(language), voice)
@@ -231,6 +235,10 @@ export class WebSpeechClient implements TTSClient {
   async setPitch(pitch: number) {
     // The Web Speech API uses pitch in [0 .. 2].
     this.#pitch = pitch;
+  }
+
+  setVolume(volume: number) {
+    this.#volume = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1;
   }
 
   async setVoice(voiceId: string) {

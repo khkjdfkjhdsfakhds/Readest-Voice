@@ -69,13 +69,14 @@ import {
   SentencePart,
   TTSDownloader,
 } from './TTSDownloader';
-import { TTSUtils } from './TTSUtils';
+import { type GlobalDefaultVoice, TTSUtils } from './TTSUtils';
 import { TTSClient } from './TTSClient';
 import { ttsDownloadManager } from './ttsDownloadManager';
 import { startAudioKeepAlive, stopAudioKeepAlive } from './WebAudioPlayer';
 import { releaseUnblockAudio, unblockAudio } from './ttsMediaBridge';
 import { getOSPlatform } from '@/utils/misc';
 import { isValidLang, speechLangCode } from '@/utils/lang';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { normalizeLyricText } from '@/utils/ttsLyrics';
 import {
   computeWordOffsets,
@@ -374,6 +375,9 @@ export class TTSController extends EventTarget {
   // the index of the audible mark within it, for unified loopback lookahead.
   #currentParagraphMarkNames: string[] = [];
   #currentParagraphAudibleIndex = -1;
+  #initialDefaultVoice: GlobalDefaultVoice | null = null;
+  #sessionVoiceOverridden = false;
+  ttsVolume: number = TTSUtils.getVolume?.() ?? 1;
   #ttsDoc: Document | null = null;
   // Bumped whenever a different document is read: the lyric sheet's identity,
   // since a section read in chunks changes document but not section index.
@@ -478,6 +482,7 @@ export class TTSController extends EventTarget {
   #audibleVoice: string | null = null;
   #pausedAudibleVoice: string | null = null;
   #voiceSwitchSeq = 0;
+  #jumpSeq = 0;
   #preloadGeneration = 0;
   #activeSwitchInFlight = false;
   #activeSwitchShouldResume = false;
@@ -486,6 +491,8 @@ export class TTSController extends EventTarget {
     voiceId: string;
     localOnlyServiceId: string | null;
     useNarration: boolean;
+    sessionVoiceOverridden: boolean;
+    initialDefaultVoice: GlobalDefaultVoice | null;
   } | null = null;
   #pendingSwitch: {
     seq: number;
@@ -636,6 +643,52 @@ export class TTSController extends EventTarget {
     this.ttsReadestClient.setPendingTargetVoice?.(null);
   }
 
+  #clearClientExplicitDefaults(): void {
+    this.ttsCustomClient.setExplicitDefaultVoice?.(null);
+    this.ttsEdgeClient.setExplicitDefaultVoice?.(null);
+    this.ttsReadestClient.setExplicitDefaultVoice?.(null);
+  }
+
+  #isLocalOnlyGlobalDefault(defaultVoice: GlobalDefaultVoice): string | null {
+    if (defaultVoice.engine !== 'custom-tts') return null;
+    const parsed = parseCustomVoiceId(defaultVoice.voiceId);
+    if (!parsed) return null;
+    // Fail-closed privacy invariant (P1-05): once a voice was saved as
+    // localOnly or belongs to a known local-only service, KEEP the lock
+    // engaged even if the service URL was later edited to a remote/cloud host
+    // so dispatch-time URL validation blocks it rather than silently leaking.
+    if (defaultVoice.localOnly || this.#isKnownLocalOnlyService(parsed.serviceId)) {
+      return parsed.serviceId;
+    }
+    return null;
+  }
+
+  #loadedVoicesForEngine(engine: string): TTSVoice[] | null {
+    switch (engine) {
+      case 'custom-tts':
+        return this.ttsCustomVoices;
+      case 'edge-tts':
+        return this.ttsEdgeVoices;
+      case 'readest-tts':
+        return this.ttsReadestVoices;
+      case 'native-tts':
+        return this.ttsNativeVoices;
+      case 'web-speech':
+        return this.ttsWebVoices;
+      default:
+        return null;
+    }
+  }
+
+  // Validates whether a non-local Global Default Voice actually exists and is
+  // enabled in the loaded catalog so we never display a deleted voice ID while
+  // speaking a different fallback voice (P2-01). Local-only defaults stay
+  // fail-closed so unknown_voice / local_hub_unreachable errors surface cleanly.
+  #isNonLocalGlobalDefaultAvailable(defaultVoice: GlobalDefaultVoice): boolean {
+    const voices = this.#loadedVoicesForEngine(defaultVoice.engine);
+    return !!voices?.some((v) => v.id === defaultVoice.voiceId && !v.disabled);
+  }
+
   #hydrateSelectedVoice(lang?: string): void {
     if (this.#pendingSwitch) return;
     if (this.narrationActive) {
@@ -648,6 +701,30 @@ export class TTSController extends EventTarget {
       TTSUtils.getPreferredVoice(this.ttsClient.name, MULTILINGUAL_LANG) ??
       (this.ttsClient.getVoiceId() || null);
     if (preferred) {
+      // When non-local voices are already loaded, avoid hydrating a stale/deleted
+      // voice ID that synthesis cannot actually play (P2-01). Keep only an
+      // actually valid current voice matching the language, else clear to null
+      // so playback resolves the exact language-matched fallback voice on boundary.
+      const loaded = this.#loadedVoicesForEngine(this.ttsClient.name);
+      if (
+        !this.#lockedLocalOnlyServiceId &&
+        loaded &&
+        loaded.length > 0 &&
+        !loaded.some((v) => v.id === preferred && !v.disabled)
+      ) {
+        const current = this.ttsClient.getVoiceId();
+        const code = targetLang ? speechLangCode(targetLang) : '';
+        const currentMatch = current
+          ? loaded.find(
+              (v) =>
+                v.id === current &&
+                !v.disabled &&
+                (!code || v.lang === MULTILINGUAL_LANG || speechLangCode(v.lang) === code),
+            )
+          : undefined;
+        this.#updateVoiceState({ selectedVoice: currentMatch?.id ?? null });
+        return;
+      }
       this.#updateVoiceState({ selectedVoice: preferred });
     }
   }
@@ -751,6 +828,18 @@ export class TTSController extends EventTarget {
       this.ttsClient = rollback.client;
     }
     this.#applyLocalOnlyLock(rollback.localOnlyServiceId);
+    this.#sessionVoiceOverridden = rollback.sessionVoiceOverridden;
+    this.#initialDefaultVoice = rollback.initialDefaultVoice;
+    if (
+      !rollback.sessionVoiceOverridden &&
+      rollback.initialDefaultVoice &&
+      rollback.client.name === rollback.initialDefaultVoice.engine
+    ) {
+      rollback.client.setExplicitDefaultVoice?.({
+        voiceId: rollback.initialDefaultVoice.voiceId,
+        lang: rollback.initialDefaultVoice.lang || MULTILINGUAL_LANG,
+      });
+    }
     if (rollback.voiceId) {
       await this.ttsClient.setVoice(rollback.voiceId);
     }
@@ -977,7 +1066,8 @@ export class TTSController extends EventTarget {
     } else {
       const { TTS } = await import('foliate-js/tts.js');
       const { textWalker } = await import('foliate-js/text-walker.js');
-      newTts = new TTS(
+      newTts = this.#createFoliateTTS(
+        TTS,
         doc,
         textWalker,
         this.#ttsNodeFilter,
@@ -1131,16 +1221,27 @@ export class TTSController extends EventTarget {
       availableClients.push(this.ttsCustomClient);
     }
     this.ttsClient = availableClients[0] || this.ttsWebClient;
+    const globalDefault = TTSUtils.getGlobalDefaultVoice?.() ?? null;
+    this.#initialDefaultVoice = globalDefault;
+    this.#sessionVoiceOverridden = false;
+    this.#clearClientExplicitDefaults();
     const preferredClientName = TTSUtils.getPreferredClient();
-    const lockedLocalService = this.#resolveLockedLocalService(
-      this.ttsLang || undefined,
-      preferredClientName,
-    );
+    const defaultLocalOnlyService = globalDefault
+      ? this.#isLocalOnlyGlobalDefault(globalDefault)
+      : null;
+    const lockedLocalService = globalDefault
+      ? defaultLocalOnlyService
+      : this.#resolveLockedLocalService(this.ttsLang || undefined, preferredClientName);
     this.#applyLocalOnlyLock(lockedLocalService);
     if (lockedLocalService) {
       // Strict fail-closed privacy lock: stay on the custom client even if
       // the local hub is offline or the service was disabled/removed.
       this.ttsClient = this.ttsCustomClient;
+    } else if (globalDefault) {
+      const defaultClient = availableClients.find((client) => client.name === globalDefault.engine);
+      if (defaultClient) {
+        this.ttsClient = defaultClient;
+      }
     } else if (preferredClientName) {
       const preferredClient = availableClients.find(
         (client) => client.name === preferredClientName,
@@ -1158,6 +1259,8 @@ export class TTSController extends EventTarget {
         customOk ? this.ttsCustomClient.getAllVoices() : [],
       ]);
 
+    this.setVolume(TTSUtils.getVolume?.() ?? 1);
+
     // A book that ships its own narration should be read by its narrator, not
     // synthesized — that is the whole point of having the recording. The
     // per-book `ttsUseNarration` opt-out (set when the reader picks a synthetic
@@ -1171,7 +1274,25 @@ export class TTSController extends EventTarget {
         this.ttsClient = this.ttsMediaOverlayClient;
       }
     }
-    this.#hydrateSelectedVoice();
+    if (globalDefault && !this.narrationActive && this.ttsClient.name === globalDefault.engine) {
+      const canApplyDefault =
+        !!lockedLocalService || this.#isNonLocalGlobalDefaultAvailable(globalDefault);
+      if (canApplyDefault) {
+        this.ttsClient.setExplicitDefaultVoice?.({
+          voiceId: globalDefault.voiceId,
+          lang: globalDefault.lang || MULTILINGUAL_LANG,
+        });
+        await this.ttsClient.setVoice(globalDefault.voiceId);
+        this.#updateVoiceState({ selectedVoice: globalDefault.voiceId });
+      } else {
+        // Non-local default voice was removed/disabled upstream: fall back cleanly
+        // so displayed selectedVoice matches what actually speaks.
+        this.#initialDefaultVoice = null;
+        this.#hydrateSelectedVoice();
+      }
+    } else {
+      this.#hydrateSelectedVoice();
+    }
   }
 
   get narrationAvailable(): boolean {
@@ -1581,6 +1702,24 @@ export class TTSController extends EventTarget {
     this.#skipEmbeddedTranslation = enabled;
   }
 
+  #ttsOptions(): { maxClauseLength: number } | undefined {
+    return isVoiceAppLocal() ? { maxClauseLength: 45 } : undefined;
+  }
+
+  #createFoliateTTS(
+    TTSClass: typeof import('foliate-js/tts.js').TTS,
+    doc: Document,
+    textWalkerFn: typeof import('foliate-js/text-walker.js').textWalker,
+    nodeFilter: ((node: Node) => number) | undefined,
+    highlight: (range: Range) => void,
+    granularity: TTSGranularity,
+  ) {
+    const opts = this.#ttsOptions();
+    return opts
+      ? new TTSClass(doc, textWalkerFn, nodeFilter, highlight, granularity, opts)
+      : new TTSClass(doc, textWalkerFn, nodeFilter, highlight, granularity);
+  }
+
   #createNodeFilter() {
     return createTTSNodeFilter({ skipEmbeddedTranslation: this.#skipEmbeddedTranslation });
   }
@@ -1637,6 +1776,62 @@ export class TTSController extends EventTarget {
       if (position !== null) this.ttsClient.setNextChunkPosition?.(position);
     }
     return ssml;
+  }
+
+  /**
+   * Jump directly to a visible range (or section start for fixed-layout pages
+   * without a text range) inside the EXISTING controller without tearing down
+   * engines, preserving the active voice, local-only privacy lock, timer, and
+   * volume. Guarded by a monotonic jump sequence so concurrent stop/pause/voice
+   * switch/jump actions cleanly cancel stale async work.
+   */
+  async jumpToRange(
+    range: Range | null,
+    sectionIndex?: number,
+    play = true,
+  ): Promise<'ok' | 'cancelled' | 'no-text'> {
+    const seq = ++this.#jumpSeq;
+    await this.#stopInternal(false, false, true);
+    if (seq !== this.#jumpSeq || this.#terminated) return 'cancelled';
+
+    const targetSection =
+      typeof sectionIndex === 'number' && sectionIndex >= 0
+        ? sectionIndex
+        : (this.#getPrimaryContent()?.index ?? Math.max(this.#ttsSectionIndex, 0));
+    // Check both #ttsSectionIndex AND #ttsTextSectionIndex: an earlier in-flight
+    // #initTTSForSection updates #ttsSectionIndex before its new doc/TTS loads,
+    // so checking only #ttsSectionIndex would skip re-init and read the old doc.
+    if (
+      this.#ttsSectionIndex !== targetSection ||
+      this.#ttsTextSectionIndex !== targetSection ||
+      !this.#getTts()
+    ) {
+      const ok = await this.#initTTSForSection(targetSection);
+      if (seq !== this.#jumpSeq || this.#terminated) return 'cancelled';
+      if (
+        !ok ||
+        this.#ttsSectionIndex !== targetSection ||
+        this.#ttsTextSectionIndex !== targetSection
+      ) {
+        return 'cancelled';
+      }
+    }
+    const ssml = range ? this.startFromRange(range, targetSection) : this.#getTts()?.start();
+    if (!ssml) {
+      this.state = 'stop-paused';
+      this.#syncAudioKeepAlive();
+      return 'no-text';
+    }
+    const lang = parseSSMLLang(ssml, this.ttsLang) || this.ttsLang;
+    if (lang && lang !== this.ttsLang) {
+      await this.setLang(lang);
+      if (seq !== this.#jumpSeq || this.#terminated) return 'cancelled';
+    }
+    if (!play) this.state = 'forward-paused';
+    await this.#handleNavigationWithSSML(ssml, play);
+    if (seq !== this.#jumpSeq || this.#terminated) return 'cancelled';
+    if (!play) this.reapplyCurrentHighlight();
+    return 'ok';
   }
 
   async #initTTSForSection(sectionIndex: number): Promise<boolean> {
@@ -1744,7 +1939,14 @@ export class TTSController extends EventTarget {
     this.#ttsGranularity = granularity;
 
     this.#ttsNodeFilter = this.#createNodeFilter();
-    this.#tts = new TTS(doc, textWalker, this.#ttsNodeFilter, this.#getHighlighter(), granularity);
+    this.#tts = this.#createFoliateTTS(
+      TTS,
+      doc,
+      textWalker,
+      this.#ttsNodeFilter,
+      this.#getHighlighter(),
+      granularity,
+    );
     this.view.tts = this.#tts;
     this.#ttsTextSectionIndex = sectionIndex;
     console.log(`[TTS] Initialized TTS for section ${sectionIndex}`);
@@ -1800,12 +2002,11 @@ export class TTSController extends EventTarget {
     } else {
       const { getSentences } = await import('foliate-js/tts.js');
       const { textWalker } = await import('foliate-js/text-walker.js');
-      for (const entry of getSentences(
-        doc,
-        textWalker,
-        this.#ttsNodeFilter,
-        this.#ttsGranularity,
-      )) {
+      const opts = this.#ttsOptions();
+      const entries = opts
+        ? getSentences(doc, textWalker, this.#ttsNodeFilter, this.#ttsGranularity, opts)
+        : getSentences(doc, textWalker, this.#ttsNodeFilter, this.#ttsGranularity);
+      for (const entry of entries) {
         const text = entry.range.toString();
         sentences.push({
           ...entry,
@@ -1920,14 +2121,19 @@ export class TTSController extends EventTarget {
     return this.ttsEdgeClient;
   }
 
-  // Library downloads need only the remembered synthetic voice, never a
+  // Library downloads need only the remembered synthetic voice (honoring any
+  // explicit Global Default Voice and local-only privacy lock first), never a
   // playback session, media overlay, or the system speech engine.
   async initDownloads(lang: string) {
-    const preferred = TTSUtils.getPreferredClient(lang);
+    const globalDefault = TTSUtils.getGlobalDefaultVoice?.() ?? null;
+    const preferred = globalDefault?.engine ?? TTSUtils.getPreferredClient(lang);
     const storage = this.#cacheStore?.canStoreDownloads();
     this.ttsLang = lang;
     const lockedLocalService =
-      this.#lockedLocalOnlyServiceId ?? this.#resolveLockedLocalService(lang, preferred);
+      this.#lockedLocalOnlyServiceId ??
+      (globalDefault
+        ? this.#isLocalOnlyGlobalDefault(globalDefault)
+        : this.#resolveLockedLocalService(lang, preferred));
     if (lockedLocalService) {
       this.#applyLocalOnlyLock(lockedLocalService);
       const [available] = await Promise.all([
@@ -1941,6 +2147,12 @@ export class TTSController extends EventTarget {
         });
       }
       this.ttsCustomClient.setPrimaryLang(lang);
+      if (globalDefault?.engine === this.ttsCustomClient.name) {
+        this.ttsCustomClient.setExplicitDefaultVoice?.({
+          voiceId: globalDefault.voiceId,
+          lang: globalDefault.lang || MULTILINGUAL_LANG,
+        });
+      }
       const voice = await this.ttsCustomClient.selectDownloadVoice(this.ttsTargetLang || lang);
       if (!voice) {
         throw new TTSVoiceFatalError(
@@ -1961,6 +2173,12 @@ export class TTSController extends EventTarget {
       if (!available) break;
       if (!initialized) continue;
       client.setPrimaryLang(lang);
+      if (globalDefault && client.name === globalDefault.engine) {
+        client.setExplicitDefaultVoice?.({
+          voiceId: globalDefault.voiceId,
+          lang: globalDefault.lang || MULTILINGUAL_LANG,
+        });
+      }
       const voice = await client.selectDownloadVoice(this.ttsTargetLang || lang);
       if (!voice) continue;
       this.ttsClient = client;
@@ -2012,14 +2230,18 @@ export class TTSController extends EventTarget {
       if (!supported.includes(granularity)) granularity = supported[0]!;
 
       const speakable: SectionMark[] = [];
-      for (const entry of getSentences(doc, textWalker, nodeFilter, granularity)) {
+      const opts = this.#ttsOptions();
+      const sentenceEntries = opts
+        ? getSentences(doc, textWalker, nodeFilter, granularity, opts)
+        : getSentences(doc, textWalker, nodeFilter, granularity);
+      for (const entry of sentenceEntries) {
         if (isSpeakable(entry.range.toString())) speakable.push(manifestMark(entry));
       }
       // Per-sentence language + preprocessed text: identical to what
       // playback synthesizes, so the computed cache keys match. A no-op
       // highlighter: this throwaway instance only generates SSML and must
       // never draw on the live view.
-      const tts = new TTS(doc, textWalker, nodeFilter, () => {}, granularity);
+      const tts = this.#createFoliateTTS(TTS, doc, textWalker, nodeFilter, () => {}, granularity);
       // Marks by the label of their sentence, as playback locates them. A
       // sentence can have several (an <em> it starts in, or a span in
       // another language, splits it) or none (Read Aloud text left it out).
@@ -2056,7 +2278,14 @@ export class TTSController extends EventTarget {
     const doc = await this.#createSectionDoc(section);
     const { TTS } = await import('foliate-js/tts.js');
     const { textWalker } = await import('foliate-js/text-walker.js');
-    const tts = new TTS(doc, textWalker, this.#createNodeFilter(), () => {}, 'sentence');
+    const tts = this.#createFoliateTTS(
+      TTS,
+      doc,
+      textWalker,
+      this.#createNodeFilter(),
+      () => {},
+      'sentence',
+    );
     const characters = this.getRoles?.()?.characters ?? [];
     const paragraphs: Dialogue[] = [];
     for (let ssml = tts.start(); ssml; ssml = tts.next()) {
@@ -2204,7 +2433,14 @@ export class TTSController extends EventTarget {
     const known = await this.#loadSpeakers(this.#ttsSectionIndex);
     const { TTS } = await import('foliate-js/tts.js');
     const { textWalker } = await import('foliate-js/text-walker.js');
-    const tts = new TTS(doc, textWalker, this.#ttsNodeFilter, () => {}, this.#ttsGranularity);
+    const tts = this.#createFoliateTTS(
+      TTS,
+      doc,
+      textWalker,
+      this.#ttsNodeFilter,
+      () => {},
+      this.#ttsGranularity,
+    );
     const speech = new Map<string, Set<Speech>>();
     let ssml = tts.start();
     for (let blockIndex = 0; ssml; blockIndex++) {
@@ -2964,7 +3200,8 @@ export class TTSController extends EventTarget {
       const doc = await this.#createSectionDoc(section);
       const { TTS } = await import('foliate-js/tts.js');
       const { textWalker } = await import('foliate-js/text-walker.js');
-      const tts = new TTS(
+      const tts = this.#createFoliateTTS(
+        TTS,
         doc,
         textWalker,
         this.#createNodeFilter(),
@@ -3704,6 +3941,7 @@ export class TTSController extends EventTarget {
   }
 
   async pause() {
+    this.#jumpSeq++;
     this.#activeSwitchShouldResume = false;
     if (this.#pendingSwitch || this.#activeSwitchInFlight) {
       this.#voiceSwitchSeq++;
@@ -3757,14 +3995,15 @@ export class TTSController extends EventTarget {
   }
 
   async stop(handover = false) {
-    return this.#stopInternal(handover, false);
+    return this.#stopInternal(handover, false, false);
   }
 
-  async #stopInternal(handover = false, forVoiceSwitch = false) {
+  async #stopInternal(handover = false, forVoiceSwitch = false, preserveJumpSeq = false) {
     this.#awaitingAudioSince = null;
     let needsRollback = false;
     // A handover (the next paragraph starting) keeps them: they are its audio.
     if (!handover) {
+      if (!preserveJumpSeq) this.#jumpSeq++;
       this.#withdrawPreloads();
       this.#currentParagraphMarkNames = [];
       this.#currentParagraphAudibleIndex = -1;
@@ -3940,6 +4179,41 @@ export class TTSController extends EventTarget {
   async setLang(lang: string) {
     this.ttsLang = lang;
     if (this.#ttsDoc) this.#setPDFTextLang(this.#ttsDoc);
+    // Honor an explicit Global Default Voice until the user performs an
+    // in-session voice switch, so opening any book starts on their chosen
+    // default model instead of drifting onto a previously casual-tested voice.
+    if (this.#initialDefaultVoice && !this.#sessionVoiceOverridden && !this.narrationActive) {
+      const globalDefault = this.#initialDefaultVoice;
+      const defaultLocalOnly = this.#isLocalOnlyGlobalDefault(globalDefault);
+      if (defaultLocalOnly) {
+        this.#applyLocalOnlyLock(defaultLocalOnly);
+        this.ttsClient = this.ttsCustomClient;
+        this.ttsClient.setExplicitDefaultVoice?.({
+          voiceId: globalDefault.voiceId,
+          lang: globalDefault.lang || MULTILINGUAL_LANG,
+        });
+        await this.ttsClient.setVoice(globalDefault.voiceId);
+        this.setPrimaryLang(lang);
+        this.#updateVoiceState({ selectedVoice: globalDefault.voiceId });
+        return;
+      }
+      const defaultClient = this.#availableClients.find(
+        (client) => client.name === globalDefault.engine,
+      );
+      if (defaultClient && this.#isNonLocalGlobalDefaultAvailable(globalDefault)) {
+        this.#applyLocalOnlyLock(null);
+        this.ttsClient = defaultClient;
+        this.ttsClient.setExplicitDefaultVoice?.({
+          voiceId: globalDefault.voiceId,
+          lang: globalDefault.lang || MULTILINGUAL_LANG,
+        });
+        await this.ttsClient.setVoice(globalDefault.voiceId);
+        this.setPrimaryLang(lang);
+        this.#updateVoiceState({ selectedVoice: globalDefault.voiceId });
+        return;
+      }
+      this.#initialDefaultVoice = null;
+    }
     // The engine chosen for this language (its default voice) wins over the
     // global one; the book's own narration wins over both.
     const preferred = TTSUtils.getPreferredClientForLang(lang);
@@ -3999,6 +4273,27 @@ export class TTSController extends EventTarget {
     if (!this.terminated) {
       this.dispatchEvent(new CustomEvent('tts-rate-change', { detail: { rate } }));
     }
+  }
+
+  getVolume(): number {
+    return this.ttsVolume;
+  }
+
+  setVolume(volume: number): number {
+    const clamped = Number.isFinite(volume)
+      ? Math.round(Math.min(1, Math.max(0, volume)) * 100) / 100
+      : 1;
+    this.ttsVolume = clamped;
+    (this.ttsCustomClient as TTSClient).setVolume?.(clamped);
+    (this.ttsEdgeClient as TTSClient).setVolume?.(clamped);
+    (this.ttsReadestClient as TTSClient).setVolume?.(clamped);
+    (this.ttsWebClient as TTSClient).setVolume?.(clamped);
+    (this.ttsNativeClient as TTSClient | undefined)?.setVolume?.(clamped);
+    (this.ttsMediaOverlayClient as TTSClient).setVolume?.(clamped);
+    if (!this.terminated) {
+      this.dispatchEvent(new CustomEvent('tts-volume-change', { detail: { volume: clamped } }));
+    }
+    return clamped;
   }
 
   async refreshVoices(force = true): Promise<TTSVoice[]> {
@@ -4076,6 +4371,7 @@ export class TTSController extends EventTarget {
     lang: string,
     options?: { resume?: boolean },
   ): Promise<boolean> {
+    this.#jumpSeq++;
     const seq = ++this.#voiceSwitchSeq;
     const willResume = this.#activeSwitchInFlight
       ? this.#activeSwitchShouldResume || this.state === 'playing' || !!options?.resume
@@ -4086,8 +4382,12 @@ export class TTSController extends EventTarget {
         voiceId: this.#selectedVoice || this.ttsClient.getVoiceId() || '',
         localOnlyServiceId: this.#lockedLocalOnlyServiceId,
         useNarration: this.#useNarration,
+        sessionVoiceOverridden: this.#sessionVoiceOverridden,
+        initialDefaultVoice: this.#initialDefaultVoice,
       };
     }
+    this.#sessionVoiceOverridden = true;
+    this.#clearClientExplicitDefaults();
     this.#activeSwitchInFlight = true;
     this.#activeSwitchShouldResume = willResume;
     this.#lastError = null;
@@ -4166,6 +4466,9 @@ export class TTSController extends EventTarget {
   }
 
   async setVoice(voiceId: string, lang: string) {
+    this.#jumpSeq++;
+    this.#sessionVoiceOverridden = true;
+    this.#clearClientExplicitDefaults();
     const seq = ++this.#voiceSwitchSeq;
     this.#pendingSwitch = null;
     this.#failedSwitch = null;
