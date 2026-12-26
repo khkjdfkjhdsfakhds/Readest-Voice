@@ -151,7 +151,7 @@ export function migrateLibraryThenSort(settings: SystemSettings): void {
 
 export async function loadSettings(ctx: Context): Promise<SystemSettings> {
   const voiceSystemDefaults: Partial<SystemSettings> = isVoiceAppLocal()
-    ? { autoCheckUpdates: false, openBookInNewWindow: false }
+    ? { autoCheckUpdates: false, openBookInNewWindow: false, autoImportBooksOnOpen: true }
     : {};
   const voiceReadDefaults: Partial<ReadSettings> = isVoiceAppLocal()
     ? { isSideBarPinned: false }

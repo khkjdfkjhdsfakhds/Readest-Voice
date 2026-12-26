@@ -32,6 +32,8 @@ use tauri_plugin_sign_in_with_apple as _;
 
 #[cfg(desktop)]
 use tauri::{Listener, Url};
+#[cfg(desktop)]
+static MAIN_WINDOW_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 mod atomic_write;
 mod backup_zip;
 #[cfg(target_os = "macos")]
@@ -1237,6 +1239,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             macos::menu::setup_macos_menu(app.handle())?;
 
+            MAIN_WINDOW_READY.store(true, std::sync::atomic::Ordering::SeqCst);
             app.handle().emit("window-ready", ()).unwrap();
 
             Ok(())
@@ -1253,13 +1256,32 @@ pub fn run() {
                             .into_iter()
                             .filter_map(|url| url.to_file_path().ok())
                             .collect::<Vec<_>>();
+                        if files.is_empty() {
+                            return;
+                        }
 
-                        let app_handler_clone = app_handle.clone();
                         allow_file_in_scopes(app_handle, files.clone());
-                        app_handle.listen("window-ready", move |_| {
-                            println!("Window is ready, proceeding to handle files.");
-                            set_window_open_with_files(&app_handler_clone, files.clone());
-                        });
+                        if MAIN_WINDOW_READY.load(std::sync::atomic::Ordering::SeqCst) {
+                            let payload = serde_json::json!({
+                                "files": files
+                                    .iter()
+                                    .map(|f| f.to_string_lossy().to_string())
+                                    .collect::<Vec<_>>()
+                            });
+                            let _ = app_handle.emit("open-files", payload);
+                            if let Some(window) = app_handle.get_webview_window("main") {
+                                macos::window::restore_main_window_frame(&window);
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                                let _ = window.unminimize();
+                            }
+                        } else {
+                            let app_handler_clone = app_handle.clone();
+                            app_handle.listen("window-ready", move |_| {
+                                println!("Window is ready, proceeding to handle files.");
+                                set_window_open_with_files(&app_handler_clone, files.clone());
+                            });
+                        }
                     }
                     // When the user reopens the app from the dock after closing all
                     // windows, re-show the main window instead of leaving the dock
