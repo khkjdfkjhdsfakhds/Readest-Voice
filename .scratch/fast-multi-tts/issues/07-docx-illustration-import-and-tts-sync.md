@@ -4,9 +4,9 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A real `.docx` test fixture containing Chinese paragraphs before and after an embedded raster image converts through the real (non-mocked) Mammoth → EPUB pipeline into a valid EPUB containing the image asset and intact paragraph sequence.
-- [ ] Converted `.docx` books persist cleanly in storage and reload with images and text intact after simulated reopen/restart.
-- [ ] Any bugs uncovered in Mammoth image extraction, HTML/XHTML sanitization, or TTS sentence segmentation around inline/block images are fixed with regression tests.
-- [ ] Automated tests verify text ordering, image resource presence inside the generated EPUB archive, and clean TTS mark extraction across paragraphs before and after the image.
+- [x] A real `.docx` test fixture containing Chinese paragraphs before and after an embedded raster image converts through the real (non-mocked) Mammoth → EPUB pipeline into a valid EPUB containing the image asset and intact paragraph sequence.
+- [x] Converted `.docx` books persist cleanly in storage and reload with images and text intact after simulated reopen/restart.
+- [x] Any bugs uncovered in Mammoth image extraction, HTML/XHTML sanitization, or TTS sentence segmentation around inline/block images are fixed with regression tests.
+- [x] Automated tests verify text ordering, image resource presence inside the generated EPUB archive, and clean TTS mark extraction across paragraphs before and after the image.

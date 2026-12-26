@@ -28,6 +28,7 @@ import {
 } from './constants';
 import { DEFAULT_AI_SETTINGS } from './ai/constants';
 import { getTargetLang, isCJKEnv } from '@/utils/misc';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { safeLoadJSON, safeSaveJSON } from './persistence';
 import { ensureDeviceIdentity } from './deviceIdentity';
 
@@ -124,9 +125,13 @@ export function migrateLibraryThenSort(settings: SystemSettings): void {
 }
 
 export async function loadSettings(ctx: Context): Promise<SystemSettings> {
+  const voiceSystemDefaults: Partial<SystemSettings> = isVoiceAppLocal()
+    ? { autoCheckUpdates: false }
+    : {};
   const defaultSettings: SystemSettings = {
     ...DEFAULT_SYSTEM_SETTINGS,
     ...(ctx.isMobile ? DEFAULT_MOBILE_SYSTEM_SETTINGS : {}),
+    ...voiceSystemDefaults,
     version: SYSTEM_SETTINGS_VERSION,
     localBooksDir: await ctx.fs.getPrefix('Books'),
     koreaderSyncDeviceId: uuidv4(),
@@ -160,6 +165,7 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
   settings = {
     ...DEFAULT_SYSTEM_SETTINGS,
     ...(ctx.isMobile ? DEFAULT_MOBILE_SYSTEM_SETTINGS : {}),
+    ...voiceSystemDefaults,
     ...settings,
   };
   settings.globalReadSettings = {

@@ -1,0 +1,23 @@
+{
+  "productName": "Readest Voice",
+  "mainBinaryName": "readest-voice",
+  "identifier": "com.readest.voice.local",
+  "build": {
+    "beforeBuildCommand": "pnpm build:voice-frontend"
+  },
+  "bundle": {
+    "targets": ["app"],
+    "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": []
+      }
+    },
+    "updater": {
+      "pubkey": "",
+      "endpoints": []
+    }
+  }
+}
