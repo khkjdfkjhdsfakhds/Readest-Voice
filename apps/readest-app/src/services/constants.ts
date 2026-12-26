@@ -1178,7 +1178,7 @@ export const WEEKLY_AI_CREDITS: UserQuota = {
 // Readest Voice previews: one sample of at most this many characters, open to
 // any signed-in reader, within this daily allowance when their plan's quota is
 // smaller (about 30 typical samples).
-export const READEST_VOICE_PREVIEW_MAX_CHARS = 400;
+export { READEST_VOICE_PREVIEW_MAX_CHARS } from './tts/previewLimits';
 export const READEST_VOICE_PREVIEW_DAILY_CHARS = 6_000;
 
 export const DOUBLE_CLICK_INTERVAL_THRESHOLD_MS = 250;

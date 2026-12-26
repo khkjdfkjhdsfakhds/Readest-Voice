@@ -239,7 +239,7 @@ const FoliateViewer: React.FC<{
   const paragraphBarHeight = useReaderStore((s) =>
     s.paragraphBar?.bookKey === bookKey ? s.paragraphBar.height : 0,
   );
-  const ttsAudioTransport = useReaderStore((s) => !!s.viewStates[bookKey]?.ttsAudioTransport);
+  const ttsAudioTransport = useReaderStore((s) => !!s.viewStates?.[bookKey]?.ttsAudioTransport);
   const getParallels = useParallelViewStore((s) => s.getParallels);
   const getSectionOffset = useParallelViewStore((s) => s.getSectionOffset);
   const getBookData = useBookDataStore((s) => s.getBookData);
@@ -1453,11 +1453,11 @@ const FoliateViewer: React.FC<{
     // Only the persistent 'minimal' card reserves a band; the 'full' one
     // auto-hides with the toolbar and overlaps instead (#5310).
     const safeAreaBottom = gridInsets.bottom * 0.33;
-    const activeParagraphBar = useReaderStore.getState().paragraphBar;
+    const activeParagraphBar = useReaderStore.getState?.()?.paragraphBar;
+    const rawParagraphBarHeight =
+      activeParagraphBar?.bookKey === bookKey ? activeParagraphBar.height : paragraphBarHeight;
     const paragraphBarOffset =
-      activeParagraphBar?.bookKey === bookKey
-        ? Math.max(0, activeParagraphBar.height - safeAreaBottom)
-        : 0;
+      rawParagraphBarHeight > 0 ? Math.max(0, rawParagraphBarHeight - safeAreaBottom) : 0;
     const miniPlayerClearance = viewState?.ttsEnabled
       ? getTTSMiniPlayerClearance(viewSettings, safeAreaBottom, {
           voiceBar: !viewState.ttsAudioTransport && !ttsAudioTransport && isVoiceAppLocal(),

@@ -1,4 +1,4 @@
-import { READEST_VOICE_PREVIEW_MAX_CHARS } from '@/services/constants';
+import { READEST_VOICE_PREVIEW_MAX_CHARS } from './previewLimits';
 import { estimateSentenceSeconds } from './ttsDuration';
 
 // What a voice preview reads: whole sentences from the page being read, else a

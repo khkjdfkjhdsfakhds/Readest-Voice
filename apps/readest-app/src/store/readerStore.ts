@@ -701,7 +701,9 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     set((state) =>
       withViewState(state, key, {
         ttsEnabled: enabled,
-        ...(enabled ? {} : { ttsAudioTransport: false }),
+        ...(!enabled && state.viewStates[key]?.ttsAudioTransport
+          ? { ttsAudioTransport: false }
+          : {}),
       }),
     ),
 

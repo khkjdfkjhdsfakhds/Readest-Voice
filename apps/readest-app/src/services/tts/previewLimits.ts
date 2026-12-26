@@ -1,0 +1,1 @@
+export const READEST_VOICE_PREVIEW_MAX_CHARS = 400;

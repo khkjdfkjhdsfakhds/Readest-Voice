@@ -204,7 +204,7 @@ export class BufferedTTSClient implements TTSClient {
     this.#player = appService?.isIOSApp ? new NativeAudioPlayer() : new WebAudioPlayer();
     this.#volume = TTSUtils.getVolume?.() ?? 1;
     if (this.#player instanceof WebAudioPlayer) {
-      this.#player.setVolume(this.#volume);
+      this.#player.setVolume?.(this.#volume);
     }
   }
 
@@ -1481,7 +1481,7 @@ export class BufferedTTSClient implements TTSClient {
     const clamped = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1;
     this.#volume = clamped;
     if (this.#player instanceof WebAudioPlayer) {
-      this.#player.setVolume(clamped);
+      this.#player.setVolume?.(clamped);
     }
   }
 

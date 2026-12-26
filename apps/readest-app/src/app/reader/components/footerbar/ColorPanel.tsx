@@ -12,6 +12,7 @@ import { saveSysSettings } from '@/helpers/settings';
 import { customThemeToTheme, themes } from '@/styles/themes';
 import { debounce } from '@/utils/debounce';
 import { nextThemeMode } from '@/utils/ambientLight';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import Slider from '@/components/Slider';
 import { ANDROID_BOTTOM_INSET } from './utils';
 
@@ -42,9 +43,13 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
   const { themeMode, themeColor, isDarkMode, setThemeMode, setThemeColor } = useThemeStore();
 
   const customThemes = settings.globalReadSettings?.customThemes;
+  const builtInThemes = useMemo(
+    () => (isVoiceAppLocal() ? themes : themes.filter((t) => t.name !== 'paper')),
+    [],
+  );
   const allThemes = useMemo(
-    () => themes.concat((customThemes ?? []).map(customThemeToTheme)),
-    [customThemes],
+    () => builtInThemes.concat((customThemes ?? []).map(customThemeToTheme)),
+    [builtInThemes, customThemes],
   );
   const currentTheme = allThemes.find((t) => t.name === themeColor) || themes[0]!;
 
