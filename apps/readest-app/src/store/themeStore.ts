@@ -149,7 +149,7 @@ const getInitialThemeColor = (): string => {
   if (typeof window !== 'undefined' && localStorage) {
     return localStorage.getItem('themeColor') || getDefaultThemeColor();
   }
-  return 'default';
+  return getDefaultThemeColor();
 };
 
 const getInitialLibraryThemeMode = (): ThemeMode | null => {
@@ -426,16 +426,17 @@ export const useThemeStore = create<ThemeState>((set, get) => {
     // "Reset to defaults" has to drop the library override too, otherwise a
     // decoupled library keeps its old look and the reset looks broken.
     resetThemeScopes: () => {
+      const defaultThemeColor = getDefaultThemeColor();
       if (typeof window !== 'undefined' && localStorage) {
         localStorage.setItem('themeMode', 'auto');
-        localStorage.setItem('themeColor', 'default');
+        localStorage.setItem('themeColor', defaultThemeColor);
         localStorage.removeItem(LIBRARY_THEME_MODE_KEY);
         localStorage.removeItem(LIBRARY_THEME_COLOR_KEY);
       }
       const activeMode = applyActiveScope(
         {
           readerThemeMode: 'auto',
-          readerThemeColor: 'default',
+          readerThemeColor: defaultThemeColor,
           libraryThemeMode: null,
           libraryThemeColor: null,
         },

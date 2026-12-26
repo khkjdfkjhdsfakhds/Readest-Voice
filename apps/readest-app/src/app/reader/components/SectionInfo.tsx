@@ -14,6 +14,7 @@ import {
   getVerticalChromeBand,
 } from '@/utils/insets';
 import { getBookDataAttributes } from '@/utils/book';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import {
   getChromeChip,
   getChromeFontSize,
@@ -33,6 +34,8 @@ interface SectionInfoProps {
   gridInsets: Insets;
   // The spread's Column Gap (px) in effect, 0 when none (getSpreadColumnGap).
   columnGap?: number;
+  // Live column count reported by the renderer (1 single-column, >= 2 spread).
+  columnCount?: number;
   // Rounded screen corners the title runs into when it is lifted.
   cornerRadii?: CornerRadii;
   // A fixed-layout page that runs past the viewport (usePageOverflow).
@@ -49,6 +52,7 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
   contentInsets,
   gridInsets,
   columnGap = 0,
+  columnCount = 1,
   cornerRadii = NO_CORNERS,
   hidden = false,
 }) => {
@@ -84,12 +88,22 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
     isVertical,
     bandReserved: !isScrolled || !bookData?.isFixedLayout,
   });
-  const textColor = getChromeTextColor(viewSettings, isEink);
+  const textColor = getChromeTextColor(viewSettings, isEink, !!bookData?.isFixedLayout);
   const fontSize = getChromeFontSize(viewSettings, isEink);
   // Once the reader styles the chrome themselves the blend has to stand down:
   // it inverts their text color, and differencing a child that carries its own
   // background paints it solid black (#5342).
   const blended = !!bookData?.isFixedLayout && !isEink && !isChromeStyled(viewSettings);
+  const bookTitle = bookData?.book?.title?.trim() || '';
+  const isDualColumnHeader =
+    isVoiceAppLocal() &&
+    columnCount >= 2 &&
+    !isScrolled &&
+    !isVertical &&
+    !isEink &&
+    !bookData?.isFixedLayout;
+  const isHeaderTextHidden =
+    !isVertical && (hoveredBookKey == bookKey || (hoveredBookKey && appService?.isMobile));
 
   // Per side: a Duo status strip widens only one inset (#6307). Half the page
   // margin past the safe-area inset, matching the paginator's gutter, or the
@@ -142,6 +156,7 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
       <div
         className={clsx(
           'sectioninfo absolute flex items-center overflow-hidden font-sans',
+          isDualColumnHeader && 'justify-between',
           // A lifted band overlaps the notch mask (z-10) and must win as the
           // later sibling — z-auto would lose to any positive z. Only when
           // lifted: an unconditional z-10 also covers the desktop HeaderBar
@@ -176,6 +191,7 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
                 top: `${band.top}px`,
                 paddingLeft: sidePadding('left'),
                 paddingRight: sidePadding('right'),
+                ...(isDualColumnHeader ? { columnGap: `${Math.max(columnGap, 24)}px` } : {}),
                 width: '100%',
                 height: `${band.height}px`,
               }),
@@ -190,21 +206,36 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
             // handwriting canvas (a later z-auto sibling) still take their
             // input there. A blended title stays under the ruler: differenced
             // against the dimmed page it would turn gray on gray.
-            'pointer-events-none text-center',
+            'pointer-events-none',
+            isDualColumnHeader
+              ? 'min-w-0 max-w-[48%] truncate text-start'
+              : clsx('text-center', !isVertical && 'line-clamp-1'),
             viewSettings.readingRulerEnabled && !blended && 'z-[6]',
-            isVertical ? '' : 'line-clamp-1',
             // Shrink-wraps around the title (the span is a flex item), so the
             // header never becomes the full-width opaque bar of #4157.
             chip && section && 'section-pill eink-bordered rounded-md px-1.5',
             chip?.kind === 'theme' && section && 'bg-base-100/85',
-            !isVertical &&
-              (hoveredBookKey == bookKey || (hoveredBookKey && appService?.isMobile)) &&
-              'hidden',
+            isHeaderTextHidden && 'hidden',
           )}
           style={chip?.kind === 'custom' && section ? { backgroundColor: chip.color } : undefined}
         >
           {section || ''}
         </span>
+        {isDualColumnHeader && bookTitle && (
+          <span
+            aria-label={_('Book Title') + `: ${bookTitle}`}
+            className={clsx(
+              'pointer-events-none ms-auto min-w-0 max-w-[48%] truncate text-end',
+              viewSettings.readingRulerEnabled && !blended && 'z-[6]',
+              chip && 'section-pill eink-bordered rounded-md px-1.5',
+              chip?.kind === 'theme' && 'bg-base-100/85',
+              isHeaderTextHidden && 'hidden',
+            )}
+            style={chip?.kind === 'custom' ? { backgroundColor: chip.color } : undefined}
+          >
+            {bookTitle}
+          </span>
+        )}
       </div>
     </>
   );

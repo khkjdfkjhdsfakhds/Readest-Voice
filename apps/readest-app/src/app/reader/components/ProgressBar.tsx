@@ -341,7 +341,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
       chip?.kind === 'theme' && 'bg-base-100/85',
     );
   const pillStyle = chip?.kind === 'custom' ? { backgroundColor: chip.color } : undefined;
-  const textColor = getChromeTextColor(viewSettings, isEink);
+  const textColor = getChromeTextColor(viewSettings, isEink, !!bookData?.isFixedLayout);
   const fontSize = getChromeFontSize(viewSettings, isEink);
   // In scrolled mode the pages stop above that band, and above the one the
   // minimal Read Aloud player keeps clear, so the info is below them if its
