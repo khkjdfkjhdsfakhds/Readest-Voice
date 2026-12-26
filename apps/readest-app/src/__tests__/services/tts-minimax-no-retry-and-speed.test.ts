@@ -447,6 +447,55 @@ describe('Zero blind client-side retries on MiniMax timeouts & zero-call speed a
     await controller.stop();
   });
 
+  it('P0-04 (concurrent, disk cache off): live playback joins an IN-FLIGHT MiniMax preload and sends only 1 upstream call even if preload signal aborts', async () => {
+    setupMinimaxVoices();
+    const para1 =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+      '<mark name="0"/>短段切换时并发共享进行中的预读请求。</speak>';
+
+    const controller = new TTSController(null, makeView(para1), true);
+    controller.setCustomTTSServices(() => getVoiceLocalTTSPresets());
+    await controller.init();
+    await controller.setLang('zh-CN');
+    await controller.setVoice('cloud-minimax-turbo:female-shaonv', 'zh-CN');
+
+    fetchMock.mockClear();
+    let resolveInflight!: (res: Response) => void;
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveInflight = resolve;
+        }),
+    );
+
+    // 1. Cross-paragraph preload starts and is STILL IN-FLIGHT (not resolved yet!).
+    const preloadAbort = new AbortController();
+    const preloadPromise = controller.preloadSSML(para1, preloadAbort.signal);
+    await vi.waitFor(() => expect(speechCalls()).toHaveLength(1));
+
+    // 2. Playback reaches para1 while preload is still pending -> MUST join the in-flight request!
+    const speakPromise = controller.speak(para1);
+    await flush(5);
+    expect(speechCalls()).toHaveLength(1);
+
+    // 3. Even if preload's abort controller fires on paragraph handover, live playback keeps the shared request alive!
+    preloadAbort.abort();
+    await preloadPromise;
+
+    resolveInflight(
+      new Response(new ArrayBuffer(24000), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      }),
+    );
+    await speakPromise;
+    await flush();
+
+    // Strictly 1 upstream MiniMax call total!
+    expect(speechCalls()).toHaveLength(1);
+    await controller.stop();
+  });
+
   it('P1-10: retrying one failed sentence/error does NOT clear unrelated MiniMax billing failure records', async () => {
     setupMinimaxVoices();
     const paraA =

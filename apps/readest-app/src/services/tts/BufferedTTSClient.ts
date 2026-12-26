@@ -172,6 +172,19 @@ export class BufferedTTSClient implements TTSClient {
   // without issuing a second paid upstream synthesis call.
   #preloadedSessionAudio = new Map<string, { data: ArrayBuffer; boundaries: TTSWordBoundary[] }>();
   #preloadedSessionAudioBytes = 0;
+  // In-flight request coalescing when disk cache is disabled: lets live
+  // playback join an already-running cross-paragraph preload for the exact
+  // same synthesis key (with refcounted per-caller AbortSignal isolation so
+  // preload handover abort never cancels live playback or double-bills).
+  #inflightSessionAudio = new Map<
+    string,
+    {
+      controller: AbortController;
+      callers: number;
+      consumedByPlayback: boolean;
+      promise: Promise<{ data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined>;
+    }
+  >();
   #reuseSessionAudioAfterRateChange = false;
 
   constructor(
@@ -214,6 +227,7 @@ export class BufferedTTSClient implements TTSClient {
       this.#sessionAudioCacheBytes = 0;
       this.#preloadedSessionAudio.clear();
       this.#preloadedSessionAudioBytes = 0;
+      this.#inflightSessionAudio.clear();
     }
     return this.getAllVoices();
   }
@@ -308,32 +322,118 @@ export class BufferedTTSClient implements TTSClient {
     const providerMax = this.provider.getMaxSynthesisAttempts?.(voiceId);
     const effectiveMaxAttempts = providerMax != null ? Math.max(1, providerMax) : maxAttempts;
 
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
-      if (signal.aborted) return undefined;
-      try {
-        // Rate is deliberately absent from the request: the provider
-        // synthesizes at rate 1.0 and playout applies the playback rate.
-        const { audio, boundaries } = await this.provider.synthesize(req, signal);
-        if (cacheKey && fromPreload) {
-          this.#rememberPreloadedAudio(cacheKey, audio, boundaries);
-        } else if (cacheKey && recordForRateChange) {
-          this.#rememberSessionAudio(cacheKey, audio, boundaries);
-        }
-        return { data: audio, boundaries };
-      } catch (err) {
-        if (err instanceof SpeechSynthesisPermanentError) throw err;
-        if (err instanceof SpeechSynthesisFatalError) throw err;
-        // Stopped on purpose (stop, seek, voice change): not a failure.
-        if (signal.aborted) return undefined;
-        lastError = err;
-        console.warn(`TTS synthesis attempt ${attempt}/${effectiveMaxAttempts} failed`, err);
-        if (attempt < effectiveMaxAttempts && !signal.aborted) {
-          await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
+    const runSynthesisLoop = async (
+      execSignal: AbortSignal,
+    ): Promise<{ data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined> => {
+      let lastError: unknown;
+      for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
+        if (execSignal.aborted) return undefined;
+        try {
+          // Rate is deliberately absent from the request: the provider
+          // synthesizes at rate 1.0 and playout applies the playback rate.
+          const { audio, boundaries } = await this.provider.synthesize(req, execSignal);
+          return { data: audio, boundaries };
+        } catch (err) {
+          if (err instanceof SpeechSynthesisPermanentError) throw err;
+          if (err instanceof SpeechSynthesisFatalError) throw err;
+          // Stopped on purpose (stop, seek, voice change): not a failure.
+          if (execSignal.aborted) return undefined;
+          lastError = err;
+          console.warn(`TTS synthesis attempt ${attempt}/${effectiveMaxAttempts} failed`, err);
+          if (attempt < effectiveMaxAttempts && !execSignal.aborted) {
+            await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
+          }
         }
       }
+      throw lastError;
+    };
+
+    if (!cacheKey) {
+      return runSynthesisLoop(signal);
     }
-    throw lastError;
+
+    if (signal.aborted) return undefined;
+    let entry = this.#inflightSessionAudio.get(cacheKey);
+    if (!entry || entry.controller.signal.aborted) {
+      const sharedController = new AbortController();
+      const created = {
+        controller: sharedController,
+        callers: 0,
+        consumedByPlayback: !fromPreload,
+        promise: Promise.resolve(undefined) as Promise<
+          { data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined
+        >,
+      };
+      created.promise = runSynthesisLoop(sharedController.signal)
+        .then((result) => {
+          if (result && !created.consumedByPlayback && !sharedController.signal.aborted) {
+            this.#rememberPreloadedAudio(cacheKey, result.data, result.boundaries);
+          }
+          return result;
+        })
+        .finally(() => {
+          if (this.#inflightSessionAudio.get(cacheKey) === created) {
+            this.#inflightSessionAudio.delete(cacheKey);
+          }
+        });
+      // Prevent unhandled rejection if every caller aborts before settlement.
+      created.promise.catch(() => {});
+      this.#inflightSessionAudio.set(cacheKey, created);
+      entry = created;
+    } else if (!fromPreload) {
+      entry.consumedByPlayback = true;
+    }
+
+    entry.callers += 1;
+    let released = false;
+    const releaseCaller = (aborted: boolean) => {
+      if (released) return;
+      released = true;
+      entry.callers -= 1;
+      if (aborted && entry.callers <= 0) {
+        if (this.#inflightSessionAudio.get(cacheKey) === entry) {
+          this.#inflightSessionAudio.delete(cacheKey);
+        }
+        entry.controller.abort();
+      }
+    };
+
+    let onAbort: (() => void) | null = null;
+    try {
+      const result = await new Promise<
+        { data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined
+      >((resolve, reject) => {
+        if (signal.aborted) {
+          releaseCaller(true);
+          resolve(undefined);
+          return;
+        }
+        onAbort = () => {
+          releaseCaller(true);
+          resolve(undefined);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        entry.promise.then(
+          (val) => {
+            if (signal.aborted) resolve(undefined);
+            else resolve(val);
+          },
+          (err) => {
+            if (signal.aborted) resolve(undefined);
+            else reject(err);
+          },
+        );
+      });
+      if (!result || signal.aborted) return undefined;
+      const copy = { data: result.data.slice(0), boundaries: result.boundaries };
+      if (!fromPreload && recordForRateChange) {
+        this.#rememberSessionAudio(cacheKey, copy.data, copy.boundaries);
+      }
+      return copy;
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+      releaseCaller(signal.aborted);
+    }
   };
 
   #recordDurations = (
