@@ -209,4 +209,23 @@ describe('Voice build two-tier minimal height and clearance', () => {
       getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal' }), 0, { voiceBar: false }),
     ).toBe(DEFAULT_BOOK_LAYOUT.marginBottomPx + 56);
   });
+
+  it('P2-01 & P2-02: advances clearance when paragraphBarOffset elevates the minimal player and drops 32px when audioTransport disables voiceBar', () => {
+    process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
+    // Paragraph mode elevates the mini-player above an 80px paragraph bar (+8px gap = 88px offset).
+    expect(
+      getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal' }), 12, {
+        voiceBar: true,
+        paragraphBarOffset: 80,
+      }),
+    ).toBe(88 + 88 + 12);
+
+    // Paired audiobook (audioTransport -> voiceBar: false) reserves only 56px card height, no extra 32px blank band.
+    expect(
+      getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal' }), 12, {
+        voiceBar: false,
+        paragraphBarOffset: 80,
+      }),
+    ).toBe(88 + 56 + 12);
+  });
 });

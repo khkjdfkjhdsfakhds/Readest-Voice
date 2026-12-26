@@ -241,6 +241,7 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
     );
 
     let pill = screen.getByTestId('tts-mini-voice-pill');
+    expect(pill.className).toContain('eink-bordered');
     expect(pill.getAttribute('data-voice-state')).toBe('selected');
     expect(pill.textContent).toContain('苏婉 · 温柔女声 (Serena)');
     expect(pill.getAttribute('title')).toBe('苏婉 · 温柔女声 (Serena)');

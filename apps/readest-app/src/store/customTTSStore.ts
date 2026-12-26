@@ -5,7 +5,10 @@ import { useSettingsStore } from './settingsStore';
 import { getReplicaPersistEnv } from '@/services/sync/replicaPersist';
 import { publishReplicaDelete, publishReplicaUpsert } from '@/services/sync/replicaPublish';
 import { CUSTOM_TTS_KIND } from '@/services/sync/adapters/customTTS';
-import { notifyCustomTTSVoicesRefreshed } from '@/services/tts/localVoicePrivacy';
+import {
+  getCanonicalLocalOnlyBaseUrl,
+  notifyCustomTTSVoicesRefreshed,
+} from '@/services/tts/localVoicePrivacy';
 
 type ServiceInput = Omit<CustomTTSService, 'id' | 'addedAt' | 'updatedAt'>;
 
@@ -61,7 +64,13 @@ export const useCustomTTSStore = create<CustomTTSState>((set, get) => ({
   updateService: (id, patch) => {
     const old = get().services.find((s) => s.id === id && !s.deletedAt);
     if (!old) return;
-    const service = { ...old, ...patch, updatedAt: Math.max(Date.now(), (old.updatedAt ?? 0) + 1) };
+    const lockedBaseUrl = getCanonicalLocalOnlyBaseUrl(id);
+    const service = {
+      ...old,
+      ...patch,
+      ...(lockedBaseUrl ? { baseUrl: lockedBaseUrl } : {}),
+      updatedAt: Math.max(Date.now(), (old.updatedAt ?? 0) + 1),
+    };
     set((state) => ({ services: replace(state.services, service) }));
     void publishReplicaUpsert(CUSTOM_TTS_KIND, service, id, service.reincarnation);
   },
@@ -77,8 +86,10 @@ export const useCustomTTSStore = create<CustomTTSState>((set, get) => ({
       old?.deletedAt ?? useSettingsStore.getState().settings?.customTTSDeletedIds?.[remote.id] ?? 0;
     // A row pushed while the publisher's CryptoSession was locked carries no
     // apiKey; keep the local one instead of wiping it.
+    const lockedBaseUrl = getCanonicalLocalOnlyBaseUrl(remote.id);
     const service: CustomTTSService = {
       ...remote,
+      ...(lockedBaseUrl ? { baseUrl: lockedBaseUrl } : {}),
       apiKey: remote.apiKey ?? old?.apiKey,
       lastSeenCipher: remote.lastSeenCipher ?? old?.lastSeenCipher,
       updatedAt:

@@ -1,6 +1,13 @@
 import clsx from 'clsx';
 import React, { useEffect, useState } from 'react';
-import { MdCheck, MdFavorite, MdFavoriteBorder, MdPlayArrow, MdStop } from 'react-icons/md';
+import {
+  MdCheck,
+  MdFavorite,
+  MdFavoriteBorder,
+  MdPlayArrow,
+  MdRefresh,
+  MdStop,
+} from 'react-icons/md';
 import { PiSpinner } from 'react-icons/pi';
 import { BoxedList, SettingLabel } from '@/components/settings/primitives';
 import { useTranslation } from '@/hooks/useTranslation';
@@ -45,6 +52,9 @@ interface VoiceListProps {
   // When true, restricts the list strictly to favorited voices (without
   // repeating them in an extra top Favorites section).
   favoritesOnly?: boolean;
+  // Optional refresh handler surfaced inside offline empty service groups.
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }
 
 // Every group names its engine, though the type leaves it optional.
@@ -68,6 +78,8 @@ const VoiceList: React.FC<VoiceListProps> = ({
   preview,
   query = '',
   favoritesOnly = false,
+  onRefresh,
+  refreshing = false,
 }) => {
   const _ = useTranslation();
   const [gender, setGender] = useState<GenderFilter>('all');
@@ -110,7 +122,9 @@ const VoiceList: React.FC<VoiceListProps> = ({
       `${nameOf(voice)} ${getVoiceLanguageName(voice.lang)}`.toLowerCase().includes(needle));
   const shown = candidateGroups
     .map((group) => ({ group, voices: group.voices.filter(matches) }))
-    .filter(({ voices }) => voices.length > 0);
+    .filter(
+      ({ group, voices }) => voices.length > 0 || (group.offline && !favoritesOnly && !needle),
+    );
   // With one engine picked, the groups are that engine's alone, and so are
   // its favorites. In dedicated Favorites-tab mode every shown row is already
   // a favorite, so omit the duplicate top Favorites box.
@@ -248,7 +262,27 @@ const VoiceList: React.FC<VoiceListProps> = ({
       key={group.id}
       title={group.offline ? `${nameOf(group)} · ${_('Offline')}` : nameOf(group)}
     >
-      {voices.map((voice) => renderRow(group, voice, 'group'))}
+      {voices.length > 0 ? (
+        voices.map((voice) => renderRow(group, voice, 'group'))
+      ) : (
+        <div className='flex min-h-14 items-center justify-between gap-3 py-2 pe-4'>
+          <span className='text-base-content/70 text-sm'>
+            {_('Service offline — start the local TTS hub and refresh')}
+          </span>
+          {onRefresh && (
+            <button
+              type='button'
+              onClick={onRefresh}
+              disabled={refreshing}
+              className='btn btn-ghost btn-xs eink-bordered shrink-0 gap-1'
+              aria-label={_('Refresh Voices')}
+            >
+              <MdRefresh className={clsx('h-3.5 w-3.5', refreshing && 'animate-spin')} />
+              <span>{_('Refresh Voices')}</span>
+            </button>
+          )}
+        </div>
+      )}
     </BoxedList>
   );
 

@@ -3,6 +3,11 @@ import type { SectionMark } from './providers/cache';
 
 type TTSMessageCode = 'boundary' | 'error' | 'end';
 
+export interface VoiceSwitchTarget {
+  voiceId: string;
+  lang: string;
+}
+
 export interface TTSMessageEvent {
   code: TTSMessageCode;
   message?: string;
@@ -69,6 +74,9 @@ export interface TTSClient {
   setRate(rate: number): Promise<void>;
   setPitch(pitch: number): Promise<void>;
   setVoice(voice: string): Promise<void>;
+  // Optional in-memory target voice used during an uncommitted playing switch
+  // so synthesis targets the clicked voice without prematurely persisting it.
+  setPendingTargetVoice?(target: VoiceSwitchTarget | null): void;
   getAllVoices(): Promise<TTSVoice[]>;
   getVoices(lang: string): Promise<TTSVoicesGroup[]>;
   getGranularities(): TTSGranularity[];

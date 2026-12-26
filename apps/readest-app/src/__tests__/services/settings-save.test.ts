@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { hlcPack } from '@/libs/crdt';
 import { createBookshelf } from '@/services/bookshelves/definitions';
 import { DEFAULT_SYSTEM_SETTINGS, SETTINGS_FILENAME } from '@/services/constants';
@@ -260,5 +260,103 @@ describe('saveSettings', () => {
     await saving;
 
     expect(loaded.replicaDeviceId).toBe(saving ? 'saved after the read' : 'before');
+  });
+
+  it('P1-07: serializes read-merge-write across windows via Web Locks (readest-settings-save) so stale window saves never resurrect deleted presets', async () => {
+    const { fs, files } = makeFs();
+    const initialPresets = [
+      {
+        id: 'local-qwen3',
+        name: 'Qwen3',
+        baseUrl: 'http://127.0.0.1:18765/engines/qwen3/v1',
+        model: 'qwen3',
+        addedAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    files.set(
+      SETTINGS_FILENAME,
+      JSON.stringify({
+        ...settingsWith('win-shared'),
+        seededCustomTTSPresetIds: ['local-qwen3'],
+        customTTSServices: initialPresets,
+      }),
+    );
+
+    const lockRequests: string[] = [];
+    let lockTail: Promise<void> = Promise.resolve();
+    const fakeLocks = {
+      request: vi.fn((name: string, callback: () => Promise<unknown>) => {
+        lockRequests.push(name);
+        const run = lockTail.then(() => callback());
+        lockTail = run.then(
+          () => {},
+          () => {},
+        );
+        return run;
+      }),
+    };
+    const origLocks = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    Object.defineProperty(navigator, 'locks', {
+      value: fakeLocks,
+      configurable: true,
+    });
+
+    // Simulate two separate Tauri windows sharing the same Web Locks coordinator and disk.
+    vi.resetModules();
+    const winA = await import('@/services/settingsService');
+    vi.resetModules();
+    const winB = await import('@/services/settingsService');
+
+    try {
+      const origRead = fs.readFile.bind(fs);
+      let releaseWinARead!: () => void;
+      const winAReadGate = new Promise<void>((r) => {
+        releaseWinARead = r;
+      });
+      let winAEnteredRead!: () => void;
+      const winAReading = new Promise<void>((r) => {
+        winAEnteredRead = r;
+      });
+      let firstRead = true;
+      fs.readFile = (async (path: string, ...rest: unknown[]) => {
+        const content = await (origRead as (...args: unknown[]) => Promise<string>)(path, ...rest);
+        if (path === SETTINGS_FILENAME && firstRead) {
+          firstRead = false;
+          winAEnteredRead();
+          await winAReadGate;
+        }
+        return content;
+      }) as FileSystem['readFile'];
+
+      // Window A deletes local-qwen3.
+      const saveA = winA.saveSettings(fs, {
+        ...settingsWith('win-a'),
+        seededCustomTTSPresetIds: ['local-qwen3'],
+        customTTSServices: [],
+        customTTSDeletedIds: { 'local-qwen3': 5000 },
+      } as SystemSettings);
+
+      await winAReading;
+
+      // Window B (holding stale pre-delete customTTSServices) saves a font size change concurrently.
+      const saveB = winB.saveSettings(fs, {
+        ...settingsWith('win-b'),
+        seededCustomTTSPresetIds: ['local-qwen3'],
+        customTTSServices: initialPresets,
+      } as SystemSettings);
+
+      await new Promise((r) => setTimeout(r, 15));
+      releaseWinARead();
+      await Promise.all([saveA, saveB]);
+
+      expect(lockRequests).toContain('readest-settings-save');
+      const finalSettings = JSON.parse(files.get(SETTINGS_FILENAME)!) as SystemSettings;
+      expect(finalSettings.customTTSServices).toEqual([]);
+      expect(finalSettings.customTTSDeletedIds?.['local-qwen3']).toBe(5000);
+    } finally {
+      if (origLocks) Object.defineProperty(navigator, 'locks', origLocks);
+      else delete (navigator as { locks?: unknown }).locks;
+    }
   });
 });

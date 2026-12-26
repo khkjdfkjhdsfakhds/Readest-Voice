@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import gc
 import logging
+import os
 import socket
 import threading
 import time
@@ -72,6 +73,10 @@ CANONICAL_ENGINES: dict[str, tuple[str, str]] = {
 
 RESPONSE_CACHE_MAX = 128
 RESPONSE_CACHE_TTL_S = 900.0
+
+
+def _debug_text_logs_enabled() -> bool:
+    return os.environ.get("HUB_DEBUG_TEXT_LOGS", "").strip().lower() in ("1", "true", "yes")
 
 
 class HubHTTPError(Exception):
@@ -257,28 +262,34 @@ class LocalTTSManager:
         )
         return model
 
-    def _cache_get(self, key: tuple[Any, ...]) -> tuple[bytes, dict[str, str]] | None:
+    def _cache_get_unlocked(self, key: tuple[Any, ...]) -> tuple[bytes, dict[str, str]] | None:
         now = time.monotonic()
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        ts, data, hdrs = entry
+        if (now - ts) > RESPONSE_CACHE_TTL_S:
+            self._cache.pop(key, None)
+            return None
+        self._cache.move_to_end(key)
+        out_hdrs = dict(hdrs)
+        out_hdrs["X-TTS-Cache"] = "HIT"
+        return data, out_hdrs
+
+    def _cache_get(self, key: tuple[Any, ...]) -> tuple[bytes, dict[str, str]] | None:
         with self._state_lock:
-            entry = self._cache.get(key)
-            if entry is None:
-                return None
-            ts, data, hdrs = entry
-            if (now - ts) > RESPONSE_CACHE_TTL_S:
-                self._cache.pop(key, None)
-                return None
-            self._cache.move_to_end(key)
-            out_hdrs = dict(hdrs)
-            out_hdrs["X-TTS-Cache"] = "HIT"
-            return data, out_hdrs
+            return self._cache_get_unlocked(key)
+
+    def _cache_put_unlocked(self, key: tuple[Any, ...], data: bytes, hdrs: dict[str, str]) -> None:
+        now = time.monotonic()
+        self._cache[key] = (now, data, dict(hdrs))
+        self._cache.move_to_end(key)
+        while len(self._cache) > RESPONSE_CACHE_MAX:
+            self._cache.popitem(last=False)
 
     def _cache_put(self, key: tuple[Any, ...], data: bytes, hdrs: dict[str, str]) -> None:
-        now = time.monotonic()
         with self._state_lock:
-            self._cache[key] = (now, data, dict(hdrs))
-            self._cache.move_to_end(key)
-            while len(self._cache) > RESPONSE_CACHE_MAX:
-                self._cache.popitem(last=False)
+            self._cache_put_unlocked(key, data, hdrs)
 
     def list_engine_voices(self, engine_slug: str, refresh: bool = False) -> tuple[str, list[VoiceEntry]]:
         if engine_slug not in CANONICAL_ENGINES:
@@ -415,14 +426,25 @@ class LocalTTSManager:
         if not hit1 and dur1 <= badcase_s:
             return audio1
 
-        log.warning(
-            "VoxCPM2 short/runaway guard triggered: text=%r units=%.1f dur1=%.2fs hit_cap=%s (badcase>%.2fs) -> retrying once",
-            norm_text[:30],
-            units,
-            dur1,
-            hit1,
-            badcase_s,
-        )
+        if _debug_text_logs_enabled():
+            log.warning(
+                "VoxCPM2 short/runaway guard triggered: chars=%d units=%.1f dur1=%.2fs hit_cap=%s (badcase>%.2fs) text=%r -> retrying once",
+                len(norm_text),
+                units,
+                dur1,
+                hit1,
+                badcase_s,
+                norm_text[:30],
+            )
+        else:
+            log.warning(
+                "VoxCPM2 short/runaway guard triggered: chars=%d units=%.1f dur1=%.2fs hit_cap=%s (badcase>%.2fs) -> retrying once",
+                len(norm_text),
+                units,
+                dur1,
+                hit1,
+                badcase_s,
+            )
         retry_tok = min(max_tok, max(22, int((badcase_s + 0.4) * 6.25)))
         audio2, dur2, _ = _run_once(retry_tok, 2.2)
         best = audio2 if dur2 <= dur1 else audio1
@@ -470,15 +492,27 @@ class LocalTTSManager:
         if not hit1 and dur1 <= badcase_s:
             return audio1
 
-        log.warning(
-            "Qwen3 short/runaway guard triggered: voice=%s text=%r units=%.1f dur1=%.2fs hit_cap=%s (badcase>%.2fs) -> retrying once",
-            voice_name,
-            norm_text[:30],
-            units,
-            dur1,
-            hit1,
-            badcase_s,
-        )
+        if _debug_text_logs_enabled():
+            log.warning(
+                "Qwen3 short/runaway guard triggered: voice=%s chars=%d units=%.1f dur1=%.2fs hit_cap=%s (badcase>%.2fs) text=%r -> retrying once",
+                voice_name,
+                len(norm_text),
+                units,
+                dur1,
+                hit1,
+                badcase_s,
+                norm_text[:30],
+            )
+        else:
+            log.warning(
+                "Qwen3 short/runaway guard triggered: voice=%s chars=%d units=%.1f dur1=%.2fs hit_cap=%s (badcase>%.2fs) -> retrying once",
+                voice_name,
+                len(norm_text),
+                units,
+                dur1,
+                hit1,
+                badcase_s,
+            )
         retry_tok = min(max_tok, max(44, int((badcase_s + 0.4) * 12.5)))
         audio2, dur2, _ = _run_once(retry_tok, rep_penalty=1.15)
         best = audio2 if dur2 <= dur1 else audio1
@@ -569,7 +603,23 @@ class LocalTTSManager:
         # Empty / punctuation-only guard (runs AFTER strict voice validation!)
         if not cleaned or not RE_SPOKEN.search(cleaned):
             silent_bytes = make_silence_audio(default_sr, response_format=fmt, duration_s=0.3)
-            log.info("Guard silent audio: engine=%s voice=%s fmt=%s text=%r", norm_engine, resolved_voice, fmt, cleaned[:30])
+            if _debug_text_logs_enabled():
+                log.info(
+                    "Guard silent audio: engine=%s voice=%s fmt=%s chars=%d text=%r",
+                    norm_engine,
+                    resolved_voice,
+                    fmt,
+                    len(cleaned),
+                    cleaned[:30],
+                )
+            else:
+                log.info(
+                    "Guard silent audio: engine=%s voice=%s fmt=%s chars=%d",
+                    norm_engine,
+                    resolved_voice,
+                    fmt,
+                    len(cleaned),
+                )
             return silent_bytes, {
                 "X-TTS-Engine": norm_engine,
                 "X-TTS-Voice": resolved_voice,
@@ -590,21 +640,27 @@ class LocalTTSManager:
             fmt,
             cleaned,
         )
-        cached = self._cache_get(cache_key)
+
+        is_owner = False
+        cached: tuple[bytes, dict[str, str]] | None = None
+        job: _InFlightJob | None = None
+        with self._state_lock:
+            cached = self._cache_get_unlocked(cache_key)
+            if cached is None:
+                existing = self._inflight.get(cache_key)
+                if existing is not None:
+                    existing.active_checks.append(check_fn)
+                    job = existing
+                else:
+                    job = _InFlightJob(active_checks=[check_fn])
+                    self._inflight[cache_key] = job
+                    is_owner = True
+
         if cached is not None:
             log.info("TTS cache HIT | engine=%s voice=%s fmt=%s chars=%d", norm_engine, resolved_voice, fmt, len(cleaned))
             return cached
 
-        is_owner = False
-        with self._state_lock:
-            existing = self._inflight.get(cache_key)
-            if existing is not None:
-                existing.active_checks.append(check_fn)
-                job = existing
-            else:
-                job = _InFlightJob(active_checks=[check_fn])
-                self._inflight[cache_key] = job
-                is_owner = True
+        assert job is not None
 
         if not is_owner:
             log.info("Coalescing duplicate in-flight TTS request | engine=%s voice=%s chars=%d", norm_engine, resolved_voice, len(cleaned))

@@ -66,34 +66,16 @@ export class EdgeSpeechProvider implements SpeechProvider {
     try {
       // Rate pinned to 1.0: keeps the audio cache rate-independent; the
       // playback rate is applied at playout.
-      const work = tts.createAudioData({
-        lang: req.lang,
-        text: req.text,
-        voice: req.voice,
-        rate: 1.0,
-        pitch: req.pitch,
-      });
-      const { data, boundaries } = await new Promise<{
-        data: ArrayBuffer;
-        boundaries: SpeechSynthesisResult['boundaries'];
-      }>((resolve, reject) => {
-        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-        work.then(
-          (res) => {
-            signal.removeEventListener('abort', onAbort);
-            resolve(res);
-          },
-          (err) => {
-            signal.removeEventListener('abort', onAbort);
-            reject(err);
-          },
-        );
-      });
+      const { data, boundaries } = await tts.createAudioData(
+        {
+          lang: req.lang,
+          text: req.text,
+          voice: req.voice,
+          rate: 1.0,
+          pitch: req.pitch,
+        },
+        signal,
+      );
       return { audio: data, boundaries };
     } catch (err) {
       // Permanent for this sentence: Edge answered without audio frames.

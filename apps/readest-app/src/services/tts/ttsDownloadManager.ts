@@ -79,6 +79,12 @@ export class TTSDownloadManager {
   attachController(bookHash: string, getController: () => TTSController | null): void {
     this.#controllers.set(bookHash, getController);
     this.#ensureLoaded();
+    const hasActiveOrLibrary =
+      this.#libraryBooks.has(bookHash) ||
+      [...this.#activeDownloads.values()].some((active) => active.bookHash === bookHash);
+    if (hasActiveOrLibrary && getController()?.isLocalOnlyLocked) {
+      this.cancelNonLocalDownloads(bookHash);
+    }
     void this.processQueue();
   }
 
@@ -224,6 +230,54 @@ export class TTSDownloadManager {
     return true;
   }
 
+  // Immediately cancels ALL active and queued non-local synthesis/download
+  // tasks for `bookHash` — including independent `#libraryBooks` controllers —
+  // the instant the book enters local-only privacy mode.
+  cancelNonLocalDownloads(bookHash: string): void {
+    this.#ensureLoaded();
+    this.#voiceGenerations.set(bookHash, (this.#voiceGenerations.get(bookHash) ?? 0) + 1);
+    const store = useTTSDownloadStore.getState();
+    const entry = this.#libraryBooks.get(bookHash);
+    const libraryIsNonLocal = !!entry?.book && !entry.book.controller.isLocalOnlyLocked;
+    if (libraryIsNonLocal) {
+      entry.chapters.clear();
+    }
+    const cancelledIds = new Set<string>();
+    for (const active of [...this.#activeDownloads.values()]) {
+      if (active.bookHash !== bookHash) continue;
+      if (active.controller.isLocalOnlyLocked) continue;
+      active.abortController.abort();
+      this.#activeDownloads.delete(active.id);
+      void this.#cancelActive(active);
+      this.#clearRetryWait(active.id);
+      store.removeItem(active.id);
+      cancelledIds.add(active.id);
+    }
+    for (const active of [...(this.#unsettledDownloads.get(bookHash) ?? [])]) {
+      if (active.controller.isLocalOnlyLocked) continue;
+      active.abortController.abort();
+      void this.#cancelActive(active);
+    }
+    const readerController = this.#controllers.get(bookHash)?.();
+    for (const item of store.itemsForBook(bookHash)) {
+      if (cancelledIds.has(item.id)) continue;
+      if (
+        item.status === 'in_progress' &&
+        this.#activeDownloads.get(item.id)?.controller.isLocalOnlyLocked
+      ) {
+        continue;
+      }
+      // Drop pending/retrying items that were queued before entering local-only
+      // privacy mode so background cloud synthesis never continues.
+      if (libraryIsNonLocal || !readerController || readerController.isLocalOnlyLocked) {
+        this.#clearRetryWait(item.id);
+        store.removeItem(item.id);
+      }
+    }
+    this.persist();
+    this.#closeIdleBook(bookHash);
+  }
+
   // The voice changed: audio is cached per voice, so a running download of
   // the book starts over with the new one. Cancelling the old run withdraws
   // what it still had pending (its jobs are cancelled).
@@ -355,11 +409,22 @@ export class TTSDownloadManager {
 
   async #execute(item: TTSDownloadItem): Promise<boolean> {
     const getController = this.#controllers.get(item.bookHash);
+    const readerController = getController?.() ?? null;
     const entry = this.#libraryBooks.get(item.bookHash);
     const library = entry?.book?.controller;
     const controller = entry?.chapters.has(item.chapterKey)
       ? library
-      : (getController?.() ?? library);
+      : (readerController ?? library);
+    // Strict local-only privacy barrier: never allow a non-local (e.g. library)
+    // controller to synthesize for a book whose reader is locked to a local engine.
+    if (readerController?.isLocalOnlyLocked && controller && !controller.isLocalOnlyLocked) {
+      entry?.chapters.delete(item.chapterKey);
+      this.#clearRetryWait(item.id);
+      useTTSDownloadStore.getState().removeItem(item.id);
+      this.persist();
+      this.#closeIdleBook(item.bookHash);
+      return true;
+    }
     const downloader = controller?.getTTSDownloader();
     if (!controller || !downloader) return false;
 

@@ -94,7 +94,13 @@ vi.mock('@/services/tts/providers/bookCacheStore', () => ({
 }));
 vi.mock('foliate-js/overlayer.js', () => ({ Overlayer: { highlight: 'highlightFn' } }));
 
-import { getVoiceLocalTTSPresets, type TTSPlaybackError } from '@/services/tts/localVoicePrivacy';
+import {
+  clearAmbiguousBillingFailures,
+  getVoiceLocalTTSPresets,
+  isMiniMaxCustomService,
+  type TTSPlaybackError,
+  TTSVoiceFatalError,
+} from '@/services/tts/localVoicePrivacy';
 import { TTSController } from '@/services/tts/TTSController';
 
 const flush = async (times = 10) => {
@@ -144,6 +150,7 @@ const speechCalls = () =>
 describe('Zero blind client-side retries on MiniMax timeouts & zero-call speed adjustments', () => {
   beforeEach(() => {
     localStorage.clear();
+    clearAmbiguousBillingFailures();
     vi.clearAllMocks();
     stretchCalls.length = 0;
     cacheStoreEnabled.value = true;
@@ -296,6 +303,122 @@ describe('Zero blind client-side retries on MiniMax timeouts & zero-call speed a
     // Still EXACTLY 1 synthesis call total — 0 extra synthesis calls!
     expect(speechCalls()).toHaveLength(1);
     expect(stretchCalls).toEqual([0.5, 1.5, 2.0, 3.0]);
+    await controller.stop();
+  });
+
+  it('recognizes api.minimax.cn and minimax.cn as MiniMax custom services', () => {
+    expect(isMiniMaxCustomService({ id: 'direct-cn', baseUrl: 'https://api.minimax.cn/v1' })).toBe(
+      true,
+    );
+    expect(isMiniMaxCustomService({ id: 'direct-cn-root', baseUrl: 'https://minimax.cn/v1' })).toBe(
+      true,
+    );
+    expect(isMiniMaxCustomService({ id: 'other', baseUrl: 'https://api.openai.com/v1' })).toBe(
+      false,
+    );
+  });
+
+  it('P1-10: mid-body stream drop after HTTP 200 on MiniMax throws TTSVoiceFatalError with 0 retries (playback + warmSentence)', async () => {
+    setupMinimaxVoices();
+    const ssml =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+      '<mark name="0"/>响应头后断线测试。</speak>';
+    const controller = new TTSController(null, makeView(ssml), true);
+    controller.setCustomTTSServices(() => getVoiceLocalTTSPresets());
+    await controller.init();
+    await controller.setLang('zh-CN');
+    await controller.setVoice('cloud-minimax-turbo:female-shaonv', 'zh-CN');
+
+    fetchMock.mockClear();
+    const brokenResponse = {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'Content-Type': 'audio/mpeg' }),
+      arrayBuffer: vi.fn().mockRejectedValue(new TypeError('network connection lost mid-body')),
+    } as unknown as Response;
+    fetchMock.mockResolvedValue(brokenResponse);
+
+    const errors: TTSPlaybackError[] = [];
+    controller.addEventListener('tts-error', (ev) => {
+      errors.push((ev as CustomEvent<TTSPlaybackError>).detail);
+    });
+
+    await controller.speak(ssml);
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(speechCalls()).toHaveLength(1);
+    expect(errors[0]!.code).toBe('upstream_timeout');
+    expect(controller.state).toBe('stop-paused');
+
+    // Background download warmSentence on a fresh sentence with mid-body drop MUST throw fatal error (non-retryable by TTSDownloadManager).
+    await expect(
+      controller.ttsCustomClient.warmSentence(0, 1, [
+        { lang: 'zh-CN', text: '后台下载响应体断线测试。' },
+      ]),
+    ).rejects.toBeInstanceOf(TTSVoiceFatalError);
+    expect(speechCalls()).toHaveLength(2);
+  });
+
+  it('P0-04: preload timeout on MiniMax prevents a 2nd paid request when playback reaches that sentence until explicit Retry clears it', async () => {
+    setupMinimaxVoices();
+    const para0 =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+      '<mark name="0"/>第一段正常播放。</speak>';
+    const para1 =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+      '<mark name="0"/>第二段预读超时绝不能重复计费。</speak>';
+
+    const controller = new TTSController(null, makeView(para0), true);
+    controller.setCustomTTSServices(() => getVoiceLocalTTSPresets());
+    await controller.init();
+    await controller.setLang('zh-CN');
+    await controller.setVoice('cloud-minimax-turbo:female-shaonv', 'zh-CN');
+
+    fetchMock.mockClear();
+    let allowSuccess = false;
+    fetchMock.mockImplementation(async (_rawUrl: string, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { input?: string };
+      if (parsed.input?.includes('第二段预读超时') && !allowSuccess) {
+        return new Response(
+          JSON.stringify({ error: { code: 'minimax_upstream_timeout', message: 'Timed out' } }),
+          { status: 504, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(new ArrayBuffer(24000), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      });
+    });
+
+    // 1. Preload para1 -> gets HTTP 504 (1 upstream call).
+    const preloadErr = await controller.preloadSSML(para1, new AbortController().signal);
+    expect(preloadErr?.code).toBe('upstream_timeout');
+    expect(speechCalls()).toHaveLength(1);
+
+    // 2. Normal playback reaches para1 -> MUST pause with tts-error and make 0 additional upstream calls!
+    const errors: TTSPlaybackError[] = [];
+    controller.addEventListener('tts-error', (ev) => {
+      errors.push((ev as CustomEvent<TTSPlaybackError>).detail);
+    });
+    await controller.speak(para1);
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(errors[0]!.code).toBe('upstream_timeout');
+    expect(controller.state).toBe('stop-paused');
+    expect(speechCalls()).toHaveLength(1);
+
+    // 3. Background download for the same sentence also refuses to send a 2nd paid call!
+    await expect(
+      controller.ttsCustomClient.warmSentence(0, 0, [
+        { lang: 'zh-CN', text: '第二段预读超时绝不能重复计费。' },
+      ]),
+    ).rejects.toBeInstanceOf(TTSVoiceFatalError);
+    expect(speechCalls()).toHaveLength(1);
+
+    // 4. Explicit user Retry clears the failure record and allows a fresh request to succeed.
+    allowSuccess = true;
+    controller.clearLastError({ clearBillingFailures: true });
+    await controller.speak(para1);
+    await flush();
+    expect(speechCalls()).toHaveLength(2);
     await controller.stop();
   });
 });

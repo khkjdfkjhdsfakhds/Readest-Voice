@@ -9,8 +9,8 @@ import { useTTSControl } from '@/app/reader/hooks/useTTSControl';
 import { useTTSDownloads } from '@/app/reader/hooks/useTTSDownloads';
 import { Insets } from '@/types/misc';
 import {
+  formatLocalTTSError,
   subscribeCustomTTSVoicesRefreshed,
-  type TTSPlaybackError,
 } from '@/services/tts/localVoicePrivacy';
 import type { TTSVoicesGroup } from '@/services/tts/types';
 import { eventDispatcher } from '@/utils/event';
@@ -18,29 +18,6 @@ import TTSMiniPlayer from './TTSMiniPlayer';
 import TTSPlayerSheet from './TTSPlayerSheet';
 import { useSpeakerSearch } from './useSpeakerSearch';
 import { useMiniPlayerAutoHide } from './useMiniPlayerAutoHide';
-
-const formatLocalTTSError = (error: TTSPlaybackError, _: (key: string) => string): string => {
-  switch (error.code) {
-    case 'local_hub_unreachable':
-      return _(
-        'Local TTS service is unreachable. Playback paused without sending text to the cloud.',
-      );
-    case 'unknown_voice':
-      return _(
-        'Selected local voice was not found. Playback paused without falling back to cloud.',
-      );
-    case 'local_service_disabled':
-      return _(
-        'Selected local TTS service is disabled. Playback paused without falling back to cloud.',
-      );
-    case 'local_language_mismatch':
-      return _(
-        'Selected local voice does not support this language. Playback paused without falling back to cloud.',
-      );
-    default:
-      return error.message;
-  }
-};
 
 interface TTSControlProps {
   bookKey: string;

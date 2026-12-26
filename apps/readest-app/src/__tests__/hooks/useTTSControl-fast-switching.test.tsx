@@ -8,14 +8,19 @@ import { FakeAudioContext } from '../services/tts-fake-audio';
 // real OpenAICompatibleSpeechProvider + real throttle to verify the 3-second
 // voice-switch throttle is truly gone and reactive voice state flows end-to-end.
 
-const { fetchMock, edgeSynthesizeMock, mockDownloadManager, mockCustomServices } = vi.hoisted(
-  () => ({
-    fetchMock: vi.fn(),
-    edgeSynthesizeMock: vi.fn(),
-    mockDownloadManager: { restartBook: vi.fn() },
-    mockCustomServices: { list: [] as CustomTTSService[] },
-  }),
-);
+const {
+  fetchMock,
+  edgeSynthesizeMock,
+  mockDownloadManager,
+  mockCustomServices,
+  setViewSettingsSpy,
+} = vi.hoisted(() => ({
+  fetchMock: vi.fn(),
+  edgeSynthesizeMock: vi.fn(),
+  mockDownloadManager: { restartBook: vi.fn(), cancelNonLocalDownloads: vi.fn() },
+  mockCustomServices: { list: [] as CustomTTSService[] },
+  setViewSettingsSpy: vi.fn(),
+}));
 
 vi.mock('@/services/ai/utils/httpFetch', () => ({ getAIFetch: () => fetchMock }));
 vi.mock('@/utils/access', () => ({
@@ -186,6 +191,8 @@ const mockProgress = {
 
 const mockViewSettings = {
   ttsLocation: null as string | null,
+  ttsVoice: '' as string,
+  ttsUseNarration: undefined as boolean | undefined,
   ttsRate: 1,
   ttsSentenceGap: 0.15,
   ttsParagraphGap: 0.3,
@@ -206,7 +213,7 @@ vi.mock('@/store/readerStore', () => {
     getView: () => mockView,
     getProgress: () => mockProgress,
     getViewSettings: () => mockViewSettings,
-    setViewSettings: vi.fn(),
+    setViewSettings: setViewSettingsSpy,
     setTTSLocation: vi.fn(),
     setTTSEnabled: vi.fn(),
   };
@@ -311,6 +318,8 @@ describe('useTTSControl unthrottled latest-wins voice switching & reactive voice
     FakeAudioContext.instances = [];
     currentDoc = parseDoc('<p>快速切换音色端到端测试句。</p>');
     mockView.tts = null;
+    mockViewSettings.ttsVoice = '';
+    mockViewSettings.ttsUseNarration = undefined;
     mockCustomServices.list = presets();
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.stubGlobal('AudioContext', FakeAudioContext);
@@ -564,5 +573,197 @@ describe('useTTSControl unthrottled latest-wins voice switching & reactive voice
     expect(hook.selectedVoice).toBeNull();
     expect(hook.pendingVoice).toBeNull();
     expect(hook.audibleVoice).toBeNull();
+  });
+
+  it('P1-03: persists vs.ttsVoice only when tts-voice-committed fires', async () => {
+    const { useTTSControl } = await import('@/app/reader/hooks/useTTSControl');
+    const { eventDispatcher } = await import('@/utils/event');
+    const { TTSUtils } = await import('@/services/tts/TTSUtils');
+
+    TTSUtils.setPreferredClient('custom-tts', 'zh-CN');
+    TTSUtils.setPreferredVoice('custom-tts', 'zh-CN', 'local-voxcpm2:sweet');
+    mockViewSettings.ttsVoice = 'local-voxcpm2:sweet';
+
+    let resolveSwitchAudio: ((res: Response) => void) | null = null;
+    let speechCount = 0;
+    fetchMock.mockImplementation((rawUrl: string, init?: RequestInit) => {
+      const cat = catalogResponse(String(rawUrl));
+      if (cat) return Promise.resolve(cat);
+      speechCount += 1;
+      if (speechCount === 1) {
+        return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+      }
+      return new Promise<Response>((resolve, reject) => {
+        resolveSwitchAudio = resolve;
+        init!.signal!.addEventListener('abort', () =>
+          reject(new DOMException('Aborted', 'AbortError')),
+        );
+      });
+    });
+
+    let hook!: ReturnType<typeof useTTSControl>;
+    const Harness = () => {
+      hook = useTTSControl({ bookKey: 'book-1' });
+      return null;
+    };
+    render(<Harness />);
+
+    await act(async () => {
+      void eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      await flush(20);
+    });
+    setViewSettingsSpy.mockClear();
+
+    // Start switch to local-qwen3:Serena (not yet audible).
+    await act(async () => {
+      void hook.handleSetVoice('local-qwen3:Serena', 'zh-CN');
+      await flush(5);
+    });
+    // Before commit: vs.ttsVoice MUST remain unchanged!
+    expect(mockViewSettings.ttsVoice).toBe('local-voxcpm2:sweet');
+
+    // Once audio becomes audible -> tts-voice-committed writes vs.ttsVoice!
+    await act(async () => {
+      resolveSwitchAudio?.(new Response(new ArrayBuffer(24000), { status: 200 }));
+      await flush();
+    });
+    await waitFor(() => {
+      expect(mockViewSettings.ttsVoice).toBe('local-qwen3:Serena');
+    });
+    expect(setViewSettingsSpy).toHaveBeenCalled();
+  });
+
+  it('P1-04: handleRetry superseded by stop or voice switch during refreshVoices never restarts stale playback', async () => {
+    const { useTTSControl } = await import('@/app/reader/hooks/useTTSControl');
+    const { eventDispatcher } = await import('@/utils/event');
+    const { TTSUtils } = await import('@/services/tts/TTSUtils');
+
+    TTSUtils.setPreferredClient('custom-tts', 'zh-CN');
+    TTSUtils.setPreferredVoice('custom-tts', 'zh-CN', 'local-voxcpm2:sweet');
+
+    let gateRefresh = false;
+    let resolveRefresh: ((res: Response) => void) | null = null;
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const url = String(rawUrl);
+      if (url.includes('/audio/voices')) {
+        if (gateRefresh && url.includes('/engines/voxcpm2/')) {
+          return new Promise<Response>((resolve) => {
+            resolveRefresh = resolve;
+          });
+        }
+        return Promise.resolve(catalogResponse(url)!);
+      }
+      // Initial speech fails with local hub unreachable so ttsError is set.
+      return Promise.reject(new TypeError('Failed to fetch'));
+    });
+
+    let hook!: ReturnType<typeof useTTSControl>;
+    const Harness = () => {
+      hook = useTTSControl({ bookKey: 'book-1' });
+      return null;
+    };
+    render(<Harness />);
+
+    await act(async () => {
+      void eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      await flush(25);
+    });
+    expect(hook.ttsError).not.toBeNull();
+
+    // User clicks Retry while refreshVoices is slow; then clicks Stop mid-refresh!
+    gateRefresh = true;
+    let retryPromise!: Promise<void>;
+    await act(async () => {
+      retryPromise = hook.handleRetry();
+      await flush(3);
+    });
+
+    await act(async () => {
+      await eventDispatcher.dispatch('tts-stop', { bookKey: 'book-1' });
+      await flush(5);
+    });
+
+    // Now the stale refreshVoices resolves: Retry MUST NOT flip isPlaying=true or call start()!
+    fetchMock.mockClear();
+    await act(async () => {
+      resolveRefresh?.(
+        Response.json({
+          voices: [{ id: 'sweet', name: '清甜少女音', lang: 'zh-CN', gender: 'female' }],
+        }),
+      );
+      await retryPromise;
+      await flush(10);
+    });
+
+    expect(hook.isPlaying).toBe(false);
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/audio/speech'))).toHaveLength(
+      0,
+    );
+  });
+
+  it('P1-03: persists ttsUseNarration only on tts-voice-committed when book has narration', async () => {
+    const { useTTSControl } = await import('@/app/reader/hooks/useTTSControl');
+    const { eventDispatcher } = await import('@/utils/event');
+    const { TTSUtils } = await import('@/services/tts/TTSUtils');
+    const { ttsSessionManager } = await import('@/services/tts/TTSSessionManager');
+
+    TTSUtils.setPreferredClient('custom-tts', 'zh-CN');
+    TTSUtils.setPreferredVoice('custom-tts', 'zh-CN', 'local-voxcpm2:sweet');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const cat = catalogResponse(String(rawUrl));
+      if (cat) return Promise.resolve(cat);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const Harness = () => {
+      useTTSControl({ bookKey: 'book-1' });
+      return null;
+    };
+    render(<Harness />);
+
+    await act(async () => {
+      void eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      await flush(20);
+    });
+
+    const controller = ttsSessionManager.getActiveSession()?.controller as EventTarget;
+    expect(controller).toBeTruthy();
+
+    // Book without narration: ttsUseNarration stays undefined.
+    await act(async () => {
+      controller.dispatchEvent(
+        new CustomEvent('tts-voice-committed', {
+          detail: { voiceId: 'local-qwen3:Serena', lang: 'zh-CN', hasNarration: false },
+        }),
+      );
+      await flush(3);
+    });
+    expect(mockViewSettings.ttsVoice).toBe('local-qwen3:Serena');
+    expect(mockViewSettings.ttsUseNarration).toBeUndefined();
+
+    // Narrated book picking narrator -> true.
+    await act(async () => {
+      controller.dispatchEvent(
+        new CustomEvent('tts-voice-committed', {
+          detail: { voiceId: 'media-overlay', lang: 'zh-CN', hasNarration: true },
+        }),
+      );
+      await flush(3);
+    });
+    expect(mockViewSettings.ttsVoice).toBe('media-overlay');
+    expect(mockViewSettings.ttsUseNarration).toBe(true);
+
+    // Narrated book picking synthetic voice -> false.
+    await act(async () => {
+      controller.dispatchEvent(
+        new CustomEvent('tts-voice-committed', {
+          detail: { voiceId: 'local-qwen3:Serena', lang: 'zh-CN', hasNarration: true },
+        }),
+      );
+      await flush(3);
+    });
+    expect(mockViewSettings.ttsVoice).toBe('local-qwen3:Serena');
+    expect(mockViewSettings.ttsUseNarration).toBe(false);
   });
 });

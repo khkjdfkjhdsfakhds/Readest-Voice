@@ -1,5 +1,5 @@
 import { NativeAudioPlayer } from './NativeAudioPlayer';
-import { TTSClient, TTSCapabilities, TTSMessageEvent } from './TTSClient';
+import { TTSClient, TTSCapabilities, TTSMessageEvent, VoiceSwitchTarget } from './TTSClient';
 import { TTSWordBoundary } from '@/libs/edgeTTS';
 import { MULTILINGUAL_LANG, TTSGranularity, TTSMark, TTSVoice } from './types';
 import { AppService } from '@/types/system';
@@ -86,7 +86,9 @@ interface ChunkMeta {
 
 interface LookaheadGate {
   audibleOrdinal: number;
+  skippedOrdinals: Set<number>;
   waiters: Set<() => void>;
+  effectiveAhead(sentenceOrdinal: number): number;
   notify(): void;
 }
 
@@ -128,7 +130,7 @@ export class BufferedTTSClient implements TTSClient {
   #pausedAudibleVoiceId: string | null = null;
   // In-memory target voice used while a playing voice switch is loading so
   // synthesis targets the clicked voice without prematurely mutating TTSUtils.
-  #pendingVoiceTarget: { voiceId: string; lang: string } | null = null;
+  #pendingVoiceTarget: VoiceSwitchTarget | null = null;
   #lockedServiceId: string | null = null;
   #downloadVoice?: { lang: string; id: string };
   #rate = 1.0;
@@ -182,12 +184,27 @@ export class BufferedTTSClient implements TTSClient {
     return this.initialized;
   }
 
+  async initWithForceRefresh(): Promise<boolean> {
+    this.voices = this.provider.refreshVoices
+      ? await this.provider.refreshVoices(true)
+      : await this.provider.getAllVoices();
+    this.initialized = await this.provider.init();
+    return this.initialized;
+  }
+
   // Lists the provider's voices again, for a list that failed to load at init
   // or when the user requests an explicit force refresh (`force = true`).
   async refreshVoices(force = false): Promise<TTSVoice[]> {
     this.voices = this.provider.refreshVoices
       ? await this.provider.refreshVoices(force)
       : await this.provider.getAllVoices();
+    // Evict pre-decoded chunks so updated voice versions / reference audio
+    // take effect immediately instead of playing stale decoded buffers.
+    this.#preparedChunks.clear();
+    if (force) {
+      this.#sessionAudioCache.clear();
+      this.#sessionAudioCacheBytes = 0;
+    }
     return this.getAllVoices();
   }
 
@@ -291,13 +308,16 @@ export class BufferedTTSClient implements TTSClient {
 
   setLockedServiceId(serviceId: string | null): void {
     this.#lockedServiceId = serviceId;
+    if (serviceId && this.#downloadVoice && !this.#downloadVoice.id.startsWith(`${serviceId}:`)) {
+      this.#downloadVoice = undefined;
+    }
   }
 
   getLockedServiceId(): string | null {
     return this.#lockedServiceId;
   }
 
-  setPendingTargetVoice(target: { voiceId: string; lang: string } | null): void {
+  setPendingTargetVoice(target: VoiceSwitchTarget | null): void {
     this.#pendingVoiceTarget = target;
   }
 
@@ -429,11 +449,11 @@ export class BufferedTTSClient implements TTSClient {
   }
 
   getVoiceIdFromLang = async (lang: string) => {
-    if (this.#downloadVoice && speechLangCode(lang) === this.#downloadVoice.lang) {
-      return this.#downloadVoice.id;
-    }
     if (this.#lockedServiceId) {
       return this.#resolveLockedLocalVoice(lang, this.#lockedServiceId);
+    }
+    if (this.#downloadVoice && speechLangCode(lang) === this.#downloadVoice.lang) {
+      return this.#downloadVoice.id;
     }
     const pendingVoiceId = this.#matchesPendingTarget(lang);
     if (pendingVoiceId) {
@@ -496,7 +516,15 @@ export class BufferedTTSClient implements TTSClient {
     const chunkMeta: ChunkMeta[] = [];
     const lookaheadGate: LookaheadGate = {
       audibleOrdinal: 0,
+      skippedOrdinals: new Set<number>(),
       waiters: new Set(),
+      effectiveAhead(sentenceOrdinal: number) {
+        let skipped = 0;
+        for (const ord of this.skippedOrdinals) {
+          if (ord >= this.audibleOrdinal && ord < sentenceOrdinal) skipped += 1;
+        }
+        return sentenceOrdinal - this.audibleOrdinal - skipped;
+      },
       notify() {
         for (const wake of [...this.waiters]) wake();
         this.waiters.clear();
@@ -834,6 +862,13 @@ export class BufferedTTSClient implements TTSClient {
       if (i === 0 || marks[i]!.name !== marks[i - 1]!.name) currentOrdinal += 1;
       sentenceOrdinals.push(currentOrdinal);
     }
+    const markSentenceSkipped = (sentenceOrdinal: number, markName: string) => {
+      if (!chunkMeta.some((meta) => meta.sentenceOrdinal === sentenceOrdinal)) {
+        lookaheadGate.skippedOrdinals.add(sentenceOrdinal);
+        lookaheadGate.notify();
+      }
+      queue.push({ kind: 'chunk-skip', markName });
+    };
     try {
       await this.#noteParts(marks);
       for (const [index, mark] of marks.entries()) {
@@ -846,7 +881,7 @@ export class BufferedTTSClient implements TTSClient {
         const maxLookahead = this.provider.getMaxLookaheadSentences?.(voiceId) ?? null;
         while (
           maxLookahead !== null &&
-          sentenceOrdinal > lookaheadGate.audibleOrdinal + maxLookahead &&
+          lookaheadGate.effectiveAhead(sentenceOrdinal) > maxLookahead &&
           !signal.aborted &&
           this.#activeGeneration === generation
         ) {
@@ -901,7 +936,7 @@ export class BufferedTTSClient implements TTSClient {
             // skip it and keep going — a few bad sentences must not stop a
             // chapter. These don't count toward the offline stop budget.
             console.warn('No audio data received for:', mark.text);
-            queue.push({ kind: 'chunk-skip', markName: mark.name });
+            markSentenceSkipped(sentenceOrdinal, mark.name);
             continue;
           }
           // A synthesis error that survived the retries: offline with this
@@ -918,7 +953,7 @@ export class BufferedTTSClient implements TTSClient {
             return;
           }
           console.warn('TTS skipping unreachable sentence:', mark.text, message);
-          queue.push({ kind: 'chunk-skip', markName: mark.name });
+          markSentenceSkipped(sentenceOrdinal, mark.name);
           continue;
         }
         if (!audio || signal.aborted || this.#activeGeneration !== generation) return;
@@ -955,7 +990,7 @@ export class BufferedTTSClient implements TTSClient {
             this.#recordDurations(voiceId, mark.text, audio.boundaries, durationSec);
           } catch (error) {
             console.warn('Failed to enqueue TTS audio for:', mark.text, error);
-            queue.push({ kind: 'chunk-skip', markName: mark.name });
+            markSentenceSkipped(sentenceOrdinal, mark.name);
           }
           continue;
         }
@@ -968,7 +1003,7 @@ export class BufferedTTSClient implements TTSClient {
         } catch (error) {
           // Malformed MP3 must not dead-end the session: same UX as no-audio.
           console.warn('Failed to decode TTS audio for:', mark.text, error);
-          queue.push({ kind: 'chunk-skip', markName: mark.name });
+          markSentenceSkipped(sentenceOrdinal, mark.name);
           continue;
         }
         this.#recordDurations(voiceId, mark.text, audio.boundaries, prepared.trimmedDurationSec);
@@ -1002,7 +1037,16 @@ export class BufferedTTSClient implements TTSClient {
   }
 
   #preparedKey(req: SpeechSynthesisRequest, rate: number): string {
-    return JSON.stringify([req.lang, req.voice, req.pitch, req.text, rate]);
+    const scope = this.provider.cacheScope?.(req) ?? '';
+    return JSON.stringify([
+      this.provider.id,
+      scope,
+      req.lang,
+      req.voice,
+      req.pitch,
+      req.text,
+      rate,
+    ]);
   }
 
   // Prepare a preloaded paragraph's first sentence now, so the paragraph

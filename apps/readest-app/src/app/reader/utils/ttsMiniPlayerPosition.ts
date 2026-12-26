@@ -77,12 +77,15 @@ export const getTTSMiniPlayerBottomOffset = (
 export const getTTSMiniPlayerClearance = (
   viewSettings: ViewSettings,
   safeAreaBottom: number,
-  options?: { voiceBar?: boolean },
+  options?: { voiceBar?: boolean; paragraphBarOffset?: number; isFixedLayout?: boolean },
 ): number => {
   if (viewSettings.ttsPlayerStyle !== 'minimal') return 0;
   return (
-    getTTSMiniPlayerBottomOffset(viewSettings) +
-    getTTSMiniPlayerHeight(viewSettings, options) +
+    getTTSMiniPlayerBottomOffset(viewSettings, {
+      paragraphBarOffset: options?.paragraphBarOffset ?? 0,
+      isFixedLayout: options?.isFixedLayout,
+    }) +
+    getTTSMiniPlayerHeight(viewSettings, { voiceBar: options?.voiceBar }) +
     safeAreaBottom
   );
 };

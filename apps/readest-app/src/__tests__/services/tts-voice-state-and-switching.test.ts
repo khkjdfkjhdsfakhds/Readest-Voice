@@ -601,4 +601,202 @@ describe('Three-state voice model (selectedVoice / pendingVoice / audibleVoice) 
     expect(TTSUtils.getPreferredVoice('custom-tts', 'zh-CN')).toBe('local-voxcpm2:sweet');
     await controller.stop();
   });
+
+  it('P1-02: pausing during an in-flight local->cloud switch rolls back client, local privacy lock, and pending target so Play never speaks via cloud under a local selectedVoice', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+    const { TTSUtils } = await import('@/services/tts/TTSUtils');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const controller = new TTSController(
+      null,
+      makeBookView('<p>本机切云端中途暂停测试。</p>', 'zh-CN'),
+      true,
+    );
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+
+    // 1. Local Qwen3 is playing and audible.
+    void controller.start();
+    await flush();
+    expect(controller.audibleVoice).toBe('local-qwen3:Serena');
+    expect(controller.lockedLocalOnlyServiceId).toBe('local-qwen3');
+
+    // 2. User initiates switch from local Qwen3 -> cloud Edge, but Edge is slow (not audible yet).
+    let resolveEdge!: (res: { data: ArrayBuffer; boundaries: unknown[] }) => void;
+    edgeSynthesizeMock.mockReset();
+    edgeSynthesizeMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEdge = resolve;
+        }),
+    );
+
+    const switchPromise = controller.switchVoice('zh-CN-XiaoxiaoNeural', 'zh-CN');
+    await flush(5);
+    expect(controller.pendingVoice).toBe('zh-CN-XiaoxiaoNeural');
+    expect(controller.audibleVoice).toBeNull();
+
+    // 3. User clicks Pause BEFORE cloud Edge produces its first audible chunk!
+    await controller.pause();
+    await switchPromise;
+
+    // Must roll back cleanly to local Qwen3 + local privacy lock!
+    expect(controller.ttsClient).toBe(controller.ttsCustomClient);
+    expect(controller.isLocalOnlyLocked).toBe(true);
+    expect(controller.lockedLocalOnlyServiceId).toBe('local-qwen3');
+    expect(controller.selectedVoice).toBe('local-qwen3:Serena');
+    expect(controller.pendingVoice).toBeNull();
+    expect(TTSUtils.getPreferredVoice('custom-tts', 'zh-CN')).toBe('local-qwen3:Serena');
+
+    // Late resolution of the cancelled Edge fetch must be ignored.
+    resolveEdge({ data: new ArrayBuffer(24000), boundaries: [] });
+    await flush();
+
+    // 4. User clicks Play (`start()`) -> MUST resume on local Qwen3, NEVER Edge!
+    edgeSynthesizeMock.mockClear();
+    fetchMock.mockClear();
+    await controller.start();
+    await flush();
+    expect(edgeSynthesizeMock).not.toHaveBeenCalled();
+    expect(controller.audibleVoice).toBe('local-qwen3:Serena');
+    expect(controller.selectedVoice).toBe('local-qwen3:Serena');
+    expect(controller.lockedLocalOnlyServiceId).toBe('local-qwen3');
+
+    await controller.stop();
+  });
+
+  it('P1-02: pausing during an in-flight local A->local B switch rolls back client #pendingVoiceTarget so Play never speaks B while persisting A', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+    const { TTSUtils } = await import('@/services/tts/TTSUtils');
+
+    let gateVox = false;
+    let resolveVox!: (res: Response) => void;
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const url = String(rawUrl);
+      const catalog = voiceCatalogResponse(url);
+      if (catalog) return Promise.resolve(catalog);
+      if (gateVox && url.includes('/engines/voxcpm2/')) {
+        return new Promise<Response>((resolve) => {
+          resolveVox = resolve;
+        });
+      }
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const controller = new TTSController(
+      null,
+      makeBookView('<p>本机音色切换暂停回滚测试。</p>', 'zh-CN'),
+      true,
+    );
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+
+    void controller.start();
+    await flush();
+    expect(controller.audibleVoice).toBe('local-qwen3:Serena');
+
+    gateVox = true;
+    const switchPromise = controller.switchVoice('local-voxcpm2:sweet', 'zh-CN');
+    await flush(5);
+    expect(controller.pendingVoice).toBe('local-voxcpm2:sweet');
+
+    await controller.pause();
+    await switchPromise;
+    resolveVox(new Response(new ArrayBuffer(24000), { status: 200 }));
+    await flush();
+
+    // Resume playback -> MUST play Serena (A), NEVER sweet (B) while persisting Serena!
+    gateVox = false;
+    fetchMock.mockClear();
+    await controller.start();
+    await flush();
+
+    const speechUrls = fetchMock.mock.calls
+      .map(([u]) => String(u))
+      .filter((u) => u.includes('/audio/speech'));
+    expect(speechUrls.some((u) => u.includes('/engines/voxcpm2/'))).toBe(false);
+    expect(controller.audibleVoice).toBe('local-qwen3:Serena');
+    expect(controller.selectedVoice).toBe('local-qwen3:Serena');
+    expect(TTSUtils.getPreferredVoice('custom-tts', 'zh-CN')).toBe('local-qwen3:Serena');
+
+    await controller.stop();
+  });
+
+  it('P1-05: preloadNextSSML snapshots signal, client, and generation at entry so a voice switch during async chapter prep cancels the stale preload', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    let resolveNextDoc!: (doc: Document) => void;
+    const doc0 = parseDoc('<p>第一章唯一一段。</p>', 'zh-CN');
+    const doc1 = parseDoc('<p>第二章预读句子。</p>', 'zh-CN');
+    const view = {
+      book: {
+        sections: [
+          { id: 'sec-0', createDocument: vi.fn(async () => doc0) },
+          {
+            id: 'sec-1',
+            createDocument: vi.fn(
+              () =>
+                new Promise<Document>((resolve) => {
+                  resolveNextDoc = resolve;
+                }),
+            ),
+          },
+        ],
+      },
+      renderer: {
+        getContents: () => [{ doc: doc0, index: 0, overlayer: { add: vi.fn(), remove: vi.fn() } }],
+        primaryIndex: 0,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+    // Position iterator on the only paragraph in chapter 0 so preloadNextSSML steps into chapter 1.
+    view.tts?.start();
+
+    // Start cross-chapter preload (suspends awaiting sec-1 createDocument).
+    const stalePreload = controller.preloadNextSSML(1);
+    await flush(3);
+
+    // Meanwhile user switches voice to Edge while paused -> aborts old preload & swaps client!
+    edgeSynthesizeMock.mockClear();
+    fetchMock.mockClear();
+    await controller.switchVoice('zh-CN-XiaoxiaoNeural', 'zh-CN');
+
+    // Now the stale chapter-1 document finishes loading.
+    resolveNextDoc(doc1);
+    await stalePreload;
+    await flush();
+
+    // Stale preload MUST have exited without calling the new Edge client or synthesizing chapter 1!
+    expect(edgeSynthesizeMock).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/audio/speech'))).toHaveLength(
+      0,
+    );
+  });
 });

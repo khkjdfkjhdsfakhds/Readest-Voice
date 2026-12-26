@@ -679,10 +679,15 @@ function normalizeDocxImageMime(
   contentType: string | undefined,
   bytes: ArrayBuffer,
 ): string | null {
+  // Prioritize actual magic-byte sniffing over declared `image/*` MIME types so
+  // mislabeled images (e.g. PNG bytes tagged as image/jpeg) pack with the true
+  // extension and media-type.
+  const sniffed = sniffImageMime(bytes);
+  if (sniffed) return sniffed;
   const raw = (contentType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
   const normalized = DOCX_IMAGE_MIME_ALIASES[raw] ?? raw;
   if (normalized.startsWith('image/')) return normalized;
-  return sniffImageMime(bytes);
+  return null;
 }
 
 function docxImageExtFromMime(mime: string): string {
@@ -742,7 +747,12 @@ export async function convertToEpub(input: ConvertInput): Promise<ConvertedBook>
           const bytes = toStandaloneArrayBuffer(raw);
           if (bytes.byteLength === 0) return {} as { src: string };
           const mime = normalizeDocxImageMime(image.contentType, bytes);
-          if (!mime) return {} as { src: string };
+          if (!mime) {
+            console.warn(
+              `[DOCX->EPUB] Skipping unsupported or unrecognized embedded image (declared contentType="${image.contentType ?? ''}", ${bytes.byteLength} bytes)`,
+            );
+            return {} as { src: string };
+          }
           const path = await hashedDocxImagePath(bytes, mime);
           imageSlots[slot] = { path, bytes, mime };
           return { src: path };

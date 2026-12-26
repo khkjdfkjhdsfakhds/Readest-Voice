@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { TTSPlaybackError } from '@/services/tts/localVoicePrivacy';
@@ -343,5 +345,150 @@ describe('Local privacy lock Retry / Switch Voice UI and manual Refresh Voices',
       for (const listener of listeners) listener();
     });
     await waitFor(() => expect(screen.queryByText('新自定义音色')).toBeNull());
+  });
+
+  it('Spec(a)(2): renders offline local hub group with status indicator and inline Refresh action even when uncached (voices: [])', async () => {
+    const offlineGroups: TTSVoicesGroup[] = [
+      {
+        id: 'custom-tts:local-voxcpm2',
+        name: '本机离线 · VoxCPM2 48kHz',
+        literalName: true,
+        engine: 'custom-tts',
+        voices: [],
+        offline: true,
+      },
+    ];
+    let current = offlineGroups;
+    const refreshVoices = vi.fn(async () => {
+      current = refreshedGroups;
+    });
+    const library: VoiceLibrary = {
+      languages: ['zh'],
+      getVoices: async () => current,
+      refreshVoices,
+    };
+
+    render(
+      <TTSVoicesPage
+        library={library}
+        lang='zh-CN'
+        bookKey='book-1'
+        onBack={vi.fn()}
+        onDefaultChange={vi.fn()}
+        initialSection=''
+        onLeave={vi.fn()}
+      />,
+    );
+
+    // Offline service header & status message MUST stay visible instead of disappearing!
+    expect(await screen.findByText(/本机离线 · VoxCPM2 48kHz.*Offline/)).toBeTruthy();
+    expect(screen.getByText('Service offline — start the local TTS hub and refresh')).toBeTruthy();
+
+    // Clicking the inline Refresh button reloads the voices!
+    const refreshButtons = screen.getAllByRole('button', { name: 'Refresh Voices' });
+    fireEvent.click(refreshButtons.at(-1)!);
+    await waitFor(() => expect(refreshVoices).toHaveBeenCalledWith(true));
+    expect(await screen.findByText('新自定义音色')).toBeTruthy();
+  });
+
+  it('Standards #3: TTSPlayerSheet displays localized formatLocalTTSError instead of raw error.message', () => {
+    const rawError: TTSPlaybackError = {
+      code: 'local_hub_unreachable',
+      message: 'RAW_INTERNAL_ENG_MSG_SHOULD_NOT_SHOW',
+      serviceId: 'local-voxcpm2',
+      localOnly: true,
+    };
+    render(
+      <TTSPlayerSheet
+        bookKey='book-1'
+        isOpen={true}
+        initialView='main'
+        ttsLang='zh-CN'
+        isPlaying={false}
+        hasTimeline={false}
+        audioTransport={false}
+        timeoutOption={0}
+        timeoutTimestamp={0}
+        chapterRemainingSec={null}
+        onClose={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onBackward={vi.fn()}
+        onForward={vi.fn()}
+        loopState='off'
+        onToggleLoop={vi.fn()}
+        onGetLyricLoopRange={vi.fn().mockReturnValue(null)}
+        onSetRate={vi.fn()}
+        clientsReady={true}
+        onGetVoices={vi.fn().mockResolvedValue(initialGroups)}
+        ttsError={rawError}
+        onRetry={vi.fn()}
+        onSetVoice={vi.fn()}
+        onGetVoiceId={() => 'local-voxcpm2:voxcpm2_girl_sweet'}
+        voiceId='local-voxcpm2:voxcpm2_girl_sweet'
+        onSelectTimeout={vi.fn()}
+        onSeek={vi.fn().mockResolvedValue(undefined)}
+        onSeekRelative={vi.fn().mockResolvedValue(undefined)}
+        onSeekPreview={vi.fn()}
+        onGetPlaybackInfo={vi.fn().mockReturnValue(null)}
+        supportsLyrics={false}
+        supportsNarrationTimeSkip={false}
+        buffering={false}
+        onGetLyrics={vi.fn().mockResolvedValue(null)}
+        onGetActiveIndex={vi.fn().mockReturnValue(-1)}
+        onGetLyricPage={vi.fn().mockResolvedValue(null)}
+        onPlayFromLyric={vi.fn().mockResolvedValue(undefined)}
+        downloads={{
+          supported: false,
+          chapters: [],
+          statuses: new Map(),
+          cacheBytes: 0,
+          clearing: false,
+          items: [],
+          itemFor: () => undefined,
+          downloadChapter: vi.fn(),
+          downloadAll: vi.fn(),
+          cancelChapter: vi.fn(),
+          cancelAll: vi.fn(),
+          clearDownloads: vi.fn(),
+          statusOf: () => 'none',
+          refresh: vi.fn(),
+        }}
+        activeSectionIndex={0}
+      />,
+    );
+
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).not.toContain('RAW_INTERNAL_ENG_MSG_SHOULD_NOT_SHOW');
+    expect(alert.textContent).toContain(
+      'Local TTS service is unreachable. Playback paused without sending text to the cloud.',
+    );
+  });
+
+  it('Standards #3: zh-CN locale provides Chinese translations for all new Voice UI and error strings', () => {
+    const zhPath = path.resolve(process.cwd(), 'public/locales/zh-CN/translation.json');
+    const zh = JSON.parse(fs.readFileSync(zhPath, 'utf-8')) as Record<string, string>;
+    const requiredKeys = [
+      'Refresh Voices',
+      'Voice Services',
+      'Switching to {{voice}}',
+      'No favorite voices',
+      'Favorites',
+      'Retry',
+      'Switch Voice',
+      'Paper',
+      'Offline',
+      'Service offline — start the local TTS hub and refresh',
+      'Local TTS service is unreachable. Playback paused without sending text to the cloud.',
+      'Selected local voice was not found. Playback paused without falling back to cloud.',
+      'Selected local TTS service is disabled. Playback paused without falling back to cloud.',
+      'Selected local TTS service is unavailable. Playback paused without falling back to cloud.',
+      'Selected local voice does not support this language. Playback paused without falling back to cloud.',
+      'Blocked non-local target URL for offline TTS service. Playback paused to protect privacy.',
+      'Cloud TTS request timed out. Playback paused to avoid duplicate charges — tap Retry to try again.',
+    ];
+    for (const key of requiredKeys) {
+      expect(zh[key], `Missing zh-CN translation for "${key}"`).toBeTruthy();
+      expect(zh[key], `Untranslated zh-CN entry for "${key}"`).not.toBe(key);
+    }
   });
 });

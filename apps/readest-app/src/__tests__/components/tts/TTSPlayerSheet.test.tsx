@@ -768,13 +768,14 @@ describe('TTSPlayerSheet', () => {
     expect(saveSettings).toHaveBeenCalled();
   });
 
-  test('voice button drills into the voice list and selects a voice', async () => {
+  test('voice button drills into the voice list and selects a voice without eager viewSettings mutation', async () => {
     const props = makeProps();
     render(<TTSPlayerSheet {...props} />);
     fireEvent.click(screen.getByLabelText('Voice'));
     fireEvent.click(await waitFor(() => screen.getByText('Guy')));
     expect(props.onSetVoice).toHaveBeenCalledWith('guy', 'en-US', false);
-    expect(viewSettings['ttsVoice']).toBe('guy');
+    // P1-03: formal vs.ttsVoice persistence waits for tts-voice-committed in useTTSControl.
+    expect(viewSettings['ttsVoice']).toBeUndefined();
   });
 
   test('voice view shows the engine picker and the voice filter', async () => {
@@ -1020,34 +1021,37 @@ describe('TTSPlayerSheet', () => {
     expect(screen.queryByLabelText('Offline Audio')).toBeNull();
   });
 
-  test('choosing the narrator records the per-book narration preference', async () => {
+  test('choosing the narrator delegates selection without eagerly mutating per-book narration preference', async () => {
     const props = makeProps({ onGetVoices: vi.fn().mockResolvedValue(narrationGroups) });
     render(<TTSPlayerSheet {...props} />);
     fireEvent.click(screen.getByLabelText('Voice'));
     fireEvent.click(await waitFor(() => screen.getByText('Jane Reader')));
 
     expect(props.onSetVoice).toHaveBeenCalledWith('media-overlay', 'en', false);
-    expect(viewSettings['ttsVoice']).toBe('media-overlay');
-    expect(viewSettings['ttsUseNarration']).toBe(true);
+    // P1-03: formal vs.ttsVoice and vs.ttsUseNarration persistence happens on tts-voice-committed.
+    expect(viewSettings['ttsVoice']).toBeUndefined();
+    expect(viewSettings['ttsUseNarration']).toBeUndefined();
   });
 
-  test('choosing a synthetic voice opts this book out of its narration', async () => {
+  test('choosing a synthetic voice delegates selection without eagerly mutating viewSettings', async () => {
     const props = makeProps({ onGetVoices: vi.fn().mockResolvedValue(narrationGroups) });
     render(<TTSPlayerSheet {...props} />);
     fireEvent.click(screen.getByLabelText('Voice'));
     fireEvent.click(await waitFor(() => screen.getByText('Guy')));
 
-    expect(viewSettings['ttsVoice']).toBe('guy');
-    expect(viewSettings['ttsUseNarration']).toBe(false);
+    expect(props.onSetVoice).toHaveBeenCalledWith('guy', 'en-US', false);
+    expect(viewSettings['ttsVoice']).toBeUndefined();
+    expect(viewSettings['ttsUseNarration']).toBeUndefined();
   });
 
-  test('a book without narration never writes the narration preference', async () => {
+  test('a book without narration never writes the narration preference on click', async () => {
     const props = makeProps();
     render(<TTSPlayerSheet {...props} />);
     fireEvent.click(screen.getByLabelText('Voice'));
     fireEvent.click(await waitFor(() => screen.getByText('Guy')));
 
-    expect(viewSettings['ttsVoice']).toBe('guy');
+    expect(props.onSetVoice).toHaveBeenCalledWith('guy', 'en-US', false);
+    expect(viewSettings['ttsVoice']).toBeUndefined();
     expect(viewSettings['ttsUseNarration']).toBeUndefined();
   });
 

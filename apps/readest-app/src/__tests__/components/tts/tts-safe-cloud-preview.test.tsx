@@ -335,4 +335,81 @@ describe('Safe cloud voice preview when local-only privacy lock is active', () =
     expect(mockState.playPreview.mock.calls[0]![0].text).not.toContain(SENTINEL_TOKEN);
     expect(mockState.playPreview.mock.calls[0]![0].text).toContain('你好！这就是这个声音的效果');
   });
+
+  it('P0-03: uses built-in safe sample text in Settings TTSVoicesPage on an English book with no per-lang voice when global preferred service is local-only and no controller is active', async () => {
+    // User chose VoxCPM2 in a Chinese book earlier, then closed playback and opened an English book.
+    TTSUtils.setPreferredClient('custom-tts', 'zh-CN');
+    TTSUtils.setPreferredVoice('custom-tts', 'zh-CN', 'local-voxcpm2:voxcpm2_girl_sweet');
+    expect(TTSUtils.getDefaultVoice('en-US')).toBeNull();
+
+    const enGroups: TTSVoicesGroup[] = [
+      {
+        id: 'edge-tts',
+        name: 'Edge TTS',
+        engine: 'edge-tts',
+        voices: [
+          {
+            id: 'en-US-AriaNeural',
+            name: 'Aria',
+            lang: 'en-US',
+            gender: 'female',
+          },
+        ],
+      },
+    ];
+    const library: VoiceLibrary = {
+      languages: ['en'],
+      getVoices: async () => enGroups,
+    };
+
+    render(
+      <TTSVoicesPage
+        library={library}
+        lang='en-US'
+        bookKey='secret-book-en'
+        onBack={vi.fn()}
+        onDefaultChange={vi.fn()}
+        initialSection=''
+        onLeave={vi.fn()}
+      />,
+    );
+
+    await screen.findByText('Aria');
+    fireEvent.click(screen.getByLabelText('Preview Aria'));
+    await waitFor(() => expect(mockState.playPreview).toHaveBeenCalledTimes(1));
+    expect(mockState.playPreview.mock.calls[0]![0].text).not.toContain(SENTINEL_TOKEN);
+  });
+
+  it('P0-03: fails safe to built-in sample text in Settings TTSVoicesPage when a remembered local-only service is missing from customServices', async () => {
+    TTSUtils.markLocalOnlyCustomService('my-offline-mlx');
+    TTSUtils.setPreferredClient('custom-tts', 'zh-CN');
+    TTSUtils.setPreferredVoice('custom-tts', 'zh-CN', 'my-offline-mlx:speaker1');
+
+    const saved = mockState.customServices;
+    mockState.customServices = [];
+    try {
+      const library: VoiceLibrary = {
+        languages: ['zh'],
+        getVoices: async () => voiceGroups,
+      };
+      render(
+        <TTSVoicesPage
+          library={library}
+          lang='zh-CN'
+          bookKey='secret-book-1'
+          onBack={vi.fn()}
+          onDefaultChange={vi.fn()}
+          initialSection=''
+          onLeave={vi.fn()}
+        />,
+      );
+
+      await screen.findByText('Xiaoxiao');
+      fireEvent.click(screen.getByLabelText('Preview Xiaoxiao'));
+      await waitFor(() => expect(mockState.playPreview).toHaveBeenCalledTimes(1));
+      expect(mockState.playPreview.mock.calls[0]![0].text).not.toContain(SENTINEL_TOKEN);
+    } finally {
+      mockState.customServices = saved;
+    }
+  });
 });

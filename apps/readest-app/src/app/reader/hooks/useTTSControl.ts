@@ -20,6 +20,7 @@ import {
   type TTSVoiceState,
 } from '@/services/tts';
 import { DEFAULT_SENTENCE_GAP_SEC } from '@/services/tts/EdgeTTSClient';
+import { MEDIA_OVERLAY_VOICE_ID } from '@/services/tts/mediaOverlay';
 import { loadOverlayRecording } from '@/services/audiobookshelf/overlayRecording';
 import { getTTSTargetLang } from '@/services/translators/utils';
 import { DEFAULT_PARAGRAPH_GAP_SEC, TTSLoopState } from '@/services/tts/TTSController';
@@ -797,9 +798,31 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       if (detail) applyVoiceState(detail);
     };
 
-    const handleVoiceCommitted = () => {
+    const handleVoiceCommitted = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ voiceId?: string | null; lang?: string; hasNarration?: boolean }>
+      ).detail;
+      const committedVoice = detail?.voiceId;
+      if (committedVoice) {
+        const vs = getViewSettings(bookKey);
+        if (vs) {
+          vs.ttsVoice = committedVoice;
+          if (detail?.hasNarration || ttsController.narrationAvailable) {
+            vs.ttsUseNarration = committedVoice === MEDIA_OVERLAY_VOICE_ID;
+          }
+          setViewSettings(bookKey, vs);
+        }
+      }
       syncClientCapabilities();
-      ttsDownloadManager.restartBook(getBookHashFromKey(bookKey));
+      const bookHash = getBookHashFromKey(bookKey);
+      if (ttsController.isLocalOnlyLocked) {
+        ttsDownloadManager.cancelNonLocalDownloads?.(bookHash);
+      }
+      ttsDownloadManager.restartBook(bookHash);
+    };
+
+    const handleLocalPrivacyLock = () => {
+      ttsDownloadManager.cancelNonLocalDownloads?.(getBookHashFromKey(bookKey));
     };
 
     ttsController.addEventListener('tts-need-auth', handleNeedAuth);
@@ -812,6 +835,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     ttsController.addEventListener('tts-section-change', handleSectionIndexChange);
     ttsController.addEventListener('tts-voice-state-change', handleVoiceStateChange);
     ttsController.addEventListener('tts-voice-committed', handleVoiceCommitted);
+    ttsController.addEventListener('tts-local-privacy-lock', handleLocalPrivacyLock);
+    if (ttsController.isLocalOnlyLocked) {
+      ttsDownloadManager.cancelNonLocalDownloads?.(getBookHashFromKey(bookKey));
+    }
     // The controller may have initialized its section before this effect was
     // registered, so hydrate from the same canonical source as the event.
     setTtsSectionIndex(ttsController.getSectionIndex());
@@ -832,6 +859,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       ttsController.removeEventListener('tts-section-change', handleSectionIndexChange);
       ttsController.removeEventListener('tts-voice-state-change', handleVoiceStateChange);
       ttsController.removeEventListener('tts-voice-committed', handleVoiceCommitted);
+      ttsController.removeEventListener('tts-local-privacy-lock', handleLocalPrivacyLock);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsController, bookKey]);
@@ -1580,6 +1608,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     if (!ttsController || toggleStart()) return;
 
     if (isPlaying) {
+      voiceSwitchSeqRef.current++;
+      voiceSwitchShouldResumeRef.current = false;
       setIsPlaying(false);
       setIsPaused(true);
       emitPlaybackState('paused');
@@ -1625,6 +1655,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const handlePause = useCallback(async () => {
     const ttsController = ttsControllerRef.current;
     if (ttsController) {
+      voiceSwitchSeqRef.current++;
       voiceSwitchShouldResumeRef.current = false;
       setIsPlaying(false);
       setIsPaused(true);
@@ -1755,6 +1786,14 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         if (voiceSwitchSeqRef.current !== seq || ttsControllerRef.current !== ttsController) {
           return;
         }
+        const vs = getViewSettings(bookKey);
+        if (vs && voice) {
+          vs.ttsVoice = voice;
+          if (ttsController.narrationAvailable) {
+            vs.ttsUseNarration = voice === MEDIA_OVERLAY_VOICE_ID;
+          }
+          setViewSettings(bookKey, vs);
+        }
         syncClientCapabilities();
         // Audio is cached per voice: a running download of this book starts
         // over with the new one instead of finishing the old voice's.
@@ -1792,9 +1831,17 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const handleRetry = useCallback(async () => {
     const ttsController = ttsControllerRef.current;
     if (!ttsController) return;
+    const opSeq = ++voiceSwitchSeqRef.current;
     setTtsError(null);
-    ttsController.clearLastError();
+    ttsController.clearLastError({ clearBillingFailures: true });
     await ttsController.refreshVoices(true).catch(() => {});
+    if (
+      voiceSwitchSeqRef.current !== opSeq ||
+      ttsControllerRef.current !== ttsController ||
+      ttsController.terminated
+    ) {
+      return;
+    }
     setIsPlaying(true);
     setIsPaused(false);
     emitPlaybackState('playing');

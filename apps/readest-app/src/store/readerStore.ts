@@ -56,6 +56,7 @@ export interface ViewState {
      `getBookProgress(key)` for one-shot reads. */
   ribbonVisible: boolean;
   ttsEnabled: boolean;
+  ttsAudioTransport?: boolean;
   /* True while an Auto Scroll session (#4998) is engaged for this view;
      session-only, never persisted. Drives the View menu checkmark. */
   autoScrollEnabled: boolean;
@@ -121,6 +122,7 @@ interface ReaderStore {
   setParagraphBar: (bar: { bookKey: string; height: number } | null) => void;
   setBookmarkRibbonVisibility: (key: string, visible: boolean) => void;
   setTTSEnabled: (key: string, enabled: boolean) => void;
+  setTTSAudioTransport: (key: string, active: boolean) => void;
   setDrawingEnabled: (key: string, enabled: boolean) => void;
   setAutoScrollEnabled: (key: string, enabled: boolean) => void;
   setIsLoading: (key: string, loading: boolean) => void;
@@ -696,7 +698,17 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     set((state) => withViewState(state, key, { ribbonVisible: visible })),
 
   setTTSEnabled: (key: string, enabled: boolean) =>
-    set((state) => withViewState(state, key, { ttsEnabled: enabled })),
+    set((state) =>
+      withViewState(state, key, {
+        ttsEnabled: enabled,
+        ...(enabled ? {} : { ttsAudioTransport: false }),
+      }),
+    ),
+
+  setTTSAudioTransport: (key: string, active: boolean) =>
+    set((state) =>
+      state.viewStates[key] ? withViewState(state, key, { ttsAudioTransport: active }) : state,
+    ),
 
   setDrawingEnabled: (key: string, enabled: boolean) =>
     set((state) => withViewState(state, key, { drawingEnabled: enabled })),

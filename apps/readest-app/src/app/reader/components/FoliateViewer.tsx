@@ -157,6 +157,7 @@ import ImageContextMenu from './ImageContextMenu';
 import TableViewer from './TableViewer';
 import ExternalLinkConfirm from './ExternalLinkConfirm';
 import { getTTSMiniPlayerClearance } from '../utils/ttsMiniPlayerPosition';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 
 declare global {
   interface Window {
@@ -235,6 +236,10 @@ const FoliateViewer: React.FC<{
   const getProgress = useReaderStore((s) => s.getProgress);
   const getViewSettings = useReaderStore((s) => s.getViewSettings);
   const setViewSettings = useReaderStore((s) => s.setViewSettings);
+  const paragraphBarHeight = useReaderStore((s) =>
+    s.paragraphBar?.bookKey === bookKey ? s.paragraphBar.height : 0,
+  );
+  const ttsAudioTransport = useReaderStore((s) => !!s.viewStates[bookKey]?.ttsAudioTransport);
   const getParallels = useParallelViewStore((s) => s.getParallels);
   const getSectionOffset = useParallelViewStore((s) => s.getSectionOffset);
   const getBookData = useBookDataStore((s) => s.getBookData);
@@ -1447,8 +1452,18 @@ const FoliateViewer: React.FC<{
     const moreTopInset = showTopHeader ? Math.max(0, 16 - insets.top) : 0;
     // Only the persistent 'minimal' card reserves a band; the 'full' one
     // auto-hides with the toolbar and overlaps instead (#5310).
+    const safeAreaBottom = gridInsets.bottom * 0.33;
+    const activeParagraphBar = useReaderStore.getState().paragraphBar;
+    const paragraphBarOffset =
+      activeParagraphBar?.bookKey === bookKey
+        ? Math.max(0, activeParagraphBar.height - safeAreaBottom)
+        : 0;
     const miniPlayerClearance = viewState?.ttsEnabled
-      ? getTTSMiniPlayerClearance(viewSettings, gridInsets.bottom * 0.33)
+      ? getTTSMiniPlayerClearance(viewSettings, safeAreaBottom, {
+          voiceBar: !viewState.ttsAudioTransport && !ttsAudioTransport && isVoiceAppLocal(),
+          paragraphBarOffset,
+          isFixedLayout: bookData?.isFixedLayout,
+        })
       : 0;
     const moreBottomInset = showBottomFooter
       ? Math.max(0, Math.max(miniPlayerClearance, 16) - insets.bottom)
@@ -1832,6 +1847,9 @@ const FoliateViewer: React.FC<{
     viewSettings?.scrolled,
     viewSettings?.noContinuousScroll,
     viewState?.ttsEnabled,
+    viewState?.ttsAudioTransport,
+    ttsAudioTransport,
+    paragraphBarHeight,
     // Switching Player Style changes whether a band is reserved at all.
     viewSettings?.ttsPlayerStyle,
     // footerReservesBand inputs: the band must collapse/return live when the

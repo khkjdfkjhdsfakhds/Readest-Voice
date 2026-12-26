@@ -122,8 +122,8 @@ def infer_gender(voice_id: str, voice_name: str = "", extra_text: str = "") -> s
     return None
 
 
-def compute_voxcpm2_version(wav_path: Path, txt_path: Path | None) -> str:
-    """Compute a deterministic SHA-256 fingerprint over reference .wav and optional .txt."""
+def compute_voxcpm2_version(wav_path: Path, txt_path: Path | None, meta_path: Path | None = None) -> str:
+    """Compute a deterministic SHA-256 fingerprint over reference .wav, optional .txt, and optional .json sidecar."""
     h = hashlib.sha256()
     wav_bytes = wav_path.read_bytes()
     h.update(b"wav:")
@@ -137,6 +137,16 @@ def compute_voxcpm2_version(wav_path: Path, txt_path: Path | None) -> str:
         h.update(str(len(txt_bytes)).encode("ascii"))
         h.update(b":")
         h.update(txt_bytes)
+    else:
+        h.update(b"0")
+    eff_meta = meta_path if meta_path is not None else wav_path.with_suffix(".json")
+    h.update(b"\x00meta:")
+    if eff_meta.is_file():
+        meta_bytes = eff_meta.read_bytes()
+        h.update(b"1:")
+        h.update(str(len(meta_bytes)).encode("ascii"))
+        h.update(b":")
+        h.update(meta_bytes)
     else:
         h.update(b"0")
     return h.hexdigest()
@@ -182,7 +192,11 @@ def scan_voxcpm2_voices(voices_dir: Path) -> list[VoiceEntry]:
             except Exception:
                 pass
 
-        version = compute_voxcpm2_version(wav_path, txt_path if txt_path.is_file() else None)
+        version = compute_voxcpm2_version(
+            wav_path,
+            txt_path if txt_path.is_file() else None,
+            meta_path if meta_path.is_file() else None,
+        )
         entries.append(
             VoiceEntry(
                 id=stem,

@@ -277,30 +277,47 @@ let settingsWrites: Promise<void> = Promise.resolve();
  * as saveSysSettings change the store's object in place and save it again, so
  * the same object can carry changes the in-flight write never serialized.
  */
+const SETTINGS_SAVE_LOCK_NAME = 'readest-settings-save';
+
+async function withCrossWindowSettingsLock<T>(fn: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  if (locks && typeof locks.request === 'function') {
+    return locks.request(SETTINGS_SAVE_LOCK_NAME, () => fn());
+  }
+  return fn();
+}
+
 let pendingSettings: SystemSettings | null = null;
 let saveCount = 0;
 export async function saveSettings(fs: FileSystem, settings: SystemSettings): Promise<void> {
   pendingSettings = settings;
   saveCount++;
   const write = async () => {
-    const next = pendingSettings;
-    if (!next) return;
-    const writing = saveCount;
-    const disk = await safeLoadJSON<Partial<SystemSettings>>(fs, SETTINGS_FILENAME, 'Settings', {});
-    const mergedCustomTTS = mergeCustomTTSState(disk, next);
-    const hasCustomTTS = Object.keys(mergedCustomTTS).length > 0;
-    const merged: SystemSettings =
-      next.bookshelves || disk.bookshelves || hasCustomTTS
-        ? {
-            ...next,
-            ...(next.bookshelves || disk.bookshelves
-              ? { bookshelves: mergeBookshelfStates(disk.bookshelves, next.bookshelves) }
-              : {}),
-            ...mergedCustomTTS,
-          }
-        : next;
-    await safeSaveJSON(fs, SETTINGS_FILENAME, 'Settings', merged);
-    if (saveCount === writing) pendingSettings = null;
+    await withCrossWindowSettingsLock(async () => {
+      const next = pendingSettings;
+      if (!next) return;
+      const writing = saveCount;
+      const disk = await safeLoadJSON<Partial<SystemSettings>>(
+        fs,
+        SETTINGS_FILENAME,
+        'Settings',
+        {},
+      );
+      const mergedCustomTTS = mergeCustomTTSState(disk, next);
+      const hasCustomTTS = Object.keys(mergedCustomTTS).length > 0;
+      const merged: SystemSettings =
+        next.bookshelves || disk.bookshelves || hasCustomTTS
+          ? {
+              ...next,
+              ...(next.bookshelves || disk.bookshelves
+                ? { bookshelves: mergeBookshelfStates(disk.bookshelves, next.bookshelves) }
+                : {}),
+              ...mergedCustomTTS,
+            }
+          : next;
+      await safeSaveJSON(fs, SETTINGS_FILENAME, 'Settings', merged);
+      if (saveCount === writing) pendingSettings = null;
+    });
   };
   settingsWrites = settingsWrites.catch(() => {}).then(write);
   await settingsWrites;
