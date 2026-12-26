@@ -8,7 +8,7 @@ This document maps the Readest Voice customizations on top of upstream `readest/
   - `main`: tracks upstream `readest/readest` (`origin/main`)
   - `feat/readest-voice-fast-tts`: active Readest Voice integration branch
 - **Submodule**: `packages/foliate-js`
-  - Checked out at custom commit `cd380a8` (`feat(tts): add grapheme-safe CJK long-sentence clause splitting option`) on top of upstream `readest/foliate-js` (`aca4f88`).
+  - Checked out at custom commit `d58ba3b` (`feat(tts): add grapheme-safe CJK long-sentence clause splitting option`) on top of upstream `readest/foliate-js` (`aca4f88`).
   - Keep `packages/foliate-js` synced to its own fork remote before pushing the superproject (see [HANDOFF.md](HANDOFF.md)).
 - **Local-only folders (never committed)**:
   - `local-references/` — visual reference screenshots for UI/UX alignment (gitignored).
