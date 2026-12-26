@@ -107,7 +107,7 @@ pub async fn install_nightly_update<R: tauri::Runtime>(
     endpoint: String,
     channel: tauri::ipc::Channel<NightlyProgress>,
 ) -> std::result::Result<(), String> {
-    use tauri::{Manager, Url};
+    use tauri::Url;
     use tauri_plugin_updater::UpdaterExt;
 
     if crate::updater_disabled_for_config(app.config()) {
