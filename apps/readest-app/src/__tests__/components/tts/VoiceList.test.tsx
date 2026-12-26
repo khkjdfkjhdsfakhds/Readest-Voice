@@ -181,4 +181,27 @@ describe('VoiceList favorites', () => {
     expect(document.querySelectorAll('[aria-current]')).toHaveLength(1);
     expect(favorites.querySelector('[aria-current]')).toBeNull();
   });
+
+  it('supports compact row density without breaking gender filter or accessibility controls', () => {
+    render(
+      <VoiceList
+        groups={GROUPS}
+        selected={{ engine: 'edge-tts', voiceId: 'en-US-AriaNeural' }}
+        onSelect={vi.fn()}
+        onUpgrade={vi.fn()}
+        preview={{ toggle: vi.fn(), statusOf: () => null }}
+        compact
+      />,
+    );
+
+    const ariaRow = screen.getByText('Aria').closest('[class*="min-h-"]') as HTMLElement;
+    expect(ariaRow.className).toContain('min-h-9');
+    expect(ariaRow.className).not.toContain('min-h-14');
+
+    const radiogroup = screen.getByRole('radiogroup', { name: 'Gender' });
+    expect(within(radiogroup).getByRole('radio', { name: 'All' }).className).toContain('h-7');
+    expect(screen.getByRole('button', { name: 'Add Aria to favorites' }).className).toContain(
+      'h-7 w-7',
+    );
+  });
 });

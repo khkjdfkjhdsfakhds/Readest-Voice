@@ -33,6 +33,7 @@ interface VoiceServiceTabsProps {
   activeSection: string;
   onSelectSection: (section: string) => void;
   scrollable?: boolean;
+  compact?: boolean;
 }
 
 const VoiceServiceTabs: React.FC<VoiceServiceTabsProps> = ({
@@ -40,6 +41,7 @@ const VoiceServiceTabs: React.FC<VoiceServiceTabsProps> = ({
   activeSection,
   onSelectSection,
   scrollable = false,
+  compact = false,
 }) => {
   const _ = useTranslation();
 
@@ -58,7 +60,8 @@ const VoiceServiceTabs: React.FC<VoiceServiceTabsProps> = ({
       role='tablist'
       aria-label={_('Voice Services')}
       className={clsx(
-        'flex w-full items-center gap-1.5',
+        'flex w-full items-center [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden',
+        compact ? 'gap-1' : 'gap-1.5',
         scrollable ? 'shrink-0 flex-nowrap overflow-x-auto pb-0.5' : 'flex-wrap',
       )}
     >
@@ -73,7 +76,8 @@ const VoiceServiceTabs: React.FC<VoiceServiceTabsProps> = ({
             data-section-key={tab.key}
             onClick={() => onSelectSection(tab.key)}
             className={clsx(
-              'inline-flex h-8 max-w-full shrink-0 items-center gap-1 rounded-full px-3 text-xs font-medium whitespace-nowrap transition-colors',
+              'inline-flex max-w-full shrink-0 items-center gap-1 rounded-full text-xs font-medium whitespace-nowrap transition-colors',
+              compact ? 'h-7 px-2.5' : 'h-8 px-3',
               'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
               selected
                 ? 'bg-base-content text-base-100 eink-inverted shadow-xs'

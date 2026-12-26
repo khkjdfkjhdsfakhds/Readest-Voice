@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useThemeStore } from '@/store/themeStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
@@ -164,6 +164,23 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     setShowPlayerSheet(true);
   };
 
+  const refreshTtsLangRef = useRef(tts.refreshTtsLang);
+  refreshTtsLangRef.current = tts.refreshTtsLang;
+
+  useEffect(() => {
+    const handleOpenDashboard = (event: CustomEvent) => {
+      const detail = event.detail as { bookKey?: string; view?: 'controls' | 'voices' } | undefined;
+      if (detail?.bookKey !== bookKey) return;
+      setSheetInitialView(detail.view === 'voices' ? 'voice' : 'main');
+      refreshTtsLangRef.current?.();
+      setShowPlayerSheet(true);
+    };
+    eventDispatcher.on('tts-open-dashboard', handleOpenDashboard);
+    return () => {
+      eventDispatcher.off('tts-open-dashboard', handleOpenDashboard);
+    };
+  }, [bookKey]);
+
   const handleStop = () => {
     eventDispatcher.dispatch('tts-stop', { bookKey });
   };
@@ -262,6 +279,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
         <VoiceControlDashboard
           bookKey={bookKey}
           isOpen={showPlayerSheet}
+          initialView={sheetInitialView === 'voice' ? 'voices' : 'controls'}
           clientsReady={tts.ttsClientsInited}
           ttsLang={tts.ttsLang}
           isPlaying={tts.isPlaying}

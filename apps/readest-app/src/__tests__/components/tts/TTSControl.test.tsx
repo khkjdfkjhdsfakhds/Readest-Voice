@@ -51,6 +51,7 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
   __esModule: true,
   default: ({
     onExpand,
+    onOpenVoices,
     buffering,
     visible,
     skipInterval,
@@ -58,6 +59,7 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
     onPointerHoverChange,
   }: {
     onExpand: () => void;
+    onOpenVoices?: () => void;
     buffering: boolean;
     visible: boolean;
     skipInterval?: number;
@@ -72,6 +74,16 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
       onClick={onExpand}
       onPointerEnter={() => onPointerHoverChange(true)}
     >
+      {onOpenVoices && (
+        <button
+          type='button'
+          aria-label='mini-open-voices'
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenVoices();
+          }}
+        />
+      )}
       {onHighlight && (
         // Stop the click here: the card's own onClick expands the sheet,
         // which would unmount the card.
@@ -129,9 +141,30 @@ vi.mock('@/app/reader/components/tts/TTSPlayerSheet', () => ({
     ) : null,
 }));
 
+vi.mock('@/app/reader/components/tts/VoiceControlDashboard', () => ({
+  __esModule: true,
+  default: ({
+    isOpen,
+    initialView,
+    onClose,
+  }: {
+    isOpen: boolean;
+    initialView?: 'controls' | 'voices';
+    onClose: () => void;
+  }) =>
+    isOpen ? (
+      <div
+        data-testid='voice-dashboard-mock'
+        data-initial-view={initialView ?? 'controls'}
+        onClick={onClose}
+      />
+    ) : null,
+}));
+
 import TTSControl from '@/app/reader/components/tts/TTSControl';
 import { useSettingsStore } from '@/store/settingsStore';
 import type { SystemSettings } from '@/types/settings';
+import { eventDispatcher } from '@/utils/event';
 
 // A store hook called with a selector, or without one for the whole state.
 const { storeHook } = vi.hoisted(() => ({
@@ -340,6 +373,65 @@ describe('TTSControl', () => {
       expect(screen.getByText('Back to Read Aloud')).toBeTruthy();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  test('routes VoiceControlDashboard initialView for mini-player voice pill vs expand and handles book-scoped tts-open-dashboard events', async () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    try {
+      const { unmount } = render(<TTSControl bookKey='b1' gridInsets={gridInsets} />);
+
+      // Mini-player voice pill opens directly in 'voices' view.
+      fireEvent.click(screen.getByLabelText('mini-open-voices'));
+      expect(ttsState['refreshTtsLang']).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('voice-dashboard-mock').getAttribute('data-initial-view')).toBe(
+        'voices',
+      );
+
+      // Closing resets initialView back to 'controls' on subsequent normal expand.
+      fireEvent.click(screen.getByTestId('voice-dashboard-mock'));
+      expect(screen.queryByTestId('voice-dashboard-mock')).toBeNull();
+      fireEvent.click(screen.getByTestId('mini-player'));
+      expect(screen.getByTestId('voice-dashboard-mock').getAttribute('data-initial-view')).toBe(
+        'controls',
+      );
+      fireEvent.click(screen.getByTestId('voice-dashboard-mock'));
+
+      // Ignores tts-open-dashboard for other books.
+      (ttsState['refreshTtsLang'] as ReturnType<typeof vi.fn>).mockClear();
+      await act(async () => {
+        await eventDispatcher.dispatch('tts-open-dashboard', { bookKey: 'other', view: 'voices' });
+      });
+      expect(ttsState['refreshTtsLang']).not.toHaveBeenCalled();
+      expect(screen.queryByTestId('voice-dashboard-mock')).toBeNull();
+
+      // Responds to matching bookKey for 'controls' (and default omitted view).
+      await act(async () => {
+        await eventDispatcher.dispatch('tts-open-dashboard', { bookKey: 'b1', view: 'controls' });
+      });
+      expect(ttsState['refreshTtsLang']).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('voice-dashboard-mock').getAttribute('data-initial-view')).toBe(
+        'controls',
+      );
+
+      // Responds to matching bookKey for 'voices' even when transitioning while open.
+      await act(async () => {
+        await eventDispatcher.dispatch('tts-open-dashboard', { bookKey: 'b1', view: 'voices' });
+      });
+      expect(ttsState['refreshTtsLang']).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('voice-dashboard-mock').getAttribute('data-initial-view')).toBe(
+        'voices',
+      );
+
+      // Cleans up listener on unmount.
+      unmount();
+      (ttsState['refreshTtsLang'] as ReturnType<typeof vi.fn>).mockClear();
+      await act(async () => {
+        await eventDispatcher.dispatch('tts-open-dashboard', { bookKey: 'b1', view: 'controls' });
+      });
+      expect(ttsState['refreshTtsLang']).not.toHaveBeenCalled();
+    } finally {
+      delete window.__READEST_VOICE_APP_LOCAL;
     }
   });
 });

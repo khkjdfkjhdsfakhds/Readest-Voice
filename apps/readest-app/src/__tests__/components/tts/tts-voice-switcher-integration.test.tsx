@@ -302,7 +302,7 @@ describe('TTSControl 1-click voice switcher integration', () => {
   test.each([
     'minimal',
     'full',
-  ] as const)('clicking %s mini-player voice pill opens unified Voice Control Dashboard with speed, transport, favorites, and voice switcher', async (playerStyle) => {
+  ] as const)('clicking %s mini-player voice pill opens Voices secondary view directly and navigates cleanly to Controls view via Back', async (playerStyle) => {
     mockState.viewSettings = {
       ...DEFAULT_VIEW_CONFIG,
       ...DEFAULT_BOOK_LAYOUT,
@@ -316,14 +316,15 @@ describe('TTSControl 1-click voice switcher integration', () => {
       expect(screen.getByTestId('tts-mini-voice-pill').textContent).toContain('清甜少女音');
     });
 
-    // 1-click opens the unified bottom Voice Control Dashboard (transport + speed + volume + voice picker).
+    // 1-click on voice pill opens directly into dedicated Voices secondary view.
     fireEvent.click(screen.getByTestId('tts-mini-voice-pill'));
     expect(screen.getByTestId('voice-control-dashboard')).toBeTruthy();
+    expect(screen.getByTestId('dashboard-voices-back-btn')).toBeTruthy();
     expect(screen.getByLabelText('Filter voices')).toBeTruthy();
-    expect(screen.getByTestId('dashboard-speed-slider')).toBeTruthy();
-    expect(screen.getByTestId('dashboard-volume-slider')).toBeTruthy();
+    expect(screen.getByTestId('dashboard-voices-footer')).toBeTruthy();
+    expect(screen.queryByTestId('dashboard-speed-slider')).toBeNull();
 
-    // Selecting a voice calls handleSetVoice and keeps dashboard open for continued tuning.
+    // Selecting a voice calls handleSetVoice and keeps dashboard open for continued auditioning.
     fireEvent.click(await screen.findByText('苏婉 (Serena)'));
     expect(mockState.ttsState['handleSetVoice']).toHaveBeenCalledWith(
       'local-qwen3:Serena',
@@ -332,10 +333,25 @@ describe('TTSControl 1-click voice switcher integration', () => {
     );
     expect(screen.getByTestId('voice-control-dashboard')).toBeTruthy();
 
+    // Back returns to Controls view with speed & volume sliders.
+    fireEvent.click(screen.getByTestId('dashboard-voices-back-btn'));
+    expect(screen.getByTestId('dashboard-speed-slider')).toBeTruthy();
+    expect(screen.getByTestId('dashboard-volume-slider')).toBeTruthy();
+    expect(screen.getByTestId('dashboard-open-voices-btn')).toBeTruthy();
+
     // Closing dashboard returns smoothly to the mini-player.
     fireEvent.click(screen.getByLabelText('Close'));
     await waitFor(() => expect(screen.queryByTestId('voice-control-dashboard')).toBeNull());
     expect(screen.getByTestId('tts-mini-voice-pill')).toBeTruthy();
+
+    // Reopening from Playback settings / expand opens Controls view first.
+    fireEvent.click(
+      screen.getByLabelText(
+        playerStyle === 'minimal' ? 'Playback settings' : 'Open Read Aloud player',
+      ),
+    );
+    expect(screen.getByTestId('dashboard-open-voices-btn')).toBeTruthy();
+    expect(screen.queryByTestId('dashboard-voices-back-btn')).toBeNull();
   });
 
   test('external voice catalog refresh updates the mini-player pill voice display name', async () => {

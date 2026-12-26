@@ -3280,5 +3280,9 @@
   "Set Default": "设为默认",
   "{{voice}} is Default": "{{voice}} 已是默认音色",
   "Set {{voice}} as Default": "将 {{voice}} 设为默认音色",
-  "Tap the heart next to any voice below for 1-click quick switching here.": "点击下方任意音色旁的红心收藏后，即可在这里一键秒切。"
+  "Tap the heart next to any voice below for 1-click quick switching here.": "点击上方「切换音色 / 模型」并收藏红心后，即可在这里一键秒切。",
+  "Choose Voice & Model": "选择音色与模型",
+  "Switch Voice / Model": "切换音色 / 模型",
+  "Voice & Model": "音色与模型",
+  "Open Switch Voice / Model and tap a heart for 1-click quick switching here.": "点击上方「切换音色 / 模型」并收藏红心后，即可在这里一键秒切。"
 }
