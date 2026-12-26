@@ -1263,4 +1263,46 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
     expect(view2.renderer.setAttribute).toHaveBeenCalledWith('flow', 'paginated');
     expect(view2.renderer.setAttribute).toHaveBeenCalledWith('scroll-gap', expect.any(String));
   });
+
+  it('Round 9 P2: fixed-layout PDF/CBZ reads and updates spreadMode and spread attribute on single/two layout toggle', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    const { view } = setupStores({
+      viewSettingsOverrides: {
+        isGlobal: false,
+        scrolled: false,
+        spreadMode: 'auto',
+      },
+    });
+    useBookDataStore.setState((prev) => ({
+      booksData: {
+        ...prev.booksData,
+        [BOOK_ID]: {
+          ...prev.booksData[BOOK_ID]!,
+          isFixedLayout: true,
+        },
+      },
+    }));
+    useReaderStore.setState({ bottomBarTab: 'pageTurn' });
+
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='PDF' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const pageTurnPopover = within(
+      container.querySelector('[data-voice-footer-popover="pageTurn"]') as HTMLElement,
+    );
+    expect(
+      pageTurnPopover.getByRole('radio', { name: 'Two Columns' }).getAttribute('aria-checked'),
+    ).toBe('true');
+
+    fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Single Column' }));
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.spreadMode).toBe('none');
+    expect(view.renderer.setAttribute).toHaveBeenCalledWith('spread', 'none');
+    expect(
+      pageTurnPopover.getByRole('radio', { name: 'Single Column' }).getAttribute('aria-checked'),
+    ).toBe('true');
+
+    fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Two Columns' }));
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.spreadMode).toBe('auto');
+    expect(view.renderer.setAttribute).toHaveBeenCalledWith('spread', 'auto');
+  });
 });

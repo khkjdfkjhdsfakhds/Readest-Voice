@@ -492,8 +492,18 @@ const PageTurnPopoverContent: React.FC<{
   const getBookData = useBookDataStore((s) => s.getBookData);
 
   const isScrolled = !!viewSettings?.scrolled;
+  const isFixedLayout = !!getBookData(bookKey)?.isFixedLayout;
   const maxColumnCount = viewSettings?.maxColumnCount ?? 2;
-  const activeLayoutMode = isScrolled ? 'scroll' : maxColumnCount === 1 ? 'single' : 'two';
+  const spreadMode = viewSettings?.spreadMode ?? 'auto';
+  const activeLayoutMode = isScrolled
+    ? 'scroll'
+    : isFixedLayout
+      ? spreadMode === 'none'
+        ? 'single'
+        : 'two'
+      : maxColumnCount === 1
+        ? 'single'
+        : 'two';
   const isEink = !!viewSettings?.isEink;
   const animated = !!viewSettings?.animated;
   const pageTurnStyle: PageTurnStyle = viewSettings?.pageTurnStyle || 'push';
@@ -533,6 +543,7 @@ const PageTurnPopoverContent: React.FC<{
   const handleLayoutChange = (mode: 'two' | 'single' | 'scroll') => {
     const nextScrolled = mode === 'scroll';
     const targetKeys = getTargetPaneKeys();
+    const anyFixedLayout = targetKeys.some((key) => !!getBookData(key)?.isFixedLayout);
     const webtoonByKey = new Map(
       targetKeys.map((key) => [key, !!getViewSettings(key)?.webtoonMode]),
     );
@@ -542,6 +553,7 @@ const PageTurnPopoverContent: React.FC<{
       : {
           scrolled: false,
           maxColumnCount: mode === 'single' ? 1 : 2,
+          ...(anyFixedLayout ? { spreadMode: mode === 'single' ? 'none' : 'auto' } : {}),
           ...(anyTargetWebtoon ? { webtoonMode: false } : {}),
         };
     const savePromise = saveViewSettingsPatch(envConfig, bookKey, patch, false, false);
@@ -550,7 +562,12 @@ const PageTurnPopoverContent: React.FC<{
       if (nextScrolled) {
         targetView.renderer.setAttribute('scroll-direction', 'vertical');
       } else {
-        if (!targetIsFixedLayout) {
+        if (targetIsFixedLayout) {
+          targetView.renderer.setAttribute(
+            'spread',
+            getCurrentRendererLayout(freshSettings).spreadMode,
+          );
+        } else {
           targetView.renderer.setAttribute('max-column-count', `${freshSettings.maxColumnCount}`);
         }
         if (webtoonByKey.get(targetKey)) {
