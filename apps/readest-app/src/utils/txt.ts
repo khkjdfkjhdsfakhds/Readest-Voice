@@ -105,6 +105,29 @@ interface DecodeStats {
   corruptedByteCount: number;
 }
 
+class TentativeUtf8MismatchError extends Error {
+  constructor(
+    readonly byteOffset: number,
+    readonly chunk: Uint8Array,
+  ) {
+    super('Tentative UTF-8 encountered invalid bytes');
+  }
+}
+
+const isPureAscii = (bytes: Uint8Array): boolean => {
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i]! >= 0x80) return false;
+  }
+  return true;
+};
+
+const firstNonAsciiOffset = (bytes: Uint8Array): number => {
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i]! >= 0x80) return i;
+  }
+  return -1;
+};
+
 interface GuessEncodingOptions {
   allowStartTrim?: boolean;
   truncatedEnd?: boolean;
@@ -482,6 +505,8 @@ class StreamingGb18030Decoder {
 }
 
 export class TxtToEpubConverter {
+  private lastDetectionTentativeUtf8 = false;
+
   public async convert(options: Txt2EpubOptions): Promise<ConversionResult> {
     // Let the decoded text go before the ZIP writer starts buffering chapters.
     const { chapters, metadata, corruptedByteCount } = await this.readChapters(options);
@@ -498,23 +523,55 @@ export class TxtToEpubConverter {
   private async readChapters({ file, author, language }: Txt2EpubOptions) {
     let text: string | undefined;
     let encoding: string;
+    let tentativeUtf8 = false;
     let corruptedByteCount = 0;
     if (file.size <= LARGE_TXT_THRESHOLD_BYTES) {
       const buffer = await file.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      this.lastDetectionTentativeUtf8 = false;
       encoding = this.resolveSupportedEncoding(this.detectEncoding(buffer));
-      const decoded = this.decodeBytes(new Uint8Array(buffer), encoding, { isFinal: true });
+      tentativeUtf8 = this.lastDetectionTentativeUtf8;
+      let decoded: { text: string; corruptedByteCount: number };
+      try {
+        decoded = this.decodeBytes(bytes, encoding, { isFinal: true });
+      } catch (err) {
+        if (!tentativeUtf8) throw err;
+        const firstIdx = firstNonAsciiOffset(bytes);
+        if (firstIdx < 0) throw err;
+        const sampleEnd = Math.min(bytes.length, firstIdx + ENCODING_HEAD_SAMPLE_BYTES);
+        const sample = bytes.subarray(firstIdx, sampleEnd);
+        encoding = this.resolveSupportedEncoding(
+          this.guessEncoding(sample, {
+            allowStartTrim: false,
+            truncatedEnd: sampleEnd < bytes.length,
+          }),
+        );
+        tentativeUtf8 = false;
+        decoded = this.decodeBytes(bytes, encoding, { isFinal: true });
+      }
       corruptedByteCount = decoded.corruptedByteCount;
       text = normalizeLineEndings(decoded.text).trim();
     } else {
+      this.lastDetectionTentativeUtf8 = false;
       encoding = this.resolveSupportedEncoding(await this.detectEncodingFromFile(file));
+      tentativeUtf8 = this.lastDetectionTentativeUtf8;
     }
 
     const filename = extractTxtFilenameMetadata(file.name);
-    const header = text ?? (await this.readHeaderTextFromFile(file, encoding));
-    const metadata = {
+    let header: string;
+    if (text !== undefined) {
+      header = text;
+    } else {
+      const headerResult = await this.readHeaderTextFromFile(file, encoding, tentativeUtf8);
+      header = headerResult.header;
+      encoding = headerResult.encoding;
+      tentativeUtf8 = headerResult.tentativeUtf8;
+    }
+    const identifier = await partialMD5(file);
+    let metadata = {
       bookTitle: filename.title,
       ...this.extractAuthorAndLanguage(header, filename.author || author, language),
-      identifier: await partialMD5(file),
+      identifier,
     };
     const extract = async (linesBetweenSegments: number) => {
       const option = { linesBetweenSegments, fallbackParagraphsPerChapter: 100 };
@@ -526,6 +583,7 @@ export class TxtToEpubConverter {
           metadata,
           option,
           stats,
+          tentativeUtf8,
         );
         corruptedByteCount = stats.corruptedByteCount;
         return extracted;
@@ -533,7 +591,39 @@ export class TxtToEpubConverter {
       return this.extractChapters(text, metadata, option);
     };
 
-    let chapters = await extract(8);
+    let chapters: Chapter[];
+    try {
+      chapters = await extract(8);
+    } catch (err) {
+      if (!(err instanceof TentativeUtf8MismatchError) || !tentativeUtf8 || text !== undefined) {
+        throw err;
+      }
+      const inChunk = firstNonAsciiOffset(err.chunk);
+      const sampleStart = err.byteOffset + Math.max(0, inChunk);
+      const sampleEnd = Math.min(file.size, sampleStart + ENCODING_HEAD_SAMPLE_BYTES);
+      const sliced = new Uint8Array(await file.slice(sampleStart, sampleEnd).arrayBuffer());
+      const sample = sliced.length > 0 ? sliced : err.chunk.subarray(Math.max(0, inChunk));
+      encoding = this.resolveSupportedEncoding(
+        this.guessEncoding(sample, {
+          allowStartTrim: true,
+          truncatedEnd: sampleEnd < file.size,
+        }),
+      );
+      tentativeUtf8 = false;
+      const sampleText = normalizeLineEndings(
+        this.decodeBytes(sample, encoding, { isFinal: sampleEnd >= file.size }).text,
+      )
+        .slice(0, LANGUAGE_SAMPLE_MAX_CHARS)
+        .trim();
+      if (sampleText) {
+        metadata = {
+          bookTitle: filename.title,
+          ...this.extractAuthorAndLanguage(sampleText, filename.author || author, language),
+          identifier,
+        };
+      }
+      chapters = await extract(8);
+    }
     if (!chapters.length) throw new Error('No chapters detected.');
     if (chapters.length === 1) {
       const option = { linesBetweenSegments: 7, fallbackParagraphsPerChapter: 100 };
@@ -612,6 +702,7 @@ export class TxtToEpubConverter {
     metadata: Metadata,
     option: ExtractChapterOptions,
     decodeStats?: DecodeStats,
+    tentativeUtf8 = false,
   ): Promise<Chapter[]> {
     const chapters: Chapter[] = [];
     for await (const segment of this.iterateSegmentsFromFile(
@@ -619,6 +710,7 @@ export class TxtToEpubConverter {
       encoding,
       option.linesBetweenSegments,
       decodeStats,
+      tentativeUtf8,
     )) {
       const segmentChapters = this.extractChaptersFromSegment(
         segment,
@@ -652,6 +744,7 @@ export class TxtToEpubConverter {
   }
 
   private detectEncoding(buffer: ArrayBuffer): string {
+    this.lastDetectionTentativeUtf8 = false;
     const head = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, ENCODING_HEAD_SAMPLE_BYTES));
     const bom = encodingFromBom(head);
     if (bom) return bom;
@@ -665,6 +758,8 @@ export class TxtToEpubConverter {
       });
     }
 
+    let sawNonAscii = !isPureAscii(head);
+
     if (buffer.byteLength > head.length * 2) {
       const start = Math.floor((buffer.byteLength - ENCODING_MID_SAMPLE_BYTES) / 2);
       const mid = new Uint8Array(buffer, start, ENCODING_MID_SAMPLE_BYTES);
@@ -676,11 +771,14 @@ export class TxtToEpubConverter {
           truncatedEnd: start + mid.length < buffer.byteLength,
         });
       }
+      if (!sawNonAscii) sawNonAscii = !isPureAscii(mid);
     }
+    this.lastDetectionTentativeUtf8 = !sawNonAscii;
     return 'utf-8';
   }
 
   private async detectEncodingFromFile(file: File): Promise<string> {
+    this.lastDetectionTentativeUtf8 = false;
     const headSize = Math.min(file.size, ENCODING_HEAD_SAMPLE_BYTES);
     const head = new Uint8Array(await file.slice(0, headSize).arrayBuffer());
     const bom = encodingFromBom(head);
@@ -695,6 +793,8 @@ export class TxtToEpubConverter {
       });
     }
 
+    let sawNonAscii = !isPureAscii(head);
+
     if (file.size > headSize * 2) {
       const start = Math.floor((file.size - ENCODING_MID_SAMPLE_BYTES) / 2);
       const mid = new Uint8Array(
@@ -708,7 +808,9 @@ export class TxtToEpubConverter {
           truncatedEnd: start + mid.length < file.size,
         });
       }
+      if (!sawNonAscii) sawNonAscii = !isPureAscii(mid);
     }
+    this.lastDetectionTentativeUtf8 = !sawNonAscii;
     return 'utf-8';
   }
 
@@ -935,11 +1037,37 @@ export class TxtToEpubConverter {
     return { text, corruptedByteCount: 0 };
   }
 
-  private async readHeaderTextFromFile(file: File, encoding: string): Promise<string> {
+  private async readHeaderTextFromFile(
+    file: File,
+    encoding: string,
+    tentativeUtf8 = false,
+  ): Promise<{ header: string; encoding: string; tentativeUtf8: boolean }> {
     const headerSize = Math.min(file.size, HEADER_TEXT_MAX_BYTES);
     const header = new Uint8Array(await file.slice(0, headerSize).arrayBuffer());
-    const decoded = this.decodeBytes(header, encoding, { isFinal: file.size <= headerSize }).text;
-    return normalizeLineEndings(decoded).slice(0, LANGUAGE_SAMPLE_MAX_CHARS).trim();
+    let effEncoding = encoding;
+    let effTentative = tentativeUtf8;
+    let decoded: string;
+    try {
+      decoded = this.decodeBytes(header, effEncoding, { isFinal: file.size <= headerSize }).text;
+    } catch (err) {
+      if (!effTentative) throw err;
+      const firstIdx = firstNonAsciiOffset(header);
+      if (firstIdx < 0) throw err;
+      const sample = header.subarray(firstIdx);
+      effEncoding = this.resolveSupportedEncoding(
+        this.guessEncoding(sample, {
+          allowStartTrim: false,
+          truncatedEnd: file.size > headerSize,
+        }),
+      );
+      effTentative = false;
+      decoded = this.decodeBytes(header, effEncoding, { isFinal: file.size <= headerSize }).text;
+    }
+    return {
+      header: normalizeLineEndings(decoded).slice(0, LANGUAGE_SAMPLE_MAX_CHARS).trim(),
+      encoding: effEncoding,
+      tentativeUtf8: effTentative,
+    };
   }
 
   private async *iterateSegmentsFromFile(
@@ -947,6 +1075,7 @@ export class TxtToEpubConverter {
     encoding: string,
     linesBetweenSegments: number,
     decodeStats?: DecodeStats,
+    tentativeUtf8 = false,
   ): AsyncGenerator<string> {
     const reader = file.stream().getReader();
     const useGbDecoder = isGbFamilyEncoding(encoding);
@@ -962,11 +1091,14 @@ export class TxtToEpubConverter {
     let tail = '';
     let pending = '';
     let completed = false;
+    let bytesRead = 0;
 
     try {
       while (!completed) {
         const { value, done } = await reader.read();
         completed = done;
+        const chunkOffset = bytesRead;
+        if (value) bytesRead += value.byteLength;
         let rawChunk: string;
         if (gbDecoder) {
           rawChunk = gbDecoder.push(value, done);
@@ -977,6 +1109,9 @@ export class TxtToEpubConverter {
           try {
             rawChunk = strictDecoder!.decode(value, { stream: !done });
           } catch {
+            if (tentativeUtf8 && value && value.byteLength > 0) {
+              throw new TentativeUtf8MismatchError(chunkOffset, value);
+            }
             throw new Error(
               `Unable to decode TXT file as ${encoding}: corrupted or invalid byte sequence.`,
             );

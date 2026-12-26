@@ -89,7 +89,7 @@ export const loadVoiceLibrary = async ({
         ...group(edge, edge.id, edgeVoices, lang, false),
         ...(native?.initialized ? await native.getVoices(lang) : []),
         ...(await web.getVoices(lang)),
-      ].filter((voiceGroup) => voiceGroup.voices.length > 0);
+      ].filter((voiceGroup) => voiceGroup.voices.length > 0 || voiceGroup.offline === true);
     },
     refreshVoices: async (force = true) => {
       await syncCustomVoicesIfStale(force);

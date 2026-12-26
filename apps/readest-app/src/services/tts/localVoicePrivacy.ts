@@ -23,6 +23,15 @@ export const LOCAL_ONLY_SERVICE_IDS: ReadonlySet<string> = new Set([
   LOCAL_QWEN3_SERVICE_ID,
 ]);
 
+export const CANONICAL_LOCAL_ONLY_BASE_URLS: Readonly<Record<string, string>> = {
+  [LOCAL_VOXCPM2_SERVICE_ID]: `${LOCAL_TTS_HUB_ORIGIN}/engines/voxcpm2/v1`,
+  [LOCAL_QWEN3_SERVICE_ID]: `${LOCAL_TTS_HUB_ORIGIN}/engines/qwen3/v1`,
+};
+
+export const getCanonicalLocalOnlyBaseUrl = (
+  serviceId: string | null | undefined,
+): string | null => (serviceId ? (CANONICAL_LOCAL_ONLY_BASE_URLS[serviceId] ?? null) : null);
+
 const LOCAL_HUB_PRESET_ID_SET: ReadonlySet<string> = new Set(VOICE_LOCAL_TTS_PRESET_IDS);
 const SEEDED_BASELINE_TS = 1;
 
@@ -44,6 +53,44 @@ export interface TTSPlaybackError {
   status?: number;
   localOnly: boolean;
 }
+
+export const formatLocalTTSError = (
+  error: TTSPlaybackError,
+  _: (key: string) => string,
+): string => {
+  switch (error.code) {
+    case 'local_hub_unreachable':
+      return _(
+        'Local TTS service is unreachable. Playback paused without sending text to the cloud.',
+      );
+    case 'unknown_voice':
+      return _(
+        'Selected local voice was not found. Playback paused without falling back to cloud.',
+      );
+    case 'local_service_disabled':
+      return _(
+        'Selected local TTS service is disabled. Playback paused without falling back to cloud.',
+      );
+    case 'local_service_unavailable':
+      return _(
+        'Selected local TTS service is unavailable. Playback paused without falling back to cloud.',
+      );
+    case 'local_language_mismatch':
+      return _(
+        'Selected local voice does not support this language. Playback paused without falling back to cloud.',
+      );
+    case 'local_privacy_blocked':
+      return _(
+        'Blocked non-local target URL for offline TTS service. Playback paused to protect privacy.',
+      );
+    case 'upstream_timeout':
+      return _(
+        'Cloud TTS request timed out. Playback paused to avoid duplicate charges — tap Retry to try again.',
+      );
+    default:
+      return error.message;
+  }
+};
 
 /**
  * Structured fatal voice/privacy error. Subclasses `SpeechSynthesisFatalError`
@@ -194,7 +241,7 @@ export const isMiniMaxCustomService = (
   }
   try {
     const parsed = new URL(service.baseUrl);
-    if (/(^|\.)(minimax\.io|minimaxi\.com)$/i.test(parsed.hostname)) return true;
+    if (/(^|\.)(minimax\.io|minimaxi\.com|minimax\.cn)$/i.test(parsed.hostname)) return true;
     if (
       isLoopbackHost(parsed.hostname) &&
       /\/engines\/minimax-[^/]+(?:\/|$)/i.test(parsed.pathname)
@@ -220,9 +267,53 @@ export const isLocalOnlyCustomService = (
   if (!isLoopbackUrl(service.baseUrl)) return false;
   try {
     const parsed = new URL(service.baseUrl);
-    return /\/engines\/(voxcpm2|qwen3)(?:\/|$)/i.test(parsed.pathname);
+    return /^\/engines\/(voxcpm2|qwen3)(?:\/|$)/i.test(parsed.pathname);
   } catch {
     return false;
+  }
+};
+
+/**
+ * Verifies that an actual resolved dispatch URL for a local-only service is
+ * strictly loopback (`127.0.0.1` / `localhost` / `::1`), uses http(s) without
+ * embedded credentials, and stays on the canonical local engine path
+ * (`/engines/voxcpm2` or `/engines/qwen3`).
+ */
+export const isValidLocalOnlyTargetUrl = (
+  service: Pick<CustomTTSService, 'id' | 'baseUrl'>,
+  resolvedUrl: string,
+): boolean => {
+  try {
+    const parsed = new URL(resolvedUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (!isLoopbackHost(parsed.hostname)) return false;
+    const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+    if (service.id === LOCAL_VOXCPM2_SERVICE_ID) {
+      return /^\/engines\/voxcpm2\/v1(?:\/audio\/(?:speech|voices))?$/i.test(normalizedPath);
+    }
+    if (service.id === LOCAL_QWEN3_SERVICE_ID) {
+      return /^\/engines\/qwen3\/v1(?:\/audio\/(?:speech|voices))?$/i.test(normalizedPath);
+    }
+    return /^\/engines\/(voxcpm2|qwen3)(?:\/v1)?(?:\/audio\/(?:speech|voices))?$/i.test(
+      normalizedPath,
+    );
+  } catch {
+    return false;
+  }
+};
+
+export const assertLocalOnlyDispatchUrl = (
+  service: Pick<CustomTTSService, 'id' | 'name' | 'baseUrl'>,
+  resolvedUrl: string,
+  voiceId?: string,
+): void => {
+  if (!isValidLocalOnlyTargetUrl(service, resolvedUrl)) {
+    throw new TTSVoiceFatalError(
+      'local_privacy_blocked',
+      `${service.name}: blocked non-local or invalid target URL for local-only service`,
+      { serviceId: service.id, voiceId, localOnly: true },
+    );
   }
 };
 
@@ -260,6 +351,65 @@ export const isCloudPreviewTarget = (
     return !isLocalOnlyVoiceId(voiceId, services);
   }
   return true;
+};
+
+export interface LocalVoicePrivacyStateInput {
+  activeControllerLocked?: boolean;
+  activeVoiceId?: string | null;
+  defaultVoice?: { engine?: string; voiceId?: string } | null;
+  preferredServiceForLang?: string | null;
+  globalPreferredService?: string | null;
+  customServices?: readonly Pick<CustomTTSService, 'id' | 'baseUrl'>[];
+  isRememberedLocalOnlyService?: (serviceId: string) => boolean;
+}
+
+/**
+ * Shared local-only privacy-lock resolver used by both the Player sheet and
+ * Settings voice library before previewing a voice. Checks:
+ * 1. Active TTS controller lock
+ * 2. Active voice / current-language default voice
+ * 3. Current-language preferred custom service
+ * 4. Global preferred custom service
+ * 5. Persisted local-only service identity (even if disabled/deleted)
+ *
+ * Fails safe (`true`) whenever a referenced custom service cannot be proven
+ * non-local or state inspection throws.
+ */
+export const isLocalVoicePrivacyLocked = ({
+  activeControllerLocked,
+  activeVoiceId,
+  defaultVoice,
+  preferredServiceForLang,
+  globalPreferredService,
+  customServices,
+  isRememberedLocalOnlyService,
+}: LocalVoicePrivacyStateInput): boolean => {
+  try {
+    if (activeControllerLocked) return true;
+
+    const isLocalOrUncertainService = (serviceId: string | null | undefined): boolean => {
+      if (!serviceId) return false;
+      if (isLocalOnlyServiceId(serviceId, customServices)) return true;
+      if (isRememberedLocalOnlyService?.(serviceId)) return true;
+      if (!customServices || customServices.length === 0) return true;
+      return !customServices.some((service) => service.id === serviceId);
+    };
+
+    const parsedActive = parseCustomVoiceId(activeVoiceId);
+    if (parsedActive && isLocalOrUncertainService(parsedActive.serviceId)) return true;
+
+    if (defaultVoice?.voiceId && (!defaultVoice.engine || defaultVoice.engine === 'custom-tts')) {
+      const parsedDefault = parseCustomVoiceId(defaultVoice.voiceId);
+      if (parsedDefault && isLocalOrUncertainService(parsedDefault.serviceId)) return true;
+    }
+
+    if (isLocalOrUncertainService(preferredServiceForLang)) return true;
+    if (isLocalOrUncertainService(globalPreferredService)) return true;
+
+    return false;
+  } catch {
+    return true;
+  }
 };
 
 /**
@@ -439,4 +589,42 @@ export const notifyCustomTTSVoicesRefreshed = (): number => {
     }
   }
   return customTTSCatalogGeneration;
+};
+
+// Shared across preload, live playback, and background downloads: records
+// ambiguous failures (504 / timeout / 5xx / mid-body drop) for paid metered
+// engines (MiniMax) keyed by synthesis cache key so playback reaching a
+// sentence whose preload timed out pauses and prompts for explicit Retry
+// instead of silently sending a second paid upstream request.
+const MAX_AMBIGUOUS_BILLING_FAILURES = 256;
+const ambiguousBillingFailures = new Map<string, TTSVoiceFatalError>();
+
+export const recordAmbiguousBillingFailure = (
+  cacheKey: string,
+  error: TTSVoiceFatalError,
+): void => {
+  if (!cacheKey) return;
+  ambiguousBillingFailures.delete(cacheKey);
+  ambiguousBillingFailures.set(cacheKey, error);
+  while (ambiguousBillingFailures.size > MAX_AMBIGUOUS_BILLING_FAILURES) {
+    const oldest = ambiguousBillingFailures.keys().next().value;
+    if (oldest === undefined) break;
+    ambiguousBillingFailures.delete(oldest);
+  }
+};
+
+export const getAmbiguousBillingFailure = (cacheKey: string): TTSVoiceFatalError | null =>
+  ambiguousBillingFailures.get(cacheKey) ?? null;
+
+export const clearAmbiguousBillingFailures = (keyOrServiceId?: string): void => {
+  if (!keyOrServiceId) {
+    ambiguousBillingFailures.clear();
+    return;
+  }
+  ambiguousBillingFailures.delete(keyOrServiceId);
+  for (const [key, err] of ambiguousBillingFailures) {
+    if (err.serviceId === keyOrServiceId) {
+      ambiguousBillingFailures.delete(key);
+    }
+  }
 };

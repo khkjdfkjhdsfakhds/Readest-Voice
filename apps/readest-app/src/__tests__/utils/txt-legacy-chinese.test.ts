@@ -917,4 +917,72 @@ describe('Exact 8 MiB threshold boundary fixtures (8 MiB - 1, 8 MiB, 8 MiB + 1)'
     },
     30_000,
   );
+
+  it('P2-03 (<= 8 MiB): detects GB18030 and re-decodes cleanly when head 64 KiB and mid 8 KiB samples are pure ASCII', async () => {
+    const asciiPreface = 'Preface line for legacy Chinese novel archive.\r\n'.repeat(2000); // ~96 KiB (> 64 KiB head sample)
+    const asciiMidDivider = '================================================\r\n'.repeat(1600); // ~80 KiB (covers mid 8 KiB sample)
+    const chineseBody = [
+      '第一章 久违的中文正文',
+      '经过漫长的英文前言与纯ASCII分隔线之后，真正的中文故事终于开始了。',
+      '第二章 再续前缘',
+      '山河万里，明月照人，绝不出现乱码或导入失败。',
+    ].join('\r\n');
+
+    const bytes = concatBytes(
+      new TextEncoder().encode(asciiPreface),
+      new TextEncoder().encode(asciiMidDivider),
+      encodeGb18030(chineseBody),
+    );
+    expect(bytes.byteLength).toBeLessThan(LARGE_TXT_THRESHOLD_BYTES);
+
+    // Sanity check: both head 64 KiB and mid 8 KiB samples are strictly ASCII!
+    const head = bytes.subarray(0, 64 * 1024);
+    const midStart = Math.floor((bytes.byteLength - 8192) / 2);
+    const mid = bytes.subarray(midStart, midStart + 8192);
+    expect(head.every((b) => b < 0x80)).toBe(true);
+    expect(mid.every((b) => b < 0x80)).toBe(true);
+
+    const file = new File([bytes], 'ascii-prefix-gb18030.txt', { type: 'text/plain' });
+    const result = await new TxtToEpubConverter().convert({ file });
+    const epub = await readEpub(result.file);
+    const allHtml = epub.chapters.join('\n');
+
+    expect(allHtml).toContain('第一章 久违的中文正文');
+    expect(allHtml).toContain('经过漫长的英文前言与纯ASCII分隔线之后，真正的中文故事终于开始了。');
+    expect(allHtml).toContain('第二章 再续前缘');
+    expect(allHtml).not.toContain('\ufffd');
+  });
+
+  it('P2-03 (> 8 MiB streaming): detects GB18030 and re-decodes cleanly when head 64 KiB and mid 8 KiB samples are pure ASCII', async () => {
+    // 8.2 MiB of pure ASCII prefix + divider followed by GB18030 Chinese chapters at the tail!
+    const asciiLine = new TextEncoder().encode('ASCII catalog entry line 0123456789.\n');
+    const gbTail = encodeGb18030(
+      '\n\n第一章 流式大文件中文正文\n长篇纯英文目录之后出现中文内容，流式导入应当自动识别为GB18030。\n\n第二章 流式终章\n完整保留汉字无乱码。\n',
+    );
+    const targetAsciiLen = LARGE_TXT_THRESHOLD_BYTES + 128 * 1024;
+    const repeats = Math.ceil(targetAsciiLen / asciiLine.byteLength);
+    const totalLen = repeats * asciiLine.byteLength + gbTail.byteLength;
+    const bytes = new Uint8Array(totalLen);
+    for (let i = 0; i < repeats; i++) {
+      bytes.set(asciiLine, i * asciiLine.byteLength);
+    }
+    bytes.set(gbTail, repeats * asciiLine.byteLength);
+
+    // Confirm both head 64 KiB and mid 8 KiB samples are 100% ASCII.
+    expect(bytes.subarray(0, 64 * 1024).every((b) => b < 0x80)).toBe(true);
+    const midStart = Math.floor((bytes.byteLength - 8192) / 2);
+    expect(bytes.subarray(midStart, midStart + 8192).every((b) => b < 0x80)).toBe(true);
+
+    const file = new File([bytes], 'streaming-ascii-prefix-gb18030.txt', { type: 'text/plain' });
+    const arrayBufferSpy = vi.spyOn(file, 'arrayBuffer');
+    const result = await new TxtToEpubConverter().convert({ file });
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
+
+    const epub = await readEpub(result.file);
+    const allHtml = epub.chapters.join('\n');
+    expect(allHtml).toContain('第一章 流式大文件中文正文');
+    expect(allHtml).toContain('流式导入应当自动识别为GB18030');
+    expect(allHtml).toContain('第二章 流式终章');
+    expect(allHtml).not.toContain('\ufffd');
+  }, 30_000);
 });

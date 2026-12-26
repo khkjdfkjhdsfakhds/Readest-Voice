@@ -53,11 +53,13 @@ vi.mock('@/services/tts/EdgeTTSClient', () => ({
 vi.mock('@/services/tts/NativeTTSClient', () => ({ NativeTTSClient: vi.fn() }));
 vi.mock('foliate-js/overlayer.js', () => ({ Overlayer: { highlight: 'highlightFn' } }));
 
+import { BufferedTTSClient } from '@/services/tts/BufferedTTSClient';
 import {
   CachingProvider,
   type TTSCacheEntry,
   type TTSCacheStore,
 } from '@/services/tts/providers/cache';
+import { FakeAudioContext } from './tts-fake-audio';
 import {
   OPENAI_TTS_VOICES,
   OpenAICompatibleSpeechProvider,
@@ -369,5 +371,164 @@ describe('Local hub voice parsing, cacheScope version busting, offline handling,
     expect((await library.getVoices('zh-CN')).flatMap((g) => g.voices.map((v) => v.id))).toEqual([
       'local-voxcpm2:voxcpm2_girl_sweet',
     ]);
+  });
+
+  it('P1-08: pre-decoded audio cache key includes voice version/cacheScope and evicts stale buffers on refreshVoices', async () => {
+    FakeAudioContext.instances = [];
+    vi.stubGlobal('AudioContext', FakeAudioContext);
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+
+    let refVersion = 'sha256-old-v1';
+    let speechSeq = 0;
+
+    fetchMock.mockImplementation(async (rawUrl: string) => {
+      const url = String(rawUrl);
+      if (url.includes('/audio/voices')) {
+        return Response.json({
+          engine: 'voxcpm2',
+          model: 'voxcpm2',
+          voices: [
+            {
+              id: 'voxcpm2_girl_sweet',
+              name: '清甜少女音',
+              lang: 'zh-CN',
+              gender: 'female',
+              version: refVersion,
+            },
+          ],
+        });
+      }
+      speechSeq += 1;
+      // Distinct length so FakeAudioContext produces distinct decoded durations (v1 = 12000 -> 0.5s, v2 = 48000 -> 2.0s)
+      const byteLen = refVersion === 'sha256-old-v1' ? 12000 : 48000;
+      return new Response(new ArrayBuffer(byteLen), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/wav' },
+      });
+    });
+
+    try {
+      const provider = new OpenAICompatibleSpeechProvider(
+        () => [voxcpmService],
+        async () => true,
+      );
+      const store = makeMemoryCacheStore();
+      const cachedProvider = new CachingProvider(provider, store);
+      const client = new BufferedTTSClient(cachedProvider);
+      await client.init();
+      await client.setVoice('local-voxcpm2:voxcpm2_girl_sweet');
+
+      const ssml =
+        '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+        '<mark name="0"/>音色替换后不应播放旧预解码缓存。</speak>';
+
+      // 1. Preload under v1 -> populates #preparedChunks with v1 decoded buffer (length 12000).
+      for await (const _ev of client.speak(ssml, new AbortController().signal, true)) {
+        // drain preload
+      }
+      await new Promise((r) => setTimeout(r, 10));
+      expect(speechSeq).toBe(1);
+
+      // 2. Replace .wav reference file -> version changes to v2; refresh catalog via ANOTHER provider instance (simulating Settings refresh!).
+      refVersion = 'sha256-new-v2';
+      const settingsProvider = new OpenAICompatibleSpeechProvider(
+        () => [voxcpmService],
+        async () => true,
+      );
+      await settingsProvider.refreshVoices(true);
+
+      // 3. Now speak the preloaded SSML on client -> MUST decode the new 48000-byte v2 audio, NOT reuse stale v1 pre-decoded buffer!
+      const ctx = FakeAudioContext.instances[0]!;
+      const decodeSpy = vi.spyOn(ctx, 'decodeAudioData');
+      const ac = new AbortController();
+      for await (const ev of client.speak(ssml, ac.signal, false)) {
+        if (ev.code === 'boundary') {
+          ac.abort();
+          break;
+        }
+      }
+
+      expect(speechSeq).toBe(2);
+      expect(decodeSpy.mock.calls.some(([buf]) => buf.byteLength === 48000)).toBe(true);
+      await client.shutdown();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('Spec(a)(1): TTSController.init() force-refreshes local hub services (?refresh=1) once on session open', async () => {
+    fetchMock.mockResolvedValue(
+      Response.json({
+        engine: 'voxcpm2',
+        model: 'voxcpm2',
+        voices: [
+          {
+            id: 'brand_new_wav',
+            name: '新放进来的音色',
+            lang: 'zh-CN',
+            gender: 'female',
+            version: 'v-fresh',
+          },
+        ],
+      }),
+    );
+
+    const controller = new TTSController(null, fakeView, true);
+    controller.setCustomTTSServices(() => [voxcpmService]);
+    await controller.init();
+
+    const voiceUrls = fetchMock.mock.calls.map(([u]) => String(u));
+    expect(
+      voiceUrls.some(
+        (u) => u.includes('/engines/voxcpm2/v1/audio/voices') && u.includes('refresh=1'),
+      ),
+    ).toBe(true);
+    expect(controller.ttsCustomVoices.map((v) => v.id)).toEqual(['local-voxcpm2:brand_new_wav']);
+  });
+
+  it('Spec(a)(2): preserves { voices: [], offline: true } groups for uncached offline local hub services through TTSController.getVoices and VoiceLibrary.getVoices', async () => {
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
+
+    const controller = new TTSController(null, fakeView, true);
+    controller.setCustomTTSServices(() => [voxcpmService, qwenService]);
+    await controller.init();
+
+    const playerGroups = await controller.getVoices('zh-CN');
+    expect(playerGroups).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'custom-tts:local-voxcpm2',
+          voices: [],
+          offline: true,
+        }),
+        expect.objectContaining({
+          id: 'custom-tts:local-qwen3',
+          voices: [],
+          offline: true,
+        }),
+      ]),
+    );
+
+    const library = await loadVoiceLibrary({
+      appService: null,
+      customServices: () => [voxcpmService, qwenService],
+      customAllowed: true,
+    });
+    const settingsGroups = await library.getVoices('zh-CN');
+    expect(settingsGroups).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'custom-tts:local-voxcpm2',
+          voices: [],
+          offline: true,
+        }),
+        expect.objectContaining({
+          id: 'custom-tts:local-qwen3',
+          voices: [],
+          offline: true,
+        }),
+      ]),
+    );
   });
 });

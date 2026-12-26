@@ -193,7 +193,8 @@ describe('Unified 2-sentence lookahead cap for loopback endpoints', () => {
       configurable: true,
       get: () => visibility,
     });
-    const service = makeLoopbackService('local-voxcpm2', baseUrl, 'sweet');
+    const serviceId = baseUrl.includes('/qwen3/') ? 'local-qwen3' : 'local-voxcpm2';
+    const service = makeLoopbackService(serviceId, baseUrl, 'sweet');
     const controller = await setupController(['<p>S0. S1. S2. S3. S4. S5.</p>'], service, 'sweet');
 
     void controller.start();
@@ -344,5 +345,145 @@ describe('Unified 2-sentence lookahead cap for loopback endpoints', () => {
     // Default count=4 preloads P1, P2, P3, P4 on non-loopback services.
     expect(spokenInputs()).toEqual(['P0.', 'P1.', 'P2.', 'P3.', 'P4.']);
     await controller.stop();
+  });
+
+  it.each([
+    ['cloud-minimax-turbo', 'http://127.0.0.1:18765/engines/minimax-turbo/v1'],
+    ['cloud-minimax-hd', 'http://127.0.0.1:18765/engines/minimax-hd/v1'],
+    ['direct-minimax-cn', 'https://api.minimax.cn/v1'],
+  ])('caps MiniMax lookahead strictly at 1 sentence ahead within and across paragraphs (%s)', async (serviceId, baseUrl) => {
+    const service: CustomTTSService = {
+      id: serviceId,
+      name: `MiniMax ${serviceId}`,
+      baseUrl,
+      apiKey: 'local',
+      model: 'speech-2.8-turbo',
+      responseFormat: 'mp3',
+      voices: 'female-shaonv',
+      addedAt: 1,
+      updatedAt: 1,
+    };
+    const controller = await setupController(
+      ['<p>S0. S1. S2. S3.</p><p>P1S0. P1S1.</p>'],
+      service,
+      'female-shaonv',
+    );
+
+    void controller.start();
+    await flush();
+
+    // While S0 is audible, MiniMax may synthesize AT MOST S1 (+1 ahead), NEVER S2!
+    expect(spokenInputs()).toEqual(['S0.', 'S1.']);
+
+    const ctx = FakeAudioContext.instances[0]!;
+    await ctx.advanceTo(1.2);
+    await flush();
+    expect(spokenInputs()).toEqual(['S0.', 'S1.', 'S2.']);
+
+    await ctx.advanceTo(2.4);
+    await flush();
+    expect(spokenInputs()).toEqual(['S0.', 'S1.', 'S2.', 'S3.']);
+
+    // S3 is last sentence of P0 -> unlocks AT MOST 1 sentence of P1 (P1S0), NEVER P1S1!
+    await ctx.advanceTo(3.6);
+    await flush();
+    expect(spokenInputs()).toEqual(['S0.', 'S1.', 'S2.', 'S3.', 'P1S0.']);
+
+    await controller.stop();
+  });
+
+  it('does NOT fire cross-paragraph preloadNextSSML on the 500ms timer for MiniMax before sentence 0 becomes audible', async () => {
+    const service: CustomTTSService = {
+      id: 'cloud-minimax-turbo',
+      name: 'MiniMax Turbo',
+      baseUrl: 'http://127.0.0.1:18765/engines/minimax-turbo/v1',
+      apiKey: 'local',
+      model: 'speech-2.8-turbo',
+      responseFormat: 'mp3',
+      voices: 'female-shaonv',
+      addedAt: 1,
+      updatedAt: 1,
+    };
+    const controller = await setupController(
+      ['<p>P0.</p><p>P1.</p><p>P2.</p>'],
+      service,
+      'female-shaonv',
+    );
+
+    let resolveP0!: (res: Response) => void;
+    fetchMock.mockImplementation((_rawUrl: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string };
+      if (body.input?.trim() === 'P0.') {
+        return new Promise<Response>((resolve) => {
+          resolveP0 = resolve;
+        });
+      }
+      return Promise.resolve(
+        new Response(new ArrayBuffer(24000), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mpeg' },
+        }),
+      );
+    });
+
+    void controller.start();
+    // Wait longer than PRELOAD_NEXT_AFTER_MS (500ms) while P0 is still synthesizing!
+    await new Promise((r) => setTimeout(r, 650));
+
+    // P1 MUST NOT have been preloaded before P0 became audible!
+    expect(spokenInputs()).toEqual(['P0.']);
+
+    // Once P0 resolves and becomes audible, P1 (and ONLY P1, not P2) preloads.
+    resolveP0(
+      new Response(new ArrayBuffer(24000), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      }),
+    );
+    await flush(25);
+    expect(spokenInputs()).toEqual(['P0.', 'P1.']);
+    await controller.stop();
+  });
+
+  it('P1-01: does not deadlock LookaheadGate after 2+ consecutive corrupt chunks are skipped', async () => {
+    const service = makeLoopbackService(
+      'local-voxcpm2',
+      'http://127.0.0.1:18765/engines/voxcpm2/v1',
+      'sweet',
+    );
+    const controller = await setupController(['<p>S0. S1. S2. S3.</p>'], service, 'sweet');
+
+    // Return distinct byte lengths so decodeAudioData can fail deterministically on S1 and S2.
+    fetchMock.mockImplementation(async (_rawUrl: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string };
+      const text = String(body.input ?? '').trim();
+      const byteLen = text === 'S1.' || text === 'S2.' ? 13 : 24000;
+      return new Response(new ArrayBuffer(byteLen), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/wav' },
+      });
+    });
+
+    const origDecode = FakeAudioContext.prototype.decodeAudioData;
+    const decodeSpy = vi
+      .spyOn(FakeAudioContext.prototype, 'decodeAudioData')
+      .mockImplementation(function (this: FakeAudioContext, buf: ArrayBuffer) {
+        if (buf.byteLength === 13) {
+          return Promise.reject(new DOMException('Corrupt audio chunk', 'EncodingError'));
+        }
+        return origDecode.call(this, buf);
+      });
+
+    try {
+      void controller.start();
+      await flush(30);
+
+      // S1 & S2 were skipped due to decode error -> S3 MUST proceed (never deadlocked waiting on audibleOrdinal === 0)!
+      expect(spokenInputs()).toEqual(['S0.', 'S1.', 'S2.', 'S3.']);
+      expect(controller.audibleVoice).toBe('local-voxcpm2:sweet');
+      await controller.stop();
+    } finally {
+      decodeSpy.mockRestore();
+    }
   });
 });

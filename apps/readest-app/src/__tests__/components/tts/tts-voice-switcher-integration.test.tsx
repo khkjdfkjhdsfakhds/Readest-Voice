@@ -7,6 +7,7 @@ import type { TTSVoicesGroup } from '@/services/tts/types';
 const mockState = vi.hoisted(() => ({
   viewSettings: {} as Record<string, unknown>,
   ttsState: {} as Record<string, unknown>,
+  setViewSettings: vi.fn(),
 }));
 
 vi.mock('@/hooks/useTranslation', () => ({
@@ -73,13 +74,8 @@ vi.mock('@/store/readerStore', () => ({
       bottomBarTab: '',
       paragraphBar: null,
       setHoveredBookKey: vi.fn(),
-      getViewSettings: () => ({
-        ...DEFAULT_VIEW_CONFIG,
-        ...DEFAULT_BOOK_LAYOUT,
-        ...DEFAULT_TTS_CONFIG,
-        ...mockState.viewSettings,
-      }),
-      setViewSettings: vi.fn(),
+      getViewSettings: () => mockState.viewSettings,
+      setViewSettings: mockState.setViewSettings,
     };
     return sel ? sel(store) : store;
   },
@@ -205,7 +201,14 @@ describe('TTSControl 1-click voice switcher integration', () => {
     );
     window.__READEST_VOICE_APP_LOCAL = true;
     localStorage.clear();
-    mockState.viewSettings = { ttsPlayerStyle: 'minimal', ttsRate: 1.0 };
+    mockState.viewSettings = {
+      ...DEFAULT_VIEW_CONFIG,
+      ...DEFAULT_BOOK_LAYOUT,
+      ...DEFAULT_TTS_CONFIG,
+      ttsPlayerStyle: 'minimal',
+      ttsRate: 1.0,
+    };
+    mockState.setViewSettings.mockClear();
     Object.assign(mockState.ttsState, {
       isPlaying: true,
       isPaused: false,
@@ -300,7 +303,13 @@ describe('TTSControl 1-click voice switcher integration', () => {
     'minimal',
     'full',
   ] as const)('clicking %s mini-player voice pill opens Voices view directly, selecting a voice returns to reading, and Expand still opens main view', async (playerStyle) => {
-    mockState.viewSettings = { ttsPlayerStyle: playerStyle, ttsRate: 1.0 };
+    mockState.viewSettings = {
+      ...DEFAULT_VIEW_CONFIG,
+      ...DEFAULT_BOOK_LAYOUT,
+      ...DEFAULT_TTS_CONFIG,
+      ttsPlayerStyle: playerStyle,
+      ttsRate: 1.0,
+    };
     render(<TTSControl bookKey='b1' gridInsets={gridInsets} />);
 
     await waitFor(() => {
@@ -380,5 +389,48 @@ describe('TTSControl 1-click voice switcher integration', () => {
     await waitFor(() => {
       expect(screen.getByTestId('tts-mini-voice-pill').textContent).toContain('新上线国风女声');
     });
+  });
+
+  test('P1-03: clicking a voice in TTSPlayerSheet does NOT eagerly mutate vs.ttsVoice or vs.ttsUseNarration before tts-voice-committed', async () => {
+    const groupsWithNarration: TTSVoicesGroup[] = [
+      {
+        id: 'media-overlay',
+        name: 'Narrator',
+        engine: 'media-overlay',
+        voices: [
+          {
+            id: 'media-overlay',
+            name: 'Book Narrator',
+            lang: 'zh-CN',
+          },
+        ],
+      },
+      ...INITIAL_GROUPS,
+    ];
+    mockState.ttsState['handleGetVoices'] = vi.fn().mockResolvedValue(groupsWithNarration);
+    mockState.viewSettings = {
+      ...DEFAULT_VIEW_CONFIG,
+      ...DEFAULT_BOOK_LAYOUT,
+      ...DEFAULT_TTS_CONFIG,
+      ttsPlayerStyle: 'minimal',
+      ttsRate: 1.0,
+      ttsVoice: 'media-overlay',
+      ttsUseNarration: true,
+    };
+    mockState.setViewSettings.mockClear();
+
+    render(<TTSControl bookKey='b1' gridInsets={gridInsets} />);
+    fireEvent.click(screen.getByTestId('tts-mini-voice-pill'));
+    fireEvent.click(await screen.findByText('苏婉 (Serena)'));
+
+    expect(mockState.ttsState['handleSetVoice']).toHaveBeenCalledWith(
+      'local-qwen3:Serena',
+      'zh-CN',
+      false,
+    );
+    // Must NOT eagerly mutate viewSettings before TTSController commits the voice!
+    expect(mockState.setViewSettings).not.toHaveBeenCalled();
+    expect(mockState.viewSettings['ttsVoice']).toBe('media-overlay');
+    expect(mockState.viewSettings['ttsUseNarration']).toBe(true);
   });
 });

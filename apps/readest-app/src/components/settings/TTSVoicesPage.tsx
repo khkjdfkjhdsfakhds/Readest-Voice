@@ -7,8 +7,10 @@ import { useTranslation } from '@/hooks/useTranslation';
 import { useVoicePreview } from '@/hooks/useVoicePreview';
 import { getBookProgress } from '@/store/readerProgressStore';
 import { getEnabledCustomTTSServices } from '@/store/customTTSStore';
-import { isLocalOnlyVoiceId, resolveVoicePreviewText } from '@/services/tts/localVoicePrivacy';
-import { CUSTOM_TTS_PROVIDER_ID } from '@/services/tts/providers/openaiCompatible';
+import {
+  isLocalVoicePrivacyLocked,
+  resolveVoicePreviewText,
+} from '@/services/tts/localVoicePrivacy';
 import { asTTSController, ttsSessionManager } from '@/services/tts/TTSSessionManager';
 import type { TTSVoice, TTSVoicesGroup } from '@/services/tts/types';
 import { TTSUtils } from '@/services/tts/TTSUtils';
@@ -119,10 +121,14 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
     (voice: TTSVoice, group: TTSVoicesGroup) => {
       const customServices = getEnabledCustomTTSServices();
       const activeController = asTTSController(ttsSessionManager.getActiveSession()?.controller);
-      const localPrivacyLocked =
-        (defaultVoice?.engine === CUSTOM_TTS_PROVIDER_ID &&
-          isLocalOnlyVoiceId(defaultVoice.voiceId, customServices)) ||
-        !!activeController?.isLocalOnlyLocked;
+      const localPrivacyLocked = isLocalVoicePrivacyLocked({
+        activeControllerLocked: !!activeController?.isLocalOnlyLocked,
+        defaultVoice,
+        preferredServiceForLang: TTSUtils.getPreferredCustomService?.(lang),
+        globalPreferredService: TTSUtils.getPreferredCustomService?.(),
+        customServices,
+        isRememberedLocalOnlyService: (id) => TTSUtils.isRememberedLocalOnlyService?.(id) ?? false,
+      });
       const pageText = bookKey ? getPagePreviewText(getBookProgress(bookKey)?.range, lang) : null;
       return resolveVoicePreviewText({
         engine: group.engine,
@@ -266,6 +272,8 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
             onSelect={handleSelect}
             onUpgrade={handleUpgrade}
             preview={preview}
+            onRefresh={library?.refreshVoices ? () => void handleRefreshVoices() : undefined}
+            refreshing={refreshing}
           />
         ) : (
           <div className='flex justify-center py-8' aria-busy='true'>

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import weakref
 from pathlib import Path
 from typing import Any
@@ -596,6 +598,194 @@ class TestLegacyRoutesRegression(unittest.TestCase):
         )
         self.assertEqual(s4, 200)
         self.assertEqual(h4["X-TTS-Model"], "speech-2.8-hd")
+
+
+class TestReviewFixesHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base_dir = Path(self.tmp.name)
+        self.voices_dir = self.base_dir / "voices"
+        self.voices_dir.mkdir(parents=True, exist_ok=True)
+        (self.voices_dir / "voxcpm2_girl_sweet.wav").write_bytes(make_test_wav_bytes(0.2, 48000))
+        (self.voices_dir / "voxcpm2_girl_sweet.txt").write_text("参考语音。", encoding="utf-8")
+        self.creds_path = self.base_dir / "credentials.json"
+        self.koodo_db_path = self.base_dir / "missing.db"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_p1_09_atomic_cache_and_inflight_prevents_duplicate_minimax_synthesis(self) -> None:
+        from hub.manager import LocalTTSManager
+
+        stub = FakeMiniMaxServer(expected_api_key="test-minimax-key")
+        stub.start()
+        self.creds_path.write_text(
+            json.dumps({"minimax": {"apiKey": "test-minimax-key", "baseUrl": stub.base_url}}),
+            encoding="utf-8",
+        )
+        mgr = LocalTTSManager(
+            base_dir=self.base_dir,
+            voices_dir=self.voices_dir,
+            credentials_path=self.creds_path,
+            koodo_db_path=self.koodo_db_path,
+            model_loader=lambda eng, _mid: FakeMLXModel(engine=eng, sample_rate=24000),
+            idle_unload_seconds=60.0,
+        )
+        try:
+            # Prime catalog first so voice validation does not race
+            mgr.list_engine_voices("minimax-turbo", refresh=True)
+
+            req_a_in_minimax = threading.Event()
+            release_req_a = threading.Event()
+            req_a_done = threading.Event()
+
+            orig_mm_synth = mgr._minimax.synthesize
+
+            def slow_mm_synth(*args: Any, **kwargs: Any) -> tuple[bytes, dict[str, str]]:
+                req_a_in_minimax.set()
+                release_req_a.wait(timeout=5.0)
+                return orig_mm_synth(*args, **kwargs)
+
+            mgr._minimax.synthesize = slow_mm_synth  # type: ignore[method-assign]
+
+            # Wrap _state_lock so if Request B releases _state_lock BEFORE finishing inflight registration
+            # (i.e. split _cache_get lock + _inflight lock), Request A finishes and pops _inflight first!
+            real_lock = mgr._state_lock
+            req_b_tid: dict[str, int] = {}
+            req_b_exits = {"n": 0}
+
+            class InterleavingLock:
+                def __enter__(self) -> bool:
+                    return real_lock.__enter__()
+
+                def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                    res = real_lock.__exit__(exc_type, exc, tb)
+                    if threading.get_ident() == req_b_tid.get("id"):
+                        req_b_exits["n"] += 1
+                        if req_b_exits["n"] == 1:
+                            # First lock release by Request B: let Request A finish caching + popping inflight
+                            release_req_a.set()
+                            req_a_done.wait(timeout=5.0)
+                    return res
+
+            mgr._state_lock = InterleavingLock()  # type: ignore[assignment]
+
+            results: list[tuple[bytes, dict[str, str]]] = []
+            errors: list[BaseException] = []
+
+            def run_a() -> None:
+                try:
+                    results.append(
+                        mgr.synthesize_canonical(
+                            engine_slug="minimax-turbo",
+                            text="并发防重复计费测试句子。",
+                            voice="Chinese (Mandarin)_Wise_Women",
+                            out_format="mp3",
+                        )
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    req_a_done.set()
+
+            def run_b() -> None:
+                req_b_tid["id"] = threading.get_ident()
+                try:
+                    results.append(
+                        mgr.synthesize_canonical(
+                            engine_slug="minimax-turbo",
+                            text="并发防重复计费测试句子。",
+                            voice="Chinese (Mandarin)_Wise_Women",
+                            out_format="mp3",
+                        )
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            ta = threading.Thread(target=run_a)
+            ta.start()
+            self.assertTrue(req_a_in_minimax.wait(timeout=3.0))
+
+            tb = threading.Thread(target=run_b)
+            tb.start()
+            tb.join(timeout=5.0)
+            release_req_a.set()
+            ta.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            self.assertEqual(
+                len(stub.speech_requests),
+                1,
+                f"Expected atomic cache+inflight check to issue exactly 1 upstream MiniMax call, got {len(stub.speech_requests)}",
+            )
+        finally:
+            mgr.stop()
+            stub.stop()
+
+    def test_p2_05_default_logs_omit_private_text_and_debug_env_opts_in(self) -> None:
+        from hub.manager import LocalTTSManager
+
+        def runaway_loader(engine: str, _mid: str) -> FakeMLXModel:
+            sr = 48000 if engine == "voxcpm2" else 24000
+            return FakeMLXModel(engine=engine, sample_rate=sr, audio_seconds_fn=lambda _kw, i: 12.0 if i % 2 == 0 else 1.5)
+
+        mgr = LocalTTSManager(
+            base_dir=self.base_dir,
+            voices_dir=self.voices_dir,
+            credentials_path=self.creds_path,
+            koodo_db_path=self.koodo_db_path,
+            model_loader=runaway_loader,
+            idle_unload_seconds=60.0,
+        )
+        secret_text = "绝密日记本机隐私内容"
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("HUB_DEBUG_TEXT_LOGS", None)
+                with self.assertLogs("koodo-mlx-tts", level="INFO") as cm_default:
+                    mgr.synthesize_canonical("voxcpm2", secret_text, "voxcpm2_girl_sweet", out_format="wav")
+                    mgr.synthesize_canonical("qwen3", secret_text, "Serena", out_format="wav")
+                    mgr.synthesize_canonical("qwen3", "------", "Serena", out_format="wav")
+                joined_default = "\n".join(cm_default.output)
+                self.assertNotIn(secret_text, joined_default)
+                self.assertNotIn("------", joined_default)
+                self.assertIn("chars=", joined_default)
+
+            with mock.patch.dict(os.environ, {"HUB_DEBUG_TEXT_LOGS": "1"}):
+                with self.assertLogs("koodo-mlx-tts", level="INFO") as cm_debug:
+                    mgr.synthesize_canonical("voxcpm2", secret_text + "二", "voxcpm2_girl_sweet", out_format="wav")
+                    mgr.synthesize_canonical("qwen3", secret_text + "三", "Serena", out_format="wav")
+                    mgr.synthesize_canonical("qwen3", "======", "Serena", out_format="wav")
+                joined_debug = "\n".join(cm_debug.output)
+                self.assertIn(secret_text, joined_debug)
+                self.assertIn("======", joined_debug)
+        finally:
+            mgr.stop()
+
+    def test_voxcpm2_json_sidecar_changes_version_fingerprint(self) -> None:
+        from hub.catalog import scan_voxcpm2_voices
+
+        wav_path = self.voices_dir / "custom_sidecar.wav"
+        txt_path = self.voices_dir / "custom_sidecar.txt"
+        json_path = self.voices_dir / "custom_sidecar.json"
+        wav_path.write_bytes(make_test_wav_bytes(0.2, 48000))
+        txt_path.write_text("测试参考文本。", encoding="utf-8")
+
+        def get_ver() -> str:
+            by_id = {v.id: v for v in scan_voxcpm2_voices(self.voices_dir)}
+            return by_id["custom_sidecar"].version
+
+        v_no_json = get_ver()
+        json_path.write_text(json.dumps({"name": "旁白女声", "gender": "female"}), encoding="utf-8")
+        v_with_json_1 = get_ver()
+        self.assertNotEqual(v_no_json, v_with_json_1)
+
+        json_path.write_text(json.dumps({"name": "旁白男声", "gender": "male"}), encoding="utf-8")
+        v_with_json_2 = get_ver()
+        self.assertNotEqual(v_with_json_1, v_with_json_2)
+
+        json_path.unlink()
+        self.assertEqual(get_ver(), v_no_json)
 
 
 if __name__ == "__main__":

@@ -11,19 +11,25 @@ import type { TTSWordBoundary } from '@/libs/edgeTTS';
 import { getAIFetch } from '@/services/ai/utils/httpFetch';
 import type { CustomTTSService } from '@/types/customTTS';
 import {
+  assertLocalOnlyDispatchUrl,
+  getAmbiguousBillingFailure,
   getCustomTTSCatalogGeneration,
   isLocalOnlyCustomService,
   isLocalOnlyServiceId,
   isLocalTTSHubService,
   isLoopbackUrl,
   isMiniMaxCustomService,
+  isValidLocalOnlyTargetUrl,
   notifyCustomTTSVoicesRefreshed,
   parseCustomVoiceId,
+  recordAmbiguousBillingFailure,
   subscribeCustomTTSVoicesRefreshed,
+  type TTSFatalErrorCode,
   TTSVoiceFatalError,
 } from '../localVoicePrivacy';
 import { TTSUtils } from '../TTSUtils';
 import { MULTILINGUAL_LANG, type TTSVoice, type TTSVoicesGroup } from '../types';
+import { computeTTSCacheKey } from './cache';
 import {
   type SpeechProvider,
   SpeechSynthesisFatalError,
@@ -34,6 +40,7 @@ import {
 
 export const CUSTOM_TTS_PROVIDER_ID = 'custom-tts';
 export const LOOPBACK_MAX_LOOKAHEAD_SENTENCES = 2;
+export const MINIMAX_MAX_LOOKAHEAD_SENTENCES = 1;
 
 export const OPENAI_TTS_VOICES = [
   'alloy',
@@ -240,15 +247,24 @@ const requestVoiceList = async (
   force = false,
 ): Promise<ListedVoice[] | null> => {
   const isLocalHub = isLocalTTSHubService(service);
+  const isLocalOnly = isLocalOnlyCustomService(service);
+  const targetUrl = voicesEndpoint(service, force);
+  if (isLocalOnly && !isValidLocalOnlyTargetUrl(service, targetUrl)) {
+    return null;
+  }
   // A timer rather than AbortSignal.timeout: tauriFetch rejects unhandled when
   // a finished request is aborted.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), VOICE_LIST_TIMEOUT_MS);
   try {
-    const res = await getAIFetch()(voicesEndpoint(service, force), {
+    const res = await getAIFetch()(targetUrl, {
       headers: authHeaders(service),
       signal: controller.signal,
+      ...(isLocalOnly ? { redirect: 'error' as RequestRedirect } : {}),
     });
+    if (isLocalOnly && res.url && !isValidLocalOnlyTargetUrl(service, res.url)) {
+      return null;
+    }
     if (!res.ok) {
       if (isLocalHub) return null;
       return res.status === 404 || res.status === 405 ? standardVoices(service) : null;
@@ -619,22 +635,27 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
   }
 
   getMaxLookaheadSentences(voiceId?: string): number | null {
+    const lookaheadForService = (service: CustomTTSService): number | null => {
+      if (isMiniMaxCustomService(service)) return MINIMAX_MAX_LOOKAHEAD_SENTENCES;
+      if (isLoopbackUrl(service.baseUrl)) return LOOPBACK_MAX_LOOKAHEAD_SENTENCES;
+      return null;
+    };
     const services = this.getServices();
     if (voiceId) {
       const parsed = parseCustomVoiceId(voiceId);
       const serviceId = parsed?.serviceId ?? voiceId.replace(/:$/, '');
       const service = services.find((s) => s.id === serviceId);
-      if (service) {
-        return isLoopbackUrl(service.baseUrl) ? LOOPBACK_MAX_LOOKAHEAD_SENTENCES : null;
-      }
-      return null;
+      return service ? lookaheadForService(service) : null;
     }
     const preferredServiceId = TTSUtils.getPreferredCustomService?.();
     if (preferredServiceId) {
       const preferred = services.find((s) => s.id === preferredServiceId);
       if (preferred) {
-        return isLoopbackUrl(preferred.baseUrl) ? LOOPBACK_MAX_LOOKAHEAD_SENTENCES : null;
+        return lookaheadForService(preferred);
       }
+    }
+    if (services.length > 0 && services.every((s) => isMiniMaxCustomService(s))) {
+      return MINIMAX_MAX_LOOKAHEAD_SENTENCES;
     }
     if (services.length > 0 && services.every((s) => isLoopbackUrl(s.baseUrl))) {
       return LOOPBACK_MAX_LOOKAHEAD_SENTENCES;
@@ -665,6 +686,28 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     const isMiMo = isMiMoService(service);
     const isFish = isFishService(service);
     const isElevenLabs = isElevenLabsService(service);
+    const synthesisKey = isMiniMax
+      ? computeTTSCacheKey(`${this.id}#${this.cacheScope(req)}`, req)
+      : null;
+    if (synthesisKey) {
+      const priorFailure = getAmbiguousBillingFailure(synthesisKey);
+      if (priorFailure) throw priorFailure;
+    }
+    const throwAmbiguousMiniMaxError = (
+      code: TTSFatalErrorCode,
+      message: string,
+      details: { status?: number; cause?: unknown } = {},
+    ): never => {
+      const fatal = new TTSVoiceFatalError(code, message, {
+        serviceId: service.id,
+        voiceId: req.voice,
+        status: details.status,
+        localOnly: false,
+        cause: details.cause,
+      });
+      if (synthesisKey) recordAmbiguousBillingFailure(synthesisKey, fatal);
+      throw fatal;
+    };
     // Follow the caller's signal only while the request is in flight: tauriFetch
     // rejects unhandled when a finished request is aborted.
     const controller = new AbortController();
@@ -699,9 +742,13 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           /<\/?(?!\p{L}[-/][\p{L}\p{N}]>)(\p{L}(?:[\p{L}\p{M}\p{N}_.'’/-]|:(?!\/)|&(?!&))*?[!?]*(?:\s+[\p{L}\p{N}][^\s<>]*?)?)\s*\/?>/gu,
           ' $1 ',
         );
+      const targetUrl = speechEndpoint(service, encodeURIComponent(voice));
+      if (isLocalOnly) {
+        assertLocalOnlyDispatchUrl(service, targetUrl, req.voice);
+      }
       let res: Response;
       try {
-        res = await getAIFetch()(speechEndpoint(service, encodeURIComponent(voice)), {
+        res = await getAIFetch()(targetUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -717,10 +764,20 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
                 : body,
           ),
           signal: controller.signal,
+          ...(isLocalOnly ? { redirect: 'error' as RequestRedirect } : {}),
         });
       } catch (err) {
+        if (err instanceof TTSVoiceFatalError) throw err;
         if (signal.aborted) throw abortError();
         if (isLocalOnly) {
+          const errMsg = err instanceof Error ? err.message : String(err ?? '');
+          if (/redirect/i.test(errMsg)) {
+            throw new TTSVoiceFatalError(
+              'local_privacy_blocked',
+              `${service.name}: blocked redirect on local-only TTS service`,
+              { serviceId: service.id, voiceId: req.voice, localOnly: true, cause: err },
+            );
+          }
           throw new TTSVoiceFatalError(
             'local_hub_unreachable',
             `${service.name}: local TTS hub is unreachable`,
@@ -728,13 +785,16 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           );
         }
         if (isMiniMax) {
-          throw new TTSVoiceFatalError(
+          throwAmbiguousMiniMaxError(
             'upstream_timeout',
             `${service.name}: upstream request failed or timed out`,
-            { serviceId: service.id, voiceId: req.voice, localOnly: false, cause: err },
+            { cause: err },
           );
         }
         throw err;
+      }
+      if (isLocalOnly && res.url) {
+        assertLocalOnlyDispatchUrl(service, res.url, req.voice);
       }
       if (!res.ok) {
         const detail = (await res.text().catch(() => '')).slice(0, 300);
@@ -761,6 +821,9 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           errorCode === 'minimax_upstream_timeout' ||
           (isMiniMax && res.status === 408)
         ) {
+          if (isMiniMax) {
+            throwAmbiguousMiniMaxError('upstream_timeout', message, { status: res.status });
+          }
           throw new TTSVoiceFatalError('upstream_timeout', message, {
             serviceId: service.id,
             voiceId: req.voice,
@@ -788,12 +851,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           });
         }
         if (isMiniMax && (res.status >= 500 || TRANSIENT_STATUSES.has(res.status))) {
-          throw new TTSVoiceFatalError('service_error', message, {
-            serviceId: service.id,
-            voiceId: req.voice,
-            status: res.status,
-            localOnly: false,
-          });
+          throwAmbiguousMiniMaxError('service_error', message, { status: res.status });
         }
         if (res.status < 500 && !TRANSIENT_STATUSES.has(res.status)) {
           throw new SpeechSynthesisPermanentError(message);
@@ -802,8 +860,58 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
       }
       if (isFish) return await decodeFishStream(res, text);
       if (isElevenLabs) return await decodeElevenLabs(res, text);
-      const audio = isMiMo ? await decodeMiMoAudio(res) : unwrapNestedWav(await res.arrayBuffer());
-      return { audio, boundaries: [] };
+      try {
+        const rawAudio = isMiMo ? await decodeMiMoAudio(res) : await res.arrayBuffer();
+        const declaredLength = Number(res.headers?.get?.('content-length') ?? '');
+        if (
+          !isMiMo &&
+          Number.isFinite(declaredLength) &&
+          declaredLength > 0 &&
+          rawAudio.byteLength < declaredLength
+        ) {
+          throw new Error(
+            `Truncated audio response (${rawAudio.byteLength}/${declaredLength} bytes)`,
+          );
+        }
+        const audio = isMiMo ? rawAudio : unwrapNestedWav(rawAudio);
+        if (audio.byteLength === 0) {
+          throw new Error('Empty audio response');
+        }
+        const bytes = new Uint8Array(audio);
+        if (isWav(bytes)) {
+          if (bytes.length < 44) {
+            throw new Error('Truncated WAV header');
+          }
+          const riffSize = new DataView(audio).getUint32(4, true);
+          if (riffSize > 36 && riffSize < 0x7fffffff && bytes.length < 8 + riffSize) {
+            throw new Error(`Truncated WAV payload (${bytes.length}/${8 + riffSize} bytes)`);
+          }
+        }
+        return { audio, boundaries: [] };
+      } catch (err) {
+        if (signal.aborted) throw abortError();
+        if (isMiniMax) {
+          throwAmbiguousMiniMaxError(
+            'upstream_timeout',
+            `${service.name}: audio stream interrupted or incomplete`,
+            { status: res.status, cause: err },
+          );
+        }
+        if (isLocalOnly) {
+          throw new TTSVoiceFatalError(
+            'local_hub_unreachable',
+            `${service.name}: local audio stream interrupted or incomplete`,
+            {
+              serviceId: service.id,
+              voiceId: req.voice,
+              status: res.status,
+              localOnly: true,
+              cause: err,
+            },
+          );
+        }
+        throw err;
+      }
     } finally {
       signal.removeEventListener('abort', onAbort);
     }

@@ -51,8 +51,8 @@ import { useVoicePreview } from '@/hooks/useVoicePreview';
 import { getBookProgress } from '@/store/readerProgressStore';
 import type { TTSCharacter, TTSRoles } from '@/services/tts/types';
 import {
-  isLocalOnlyServiceId,
-  isLocalOnlyVoiceId,
+  formatLocalTTSError,
+  isLocalVoicePrivacyLocked,
   resolveVoicePreviewText,
   subscribeCustomTTSVoicesRefreshed,
   type TTSPlaybackError,
@@ -286,12 +286,17 @@ const TTSPlayerSheet = ({
   const voicePreview = useVoicePreview((voice, group) => {
     const customServices = getEnabledCustomTTSServices();
     const activeVoiceId = selectedVoice || voiceId;
-    const preferredService = TTSUtils.getPreferredCustomService?.(ttsLang);
+    const previewLang = voiceLanguage || ttsLang;
     const activeController = asTTSController(ttsSessionManager.getActiveSession()?.controller);
-    const localPrivacyLocked =
-      isLocalOnlyVoiceId(activeVoiceId, customServices) ||
-      isLocalOnlyServiceId(preferredService, customServices) ||
-      !!activeController?.isLocalOnlyLocked;
+    const localPrivacyLocked = isLocalVoicePrivacyLocked({
+      activeControllerLocked: !!activeController?.isLocalOnlyLocked,
+      activeVoiceId,
+      defaultVoice: TTSUtils.getDefaultVoice?.(previewLang),
+      preferredServiceForLang: TTSUtils.getPreferredCustomService?.(previewLang),
+      globalPreferredService: TTSUtils.getPreferredCustomService?.(),
+      customServices,
+      isRememberedLocalOnlyService: (id) => TTSUtils.isRememberedLocalOnlyService?.(id) ?? false,
+    });
     // The page is in the language being read.
     const pageText = voiceLanguage
       ? null
@@ -299,7 +304,7 @@ const TTSPlayerSheet = ({
     return resolveVoicePreviewText({
       engine: group.engine,
       voice,
-      bookLang: voiceLanguage || ttsLang,
+      bookLang: previewLang,
       pageText,
       localPrivacyLocked,
       customServices,
@@ -398,9 +403,6 @@ const TTSPlayerSheet = ({
 
   // Books with recorded narration expose it as a voice; while it is playing
   // there is nothing to pre-download, since the audio ships with the book.
-  const hasNarrationVoice = voiceGroups.some((group) =>
-    group.voices.some((voice) => voice.id === MEDIA_OVERLAY_VOICE_ID),
-  );
   const isNarrating = selectedVoice === MEDIA_OVERLAY_VOICE_ID;
   const canCustomizeNarrationSkip = supportsNarrationTimeSkip && hasTimeline && !audioTransport;
 
@@ -617,28 +619,21 @@ const TTSPlayerSheet = ({
     }
   };
 
-  const handleSelectVoice = (group: TTSVoicesGroup, voice: string, lang: string) => {
+  const handleSelectVoice = (_group: TTSVoicesGroup, voice: string, lang: string) => {
     // That language's default voice: the engine reading now speaks its coming
     // paragraphs with it, after any it has already prepared, and the sentence
     // being read keeps its voice.
     if (voiceLanguage) {
-      TTSUtils.setDefaultVoice(group.engine ?? '', voiceLanguage, voice);
+      TTSUtils.setDefaultVoice(_group.engine ?? '', voiceLanguage, voice);
       voicePreview.stop();
       if (!isPlaying && voicePreview.pausedReading) onTogglePlay();
       setView('main');
       return;
     }
     onSetVoice(voice, lang, voicePreview.pausedReading);
+    // Keep only temporary UI selection state on click; formal vs.ttsVoice and
+    // vs.ttsUseNarration persistence happens on `tts-voice-committed`.
     setSelectedVoice(voice);
-    const vs = getViewSettings(bookKey)!;
-    vs.ttsVoice = voice;
-    // Remember per book whether the reader wants its own narrator or a
-    // synthetic voice; ttsVoice alone can't say, since it inherits the global
-    // default. Only written for books that offer narration at all.
-    if (hasNarrationVoice) {
-      vs.ttsUseNarration = voice === MEDIA_OVERLAY_VOICE_ID;
-    }
-    setViewSettings(bookKey, vs);
     if (initialView === 'voice') {
       onClose();
     } else {
@@ -946,7 +941,9 @@ const TTSPlayerSheet = ({
               role='alert'
               className='eink-bordered bg-base-200 border-base-300 flex w-full flex-col gap-2 rounded-xl border px-3 py-2.5 text-sm'
             >
-              <span className='text-base-content text-xs leading-snug'>{ttsError.message}</span>
+              <span className='text-base-content text-xs leading-snug'>
+                {formatLocalTTSError(ttsError, _)}
+              </span>
               <div className='flex items-center gap-2'>
                 {onRetry && (
                   <button type='button' onClick={onRetry} className='btn btn-xs btn-contrast'>
@@ -1323,6 +1320,8 @@ const TTSPlayerSheet = ({
             groups={shownGroups}
             query={voiceQuery}
             favoritesOnly={isFavoritesSection}
+            onRefresh={onRefreshVoices ? () => void handleRefreshVoicesClick() : undefined}
+            refreshing={refreshingVoices}
             selected={
               role
                 ? { voiceId: role.voices[roleLang] ?? '' }

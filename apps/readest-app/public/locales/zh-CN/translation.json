@@ -3253,5 +3253,18 @@
   "Find Speakers in the Book": "查找全书的说话人",
   "Skips chapters already searched": "跳过已查找过的章节",
   "Reading Voice": "朗读声音",
-  "Change Speaker": "更改说话人"
+  "Change Speaker": "更改说话人",
+  "Refresh Voices": "刷新音色",
+  "Voice Services": "语音服务",
+  "Switching to {{voice}}": "正在切换到 {{voice}}",
+  "No favorite voices": "暂无收藏音色",
+  "Switch Voice": "切换音色",
+  "Service offline — start the local TTS hub and refresh": "服务已离线，请启动本机语音服务后点击刷新",
+  "Local TTS service is unreachable. Playback paused without sending text to the cloud.": "无法连接本机语音服务，已暂停朗读，未将正文发送到云端。",
+  "Selected local voice was not found. Playback paused without falling back to cloud.": "未找到所选本机音色，已暂停朗读，未自动切换至云端语音。",
+  "Selected local TTS service is disabled. Playback paused without falling back to cloud.": "所选本机语音服务已停用，已暂停朗读，未自动切换至云端语音。",
+  "Selected local TTS service is unavailable. Playback paused without falling back to cloud.": "所选本机语音服务暂不可用，已暂停朗读，未自动切换至云端语音。",
+  "Selected local voice does not support this language. Playback paused without falling back to cloud.": "所选本机音色不支持当前语言，已暂停朗读，未自动切换至云端语音。",
+  "Blocked non-local target URL for offline TTS service. Playback paused to protect privacy.": "已拦截离线语音服务的非本机地址，已暂停朗读以保护隐私。",
+  "Cloud TTS request timed out. Playback paused to avoid duplicate charges — tap Retry to try again.": "云端语音请求超时，已暂停朗读以避免重复扣费，请手动点击重试。"
 }

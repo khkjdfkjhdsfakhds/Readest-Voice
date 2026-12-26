@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { useLayoutEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import {
   MdAlarm,
   MdClose,
@@ -237,6 +237,13 @@ const TTSMiniPlayer = ({
 
   const paragraphBarOffset =
     paragraphBar?.bookKey === bookKey ? Math.max(0, paragraphBar.height - safeAreaMargin) : 0;
+  useEffect(() => {
+    const store = useReaderStore.getState?.();
+    store?.setTTSAudioTransport?.(bookKey, audioTransport);
+    return () => {
+      useReaderStore.getState?.()?.setTTSAudioTransport?.(bookKey, false);
+    };
+  }, [bookKey, audioTransport]);
   const bottomOffset = viewSettings
     ? getTTSMiniPlayerBottomOffset(viewSettings, {
         barVisible,
@@ -550,7 +557,7 @@ const TTSMiniPlayer = ({
                   title={voiceDisplay.title}
                   onClick={handleOpenVoices}
                   className={clsx(
-                    'text-base-content/85 hover:text-base-content hover:bg-base-200/70',
+                    'eink-bordered text-base-content/85 hover:text-base-content hover:bg-base-200/70',
                     'flex h-6 max-w-full min-w-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors',
                     'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
                   )}

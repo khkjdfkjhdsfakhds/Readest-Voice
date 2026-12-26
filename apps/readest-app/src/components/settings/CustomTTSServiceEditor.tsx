@@ -10,6 +10,7 @@ import {
   OpenAICompatibleSpeechProvider,
   speechEndpoint,
 } from '@/services/tts/providers/openaiCompatible';
+import { getCanonicalLocalOnlyBaseUrl } from '@/services/tts/localVoicePrivacy';
 import type { CustomTTSService } from '@/types/customTTS';
 import {
   BoxedList,
@@ -51,17 +52,28 @@ interface CustomTTSServiceEditorProps {
 const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service, onBack }) => {
   const _ = useTranslation();
   const { envConfig } = useEnv();
-  const [draft, setDraft] = useState<Draft>(
-    service ?? { name: '', baseUrl: BASE_URL_PRESETS[0]!, model: MODEL_PRESETS[0]! },
-  );
+  const lockedBaseUrl = getCanonicalLocalOnlyBaseUrl(service?.id);
+  const [draft, setDraft] = useState<Draft>(() => {
+    const initial: Draft = service ?? {
+      name: '',
+      baseUrl: BASE_URL_PRESETS[0]!,
+      model: MODEL_PRESETS[0]!,
+    };
+    return lockedBaseUrl ? { ...initial, baseUrl: lockedBaseUrl } : initial;
+  });
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState('');
   const [voiceCount, setVoiceCount] = useState<number | null>(null);
 
-  const canSave = !!draft.name.trim() && !!draft.baseUrl.trim() && !!draft.model.trim();
+  const canSave =
+    !!draft.name.trim() && !!(lockedBaseUrl ?? draft.baseUrl.trim()) && !!draft.model.trim();
 
   const update = (patch: Partial<Draft>) => {
-    setDraft((d) => ({ ...d, ...patch }));
+    setDraft((d) => ({
+      ...d,
+      ...patch,
+      ...(lockedBaseUrl ? { baseUrl: lockedBaseUrl } : {}),
+    }));
     setError('');
     setVoiceCount(null);
   };
@@ -69,7 +81,7 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
   const cleaned = (): Draft => ({
     ...draft,
     name: draft.name.trim(),
-    baseUrl: draft.baseUrl.trim(),
+    baseUrl: lockedBaseUrl ?? draft.baseUrl.trim(),
     model: draft.model.trim(),
     instructions: draft.instructions?.trim() || undefined,
     // A cleared list stays '' rather than undefined, so it syncs.
@@ -82,7 +94,12 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
     setTesting(true);
     setError('');
     setVoiceCount(null);
-    const test: CustomTTSService = { ...cleaned(), id: 'test', addedAt: 0, updatedAt: 0 };
+    const test: CustomTTSService = {
+      ...cleaned(),
+      id: service?.id ?? 'test',
+      addedAt: 0,
+      updatedAt: 0,
+    };
     try {
       const provider = new OpenAICompatibleSpeechProvider(
         () => [test],
@@ -161,16 +178,22 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
             type='text'
             dir='ltr'
             className={`${inputClass} rtl:text-right`}
-            value={draft.baseUrl}
-            onChange={(e) => update({ baseUrl: e.target.value })}
-            list='custom-tts-base-urls'
+            value={lockedBaseUrl ?? draft.baseUrl}
+            onChange={(e) => {
+              if (!lockedBaseUrl) update({ baseUrl: e.target.value });
+            }}
+            readOnly={!!lockedBaseUrl}
+            disabled={!!lockedBaseUrl}
+            list={lockedBaseUrl ? undefined : 'custom-tts-base-urls'}
             placeholder={BASE_URL_PRESETS[0]}
           />
-          <datalist id='custom-tts-base-urls'>
-            {BASE_URL_PRESETS.map((url) => (
-              <option key={url} value={url} />
-            ))}
-          </datalist>
+          {!lockedBaseUrl && (
+            <datalist id='custom-tts-base-urls'>
+              {BASE_URL_PRESETS.map((url) => (
+                <option key={url} value={url} />
+              ))}
+            </datalist>
+          )}
         </Field>
         <Field id='tts-api-key' label={_('API Key')}>
           <input

@@ -989,4 +989,41 @@ describe('Real DOCX → EPUB → TTS sentence segmentation & mark sync around im
       '全文最后一句。',
     ]);
   });
+
+  it('P2-04: prioritizes actual magic-byte image sniffing over mislabeled image/* MIME types in DOCX', async () => {
+    // Real PNG bytes mislabeled as .jpg (image/jpeg) and real JPEG bytes mislabeled as .png (image/png).
+    const docxBytes = await buildRealDocx(
+      [
+        { type: 'paragraph', text: '误标后缀的插图测试。' },
+        { type: 'image', imageId: 'rIdMislabeledPng', alt: '伪装成JPG的PNG' },
+        { type: 'image', imageId: 'rIdMislabeledJpg', alt: '伪装成PNG的JPG' },
+      ],
+      [
+        { id: 'rIdMislabeledPng', fileName: 'fake-extension.jpg', bytes: SAMPLE_PNG_1 },
+        { id: 'rIdMislabeledJpg', fileName: 'fake-extension.png', bytes: SAMPLE_JPEG_1 },
+      ],
+    );
+
+    const converted = await convertToEpub({
+      kind: 'docx',
+      bytes: docxBytes,
+      fileName: '误标图片格式.docx',
+    });
+    const entries = await unzipEpubBytes(converted.file);
+    const opf = decodeText(entries.get('content.opf'));
+
+    const pngPaths = [...entries.keys()].filter((n) => /^OEBPS\/images\/.+\.png$/.test(n));
+    const jpgPaths = [...entries.keys()].filter((n) => /^OEBPS\/images\/.+\.jpg$/.test(n));
+    expect(pngPaths).toHaveLength(1);
+    expect(jpgPaths).toHaveLength(1);
+
+    // The .png entry MUST actually hold the PNG magic-byte payload, and .jpg MUST hold the JPEG payload!
+    expect(entries.get(pngPaths[0]!)).toEqual(SAMPLE_PNG_1);
+    expect(entries.get(jpgPaths[0]!)).toEqual(SAMPLE_JPEG_1);
+
+    expect(opf).toContain(`href="${pngPaths[0]!}"`);
+    expect(opf).toContain(`media-type="image/png"`);
+    expect(opf).toContain(`href="${jpgPaths[0]!}"`);
+    expect(opf).toContain(`media-type="image/jpeg"`);
+  });
 });
