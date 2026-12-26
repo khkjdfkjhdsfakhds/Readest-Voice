@@ -57,6 +57,8 @@ const FooterBar: React.FC<FooterBarProps> = ({
   // re-renders with its panels and buttons. It follows its book's view state (settings, the view).
   const hoveredBookKey = useReaderStore((s) => s.hoveredBookKey);
   const setHoveredBookKey = useReaderStore((s) => s.setHoveredBookKey);
+  const hudLockedBookKey = useReaderStore((s) => s.hudLockedBookKey ?? null);
+  const dismissHud = useReaderStore((s) => s.dismissHud);
   const bottomBarTab = useReaderStore((s) => s.bottomBarTab);
   const setBottomBarTab = useReaderStore((s) => s.setBottomBarTab);
   const getView = useReaderStore((s) => s.getView);
@@ -73,7 +75,6 @@ const FooterBar: React.FC<FooterBarProps> = ({
   const releaseBackKeyInterception = useDeviceControlStore((s) => s.releaseBackKeyInterception);
 
   const view = getView(bookKey);
-  const viewState = getViewState(bookKey);
   const viewSettings = getViewSettings(bookKey);
 
   const actionTab = hoveredBookKey === bookKey ? bottomBarTab : '';
@@ -178,18 +179,31 @@ const FooterBar: React.FC<FooterBarProps> = ({
     eventDispatcher.dispatch(eventType, { bookKey });
   }, [view, getViewState, bookKey]);
 
+  const isHudLockedForBook = hudLockedBookKey === bookKey;
+  const hasForeignHudLock = !!hudLockedBookKey && hudLockedBookKey !== bookKey;
+  const isHudPinnedOpen = isHudLockedForBook || (hoveredBookKey === bookKey && bottomBarTab !== '');
+
+  const closeBookHud = useCallback(() => {
+    if (dismissHud) {
+      dismissHud(bookKey);
+    } else {
+      setHoveredBookKey('');
+    }
+  }, [dismissHud, bookKey, setHoveredBookKey]);
+
   const handleSetActionTab = useCallback(
     (tab: string) => {
       const config = getConfig(bookKey);
-      setBottomBarTab(bottomBarTab === tab ? '' : tab);
 
       if (tab === 'tts') {
-        if (viewState?.ttsEnabled) {
-          setHoveredBookKey('');
+        if (getViewState(bookKey)?.ttsEnabled) {
+          closeBookHud();
+        } else {
+          setBottomBarTab('');
         }
         handleSpeakText();
       } else if (tab === 'toc') {
-        setHoveredBookKey('');
+        closeBookHud();
         if (config?.viewSettings) {
           setConfig(bookKey, { viewSettings: { ...config.viewSettings, sideBarTab: 'toc' } });
         }
@@ -197,7 +211,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
         setSearchBarVisible(false);
         setSideBarVisible(true);
       } else if (tab === 'note') {
-        setHoveredBookKey('');
+        closeBookHud();
         setSideBarBookKey(bookKey);
         setSideBarVisible(true);
         if (config?.viewSettings) {
@@ -205,19 +219,21 @@ const FooterBar: React.FC<FooterBarProps> = ({
             viewSettings: { ...config.viewSettings, sideBarTab: 'annotations' },
           });
         }
+      } else {
+        setBottomBarTab(bottomBarTab === tab ? '' : tab);
       }
     },
     [
       getConfig,
+      getViewState,
       bookKey,
       bottomBarTab,
-      viewState?.ttsEnabled,
       setConfig,
       setBottomBarTab,
       setSideBarVisible,
       setSideBarBookKey,
       setSearchBarVisible,
-      setHoveredBookKey,
+      closeBookHud,
       handleSpeakText,
     ],
   );
@@ -247,20 +263,28 @@ const FooterBar: React.FC<FooterBarProps> = ({
     (event: KeyboardEvent | CustomEvent) => {
       if (event instanceof CustomEvent) {
         if (event.detail.keyName === 'Back') {
-          setHoveredBookKey('');
+          if (bottomBarTab && hoveredBookKey === bookKey) {
+            setBottomBarTab('');
+          } else {
+            closeBookHud();
+          }
           (document.activeElement as HTMLElement)?.blur();
           return true;
         }
       } else {
         if (event.key === 'Escape') {
-          setHoveredBookKey('');
+          if (bottomBarTab && hoveredBookKey === bookKey) {
+            setBottomBarTab('');
+          } else {
+            closeBookHud();
+          }
           (document.activeElement as HTMLElement)?.blur();
         }
         event.stopPropagation();
       }
       return false;
     },
-    [setHoveredBookKey],
+    [bookKey, bottomBarTab, closeBookHud, hoveredBookKey, setBottomBarTab],
   );
 
   useEffect(() => {
@@ -349,11 +373,11 @@ const FooterBar: React.FC<FooterBarProps> = ({
           needHorizontalScroll && [HORIZONTAL_SCROLLBAR_LIFT, 'sm:h-7!'],
           isMobile || annotationHovered ? 'pointer-events-none' : '',
         )}
-        onMouseEnter={() => !isMobile && setHoveredBookKey(bookKey)}
-        onTouchStart={() => !isMobile && setHoveredBookKey(bookKey)}
+        onMouseEnter={() => !isMobile && !hasForeignHudLock && setHoveredBookKey(bookKey)}
+        onTouchStart={() => !isMobile && !hasForeignHudLock && setHoveredBookKey(bookKey)}
         // A pointer that crosses the strip straight into the book (coming up
-        // from a taskbar that covers most of it) never enters the footer, so
-        // the footer's own mouseleave never comes (#6999).
+        // from a taskbar that covers most of it, #6999) never enters the
+        // footer, so the footer's own mouseleave never comes (#6999).
         onMouseLeave={(e) => {
           const rect = footerBarRef.current?.getBoundingClientRect();
           const inFooter =
@@ -362,7 +386,9 @@ const FooterBar: React.FC<FooterBarProps> = ({
             e.clientX < rect.right &&
             e.clientY >= rect.top &&
             e.clientY < rect.bottom;
-          if (!isMobile && !inFooter) setHoveredBookKey('');
+          if (!isMobile && !inFooter && !hasForeignHudLock && !isHudPinnedOpen) {
+            setHoveredBookKey('');
+          }
         }}
       />
 
@@ -387,9 +413,16 @@ const FooterBar: React.FC<FooterBarProps> = ({
                 : undefined
         }
         onFocus={() =>
-          !appService?.isMobile && !isWindowFocusRestore() && setHoveredBookKey(bookKey)
+          !appService?.isMobile &&
+          !isWindowFocusRestore() &&
+          !hasForeignHudLock &&
+          setHoveredBookKey(bookKey)
         }
-        onMouseLeave={() => window.innerWidth >= 640 && setHoveredBookKey('')}
+        onMouseLeave={() => {
+          if (window.innerWidth >= 640 && !hasForeignHudLock && !isHudPinnedOpen) {
+            setHoveredBookKey('');
+          }
+        }}
       >
         {showTools && (
           <>

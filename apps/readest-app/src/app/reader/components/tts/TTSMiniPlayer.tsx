@@ -177,8 +177,14 @@ const TTSMiniPlayer = ({
   const { appService } = useEnv();
   const isIPhoneDuo = useThemeStore((s) => s.isIPhoneDuo);
   const hasNavigationButtons = useThemeStore((s) => !!s.navigationBarInsets);
-  const { hoveredBookKey, setHoveredBookKey, getViewSettings, bottomBarTab, paragraphBar } =
-    useReaderStore();
+  const {
+    hoveredBookKey,
+    hudLockedBookKey,
+    setHoveredBookKey,
+    getViewSettings,
+    bottomBarTab,
+    paragraphBar,
+  } = useReaderStore();
   const progress = useBookProgress(bookKey);
   const playback = usePlaybackInfo({ bookKey, isEink, onGetPlaybackInfo });
   const timerLabel = useCountdownLabel(timeoutTimestamp);
@@ -365,13 +371,13 @@ const TTSMiniPlayer = ({
             }
           : {}),
       }}
-      onMouseEnter={() => !appService?.isMobile && setHoveredBookKey('')}
+      onMouseEnter={() => !appService?.isMobile && !hudLockedBookKey && setHoveredBookKey('')}
       // Pointer events, not mouse events, for the auto-hide hold: a touch tap's
       // compatibility mouseenter has no mouseleave after it, while a touch
       // pointer leaves when the finger lifts.
       onPointerEnter={() => !appService?.isMobile && onPointerHoverChange?.(true)}
       onPointerLeave={() => !appService?.isMobile && onPointerHoverChange?.(false)}
-      onTouchStart={() => !appService?.isMobile && setHoveredBookKey('')}
+      onTouchStart={() => !appService?.isMobile && !hudLockedBookKey && setHoveredBookKey('')}
     >
       <div
         className={clsx(

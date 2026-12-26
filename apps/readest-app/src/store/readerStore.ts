@@ -108,6 +108,9 @@ interface ReaderStore {
   viewStates: { [key: string]: ViewState };
   bookKeys: string[];
   hoveredBookKey: string | null;
+  /* Book key whose desktop HUD was explicitly locked open (via center click
+     or toolbar shortcut) so cursor leave/foreign pane hover will not dismiss it. */
+  hudLockedBookKey: string | null;
   /* The action tab selected in the mobile bottom bar (font/color/progress);
      lives here rather than in FooterBar state so the TTS mini player can
      stack above the expanded panel. Persists across bar hide/show. */
@@ -118,6 +121,10 @@ interface ReaderStore {
   paragraphBar: { bookKey: string; height: number } | null;
   setBookKeys: (keys: string[]) => void;
   setHoveredBookKey: (key: string | null) => void;
+  /** Lock the HUD open on `key` (clearing stale tabs from any previous book). */
+  openLockedHud: (key: string) => void;
+  /** Dismiss the active HUD (scoped to `key` if provided) and clear popovers. */
+  dismissHud: (key?: string) => void;
   setBottomBarTab: (tab: string) => void;
   setParagraphBar: (bar: { bookKey: string; height: number } | null) => void;
   setBookmarkRibbonVisibility: (key: string, visible: boolean) => void;
@@ -218,10 +225,60 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   viewStates: {},
   bookKeys: [],
   hoveredBookKey: null,
+  hudLockedBookKey: null,
   bottomBarTab: '',
   paragraphBar: null,
   setBookKeys: (keys: string[]) => set({ bookKeys: keys }),
-  setHoveredBookKey: (key: string | null) => set({ hoveredBookKey: key }),
+  setHoveredBookKey: (key: string | null) =>
+    set((state) => {
+      if (!key) {
+        return {
+          hoveredBookKey: key,
+          hudLockedBookKey: null,
+          bottomBarTab: '',
+        };
+      }
+      const switchingBook = state.hoveredBookKey !== key;
+      const clearingForeignLock = state.hudLockedBookKey !== null && state.hudLockedBookKey !== key;
+      return {
+        hoveredBookKey: key,
+        ...(clearingForeignLock ? { hudLockedBookKey: null } : {}),
+        ...(switchingBook ? { bottomBarTab: '' } : {}),
+      };
+    }),
+  openLockedHud: (key: string) =>
+    set((state) => {
+      if (!key) {
+        return {
+          hoveredBookKey: null,
+          hudLockedBookKey: null,
+          bottomBarTab: '',
+        };
+      }
+      return {
+        hoveredBookKey: key,
+        hudLockedBookKey: key,
+        ...(state.hoveredBookKey !== key ? { bottomBarTab: '' } : {}),
+      };
+    }),
+  dismissHud: (key?: string) =>
+    set((state) => {
+      if (key !== undefined && state.hoveredBookKey !== key && state.hudLockedBookKey !== key) {
+        return state;
+      }
+      if (
+        state.hoveredBookKey === null &&
+        state.hudLockedBookKey === null &&
+        state.bottomBarTab === ''
+      ) {
+        return state;
+      }
+      return {
+        hoveredBookKey: null,
+        hudLockedBookKey: null,
+        bottomBarTab: '',
+      };
+    }),
   setBottomBarTab: (tab: string) => set({ bottomBarTab: tab }),
   setParagraphBar: (bar) => set({ paragraphBar: bar }),
   getView: (key: string | null) => (key && get().viewStates[key]?.view) || null,
@@ -247,7 +304,13 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     set((state) => {
       const viewStates = { ...state.viewStates };
       delete viewStates[key];
-      return { viewStates };
+      const isActiveHudOwner = state.hoveredBookKey === key || state.hudLockedBookKey === key;
+      return {
+        viewStates,
+        ...(isActiveHudOwner
+          ? { hoveredBookKey: null, hudLockedBookKey: null, bottomBarTab: '' }
+          : {}),
+      };
     });
     // A streamed ABS ebook reads through a RemoteFile that authenticates with
     // a short-lived access token, so its cached BookDoc must not outlive the

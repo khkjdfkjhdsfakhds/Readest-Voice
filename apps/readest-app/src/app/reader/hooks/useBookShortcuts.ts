@@ -33,9 +33,10 @@ import useShortcuts from '@/hooks/useShortcuts';
 import { loadShortcuts } from '@/helpers/shortcuts';
 import { matchesShortcut } from '@/utils/shortcutKeys';
 import useBooksManager from './useBooksManager';
-import { hasReaderControlsOverlay } from '../utils/readerOverlay';
+import { hasReaderControlsOverlay, hasReaderOverlay } from '../utils/readerOverlay';
 import { isTurnTaken } from '../utils/readerTurn';
 import { getReadingRulerMoveDirection, isReadingRulerMoveKey } from '../utils/readingRuler';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 
 interface UseBookShortcutsProps {
   sideBarBookKey: string | null;
@@ -207,6 +208,46 @@ const useBookShortcuts = ({ sideBarBookKey, bookKeys }: UseBookShortcutsProps) =
     useVimFindStore.getState().closeFind();
     getView(sideBarBookKey)?.deselect();
     return true;
+  };
+
+  const handleEscape = (event?: KeyboardEvent | MessageEvent) => {
+    const sidebarState = useSidebarStore.getState?.();
+    const notebookState = useNotebookStore.getState?.();
+    if (
+      hasReaderOverlay() ||
+      useSettingsStore.getState?.()?.isSettingsDialogOpen ||
+      sidebarState?.isSearchBarVisible ||
+      (sidebarState?.isSideBarVisible && !sidebarState?.isSideBarPinned) ||
+      (notebookState?.isNotebookVisible && !notebookState?.isNotebookPinned) ||
+      (sideBarBookKey && getViewState(sideBarBookKey)?.autoScrollEnabled)
+    ) {
+      return false;
+    }
+
+    if (exitVimFind()) {
+      if (event instanceof KeyboardEvent) event.stopPropagation();
+      return true;
+    }
+
+    const readerState = useReaderStore.getState();
+    const activeHudBookKey = readerState.hoveredBookKey || readerState.hudLockedBookKey;
+    if (readerState.bottomBarTab && activeHudBookKey) {
+      readerState.setBottomBarTab?.('');
+      if (event instanceof KeyboardEvent) event.stopPropagation();
+      return true;
+    }
+
+    if (activeHudBookKey) {
+      if (readerState.dismissHud) {
+        readerState.dismissHud();
+      } else {
+        readerState.setHoveredBookKey?.(null);
+      }
+      if (event instanceof KeyboardEvent) event.stopPropagation();
+      return true;
+    }
+
+    return false;
   };
 
   const goLeft = () => {
@@ -461,8 +502,21 @@ const useBookShortcuts = ({ sideBarBookKey, bookKeys }: UseBookShortcutsProps) =
 
   const flipToolbar = () => {
     if (!sideBarBookKey) return false;
-    const { hoveredBookKey, setHoveredBookKey } = useReaderStore.getState();
-    setHoveredBookKey(hoveredBookKey === sideBarBookKey ? '' : sideBarBookKey);
+    const { hoveredBookKey, hudLockedBookKey, setHoveredBookKey, openLockedHud, dismissHud } =
+      useReaderStore.getState();
+    const isVisibleForBook =
+      hoveredBookKey === sideBarBookKey || hudLockedBookKey === sideBarBookKey;
+    if (isVoiceAppLocal()) {
+      if (isVisibleForBook) {
+        if (dismissHud) dismissHud(sideBarBookKey);
+        else setHoveredBookKey('');
+      } else {
+        if (openLockedHud) openLockedHud(sideBarBookKey);
+        else setHoveredBookKey(sideBarBookKey);
+      }
+    } else {
+      setHoveredBookKey(hoveredBookKey === sideBarBookKey ? '' : sideBarBookKey);
+    }
     return true;
   };
 
@@ -651,7 +705,7 @@ const useBookShortcuts = ({ sideBarBookKey, bookKeys }: UseBookShortcutsProps) =
       onVimNextMatch: () => stepVimMatch(1),
       onVimPrevMatch: () => stepVimMatch(-1),
       onVimExtendSelection: extendVimSelection,
-      onEscape: exitVimFind,
+      onEscape: handleEscape,
       onSwitchSideBar: switchSideBar,
       onToggleSideBar: toggleSideBar,
       onOpenTableOfContents: openTableOfContents,
