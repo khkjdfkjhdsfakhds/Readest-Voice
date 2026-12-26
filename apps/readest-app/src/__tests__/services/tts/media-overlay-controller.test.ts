@@ -1191,6 +1191,7 @@ describe('Media Overlays edge cases (#9381)', () => {
       new DOMParser().parseFromString('<p id="other">No matching overlay ids.</p>', 'text/html');
     const controller = new TTSController(null, view);
     await controller.init();
+    controller.ttsLang = 'en';
     await controller.initViewTTS(2);
     await controller.ensureTimeline();
     controller.dispatchSpeakMark({ offset: 0, name: '1', text: 'Second', language: 'en' });
@@ -2035,5 +2036,49 @@ describe('audio-stripped SMIL with BookOrbit and local paired audiobooks (#8658)
       revokeSpy.mockRestore();
       createSpy.mockRestore();
     }
+  });
+
+  test('Round 8 P2: #startSectionAt awaiting ensureTimeline yields cleanly to intervened jumpToRange', async () => {
+    const view = makeSubChapterView();
+    const appService = {
+      openFile: vi.fn(async () => new File(['audio'], 'book.m4b')),
+    } as unknown as AppService;
+    const controller = new TTSController(appService, view);
+    controller.pairedAudiobook = SUB_CHAPTER_AUDIOBOOK;
+
+    await controller.init();
+    controller.ttsLang = 'en';
+    await controller.initViewTTS(2);
+    expect(controller.getSectionIndex()).toBe(2);
+    await controller.ensureTimeline();
+    controller.dispatchSpeakMark({ offset: 0, name: '0', text: 'Chapter 2', language: 'en' });
+
+    const origEnsureTimeline = controller.ensureTimeline.bind(controller);
+    let releaseTimeline!: () => void;
+    vi.spyOn(controller, 'ensureTimeline').mockImplementation(async () => {
+      const res = await origEnsureTimeline();
+      if (controller.getSectionIndex() === 1) {
+        await new Promise<void>((resolve) => {
+          releaseTimeline = resolve;
+        });
+      }
+      return res;
+    });
+
+    // Trigger chapter skip back into section 1, which pauses inside #startSectionAt -> ensureTimeline()
+    const stepPromise = controller.backward(false);
+    await vi.waitFor(() => {
+      expect(releaseTimeline).toBeTypeOf('function');
+    });
+
+    // Intervene with jumpToRange back to section 2
+    await controller.jumpToRange(null, 2, false);
+    expect(controller.getSectionIndex()).toBe(2);
+
+    releaseTimeline();
+    await stepPromise;
+    expect(controller.getSectionIndex()).toBe(2);
+    expect(controller.state).not.toBe('playing');
+    await controller.shutdown();
   });
 });

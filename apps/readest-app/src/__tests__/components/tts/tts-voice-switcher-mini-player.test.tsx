@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { bookDataStoreHooks } from '@/__tests__/helpers/book-data-store-mock';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { TTSVoicesGroup } from '@/services/tts/types';
 
 vi.mock('@/hooks/useTranslation', () => ({
@@ -135,11 +135,17 @@ const makeProps = (overrides: Record<string, unknown> = {}) => ({
 
 describe('TTSMiniPlayer one-click voice switcher pill', () => {
   const prevInnerWidth = window.innerWidth;
+  const prevInnerHeight = window.innerHeight;
+  let resizeCallback: ResizeObserverCallback | undefined;
 
   beforeEach(() => {
+    resizeCallback = undefined;
     vi.stubGlobal(
       'ResizeObserver',
       class {
+        constructor(callback: ResizeObserverCallback) {
+          resizeCallback = callback;
+        }
         observe = vi.fn();
         disconnect = vi.fn();
       },
@@ -158,6 +164,11 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
       configurable: true,
       writable: true,
       value: prevInnerWidth,
+    });
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      writable: true,
+      value: prevInnerHeight,
     });
     cleanup();
     vi.clearAllMocks();
@@ -186,7 +197,7 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
 
     const bar = screen.getByTestId('tts-mini-voice-bar');
     const pill = screen.getByTestId('tts-mini-voice-pill');
-    expect(bar.className).toContain('h-8');
+    expect(bar.className).toContain('h-7');
     expect(pill.getAttribute('data-voice-state')).toBe('audible');
     expect(pill.getAttribute('aria-busy')).toBe('false');
     // Steady playing MUST prefer audibleVoice over selectedVoice.
@@ -421,5 +432,112 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
     viewSettingsOverride = { ttsPlayerStyle: 'full' };
     rerender(<TTSMiniPlayer {...makeProps({ audioTransport: true })} />);
     expect(screen.queryByTestId('tts-mini-voice-pill')).toBeNull();
+  });
+
+  test('Voice build uses frosted-glass styling and sm:max-w-[400px] while standard build preserves upstream card styling', () => {
+    const { rerender } = render(<TTSMiniPlayer {...makeProps()} />);
+    let status = screen.getByRole('status');
+    let card = status.firstElementChild as HTMLElement;
+    expect(status.className).toContain('sm:max-w-md');
+    expect(card.className).toContain('not-eink:bg-base-300');
+
+    window.__READEST_VOICE_APP_LOCAL = true;
+    rerender(<TTSMiniPlayer {...makeProps()} />);
+    status = screen.getByRole('status');
+    card = status.firstElementChild as HTMLElement;
+    expect(status.className).toContain('sm:max-w-[400px]');
+    expect(status.className).not.toContain('sm:max-w-md');
+    expect(card.className).toContain('not-eink:bg-base-100/95');
+    expect(card.className).toContain('not-eink:backdrop-blur-md');
+    expect(card.className).toContain('shadow-xl');
+  });
+
+  test('Voice build stacks dynamically above taller 2-row dock and hides cleanly while a dock popover is open', () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    readerState.hoveredBookKey = 'b1';
+    readerState.bottomBarTab = '';
+
+    const cell = document.createElement('div');
+    cell.id = 'gridcell-b1';
+    const footer = document.createElement('div');
+    footer.className = 'footer-bar';
+    cell.appendChild(footer);
+    document.body.appendChild(cell);
+
+    let dockHeight = 112;
+    cell.getBoundingClientRect = () => ({ bottom: 800, top: 0, height: 800 }) as DOMRect;
+    footer.getBoundingClientRect = () =>
+      ({ top: 800 - dockHeight, bottom: 800, height: dockHeight }) as DOMRect;
+
+    try {
+      const { rerender } = render(<TTSMiniPlayer {...makeProps({ visible: true })} />);
+      let status = screen.getByRole('status');
+      // 112px tall Voice dock + 8px gap = 120px bottom offset, and remains visible.
+      expect(status.style.bottom).toBe('120px');
+      expect(status.className).toContain('opacity-100');
+      expect(status.className).toContain('pointer-events-auto');
+
+      // Dock height change observed via ResizeObserver updates offset dynamically.
+      dockHeight = 128;
+      act(() => resizeCallback?.([], {} as ResizeObserver));
+      expect(screen.getByRole('status').style.bottom).toBe('136px');
+
+      // Opening a dock popover hides mini player cleanly so they never collide.
+      readerState.bottomBarTab = 'font';
+      rerender(<TTSMiniPlayer {...makeProps({ visible: true })} />);
+      status = screen.getByRole('status');
+      expect(status.className).toContain('opacity-0');
+      expect(status.className).toContain('pointer-events-none');
+      expect(status.className).not.toContain('opacity-100');
+    } finally {
+      cell.remove();
+    }
+  });
+
+  test('seats resting minimal player at 10px on Voice desktop while keeping marginBottomPx on mobile and standard builds', () => {
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 1440,
+    });
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      writable: true,
+      value: 900,
+    });
+    viewSettingsOverride = { ttsPlayerStyle: 'minimal', marginBottomPx: 52 };
+
+    // Standard build desktop keeps marginBottomPx (52px)
+    const { rerender } = render(<TTSMiniPlayer {...makeProps()} />);
+    expect(screen.getByRole('status').style.bottom).toBe('52px');
+
+    // Voice desktop rests cleanly at 10px
+    window.__READEST_VOICE_APP_LOCAL = true;
+    rerender(<TTSMiniPlayer {...makeProps()} />);
+    expect(screen.getByRole('status').style.bottom).toBe('10px');
+
+    // Voice mobile preserves marginBottomPx (52px)
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      writable: true,
+      value: 844,
+    });
+    rerender(<TTSMiniPlayer {...makeProps()} />);
+    expect(screen.getByRole('status').style.bottom).toBe('52px');
+  });
+
+  test('P3-2: marks hidden Voice mini-player inert when a dock popover hides it', () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    readerState.hoveredBookKey = 'b1';
+    readerState.bottomBarTab = '';
+
+    const { rerender } = render(<TTSMiniPlayer {...makeProps({ visible: true })} />);
+    const status = screen.getByRole('status') as HTMLElement;
+    expect(status.inert).toBe(false);
+
+    readerState.bottomBarTab = 'font';
+    rerender(<TTSMiniPlayer {...makeProps({ visible: true })} />);
+    expect(status.inert).toBe(true);
   });
 });

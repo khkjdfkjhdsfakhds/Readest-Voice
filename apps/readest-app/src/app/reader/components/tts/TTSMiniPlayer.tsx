@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { useEffect, useLayoutEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   MdAlarm,
   MdClose,
@@ -37,7 +37,10 @@ import { TTSPlaybackInfo, usePlaybackInfo } from './usePlaybackInfo';
 import { useCountdownLabel } from './useCountdownLabel';
 import { formatRate } from './SpeedRuler';
 import BufferingRing from './BufferingRing';
-import { getTTSMiniPlayerBottomOffset } from '../../utils/ttsMiniPlayerPosition';
+import {
+  getTTSMiniPlayerBottomOffset,
+  VOICE_DESKTOP_RESTING_OFFSET,
+} from '../../utils/ttsMiniPlayerPosition';
 import { resolveMiniPlayerVoiceDisplay } from '../../utils/ttsVoiceDisplay';
 
 // Playback-settings glyph: a hex nut whose top-right edge is left open so
@@ -177,8 +180,14 @@ const TTSMiniPlayer = ({
   const { appService } = useEnv();
   const isIPhoneDuo = useThemeStore((s) => s.isIPhoneDuo);
   const hasNavigationButtons = useThemeStore((s) => !!s.navigationBarInsets);
-  const { hoveredBookKey, setHoveredBookKey, getViewSettings, bottomBarTab, paragraphBar } =
-    useReaderStore();
+  const {
+    hoveredBookKey,
+    hudLockedBookKey,
+    setHoveredBookKey,
+    getViewSettings,
+    bottomBarTab,
+    paragraphBar,
+  } = useReaderStore();
   const progress = useBookProgress(bookKey);
   const playback = usePlaybackInfo({ bookKey, isEink, onGetPlaybackInfo });
   const timerLabel = useCountdownLabel(timeoutTimestamp);
@@ -203,6 +212,7 @@ const TTSMiniPlayer = ({
   const usesMobileBar = forceMobileLayout || window.innerWidth < 640 || window.innerHeight < 640;
 
   const [panelTopOffset, setPanelTopOffset] = useState(0);
+  const isVoiceBuild = isVoiceAppLocal();
   useLayoutEffect(() => {
     const cell = document.getElementById(`gridcell-${bookKey}`);
     const footer = barVisible ? cell?.querySelector<HTMLElement>('.footer-bar') : null;
@@ -213,25 +223,41 @@ const TTSMiniPlayer = ({
     const panel = bottomBarTab
       ? footer.querySelector<HTMLElement>(`.footerbar-${bottomBarTab}-mobile`)
       : null;
+    const voiceDock = !bottomBarTab
+      ? footer.querySelector<HTMLElement>('[data-voice-footer-dock]')
+      : null;
     const measure = () => {
       // offsetTop ignores both the footer's slide and the panel's CSS translate.
       // A fixed footer uses viewport coordinates; an absolute footer is relative
       // to its offset parent (the book cell, including when a sidebar is pinned).
+      const cellRect = cell.getBoundingClientRect();
+      const footerRect = footer.getBoundingClientRect();
       const parent = footer.offsetParent;
-      const footerTop =
-        footer.offsetTop + (parent ? parent.getBoundingClientRect().top + parent.clientTop : 0);
+      const hasRealOffset = footer.offsetTop > 0 || !!parent;
+      const footerTop = hasRealOffset
+        ? footer.offsetTop + (parent ? parent.getBoundingClientRect().top + parent.clientTop : 0)
+        : footerRect.height > 0 && footerRect.height < cellRect.height
+          ? cellRect.bottom - footerRect.height
+          : footer.offsetTop;
+      const dockHeight = voiceDock?.getBoundingClientRect().height ?? 0;
       const settledTop = panel?.getBoundingClientRect().height
         ? footerTop + footer.clientTop + panel.offsetTop
-        : footerTop;
-      setPanelTopOffset(
-        Math.max(0, Math.round(cell.getBoundingClientRect().bottom - settledTop - safeAreaMargin)),
-      );
+        : dockHeight > 0
+          ? Math.min(
+              footerTop,
+              voiceDock!.offsetTop < 0 || footerRect.height === 0
+                ? cellRect.bottom - dockHeight
+                : footerTop + footer.clientTop + voiceDock!.offsetTop,
+            )
+          : footerTop;
+      setPanelTopOffset(Math.max(0, Math.round(cellRect.bottom - settledTop - safeAreaMargin)));
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(cell);
     observer.observe(footer);
     if (panel) observer.observe(panel);
+    if (voiceDock) observer.observe(voiceDock);
     return () => observer.disconnect();
   }, [barVisible, bottomBarTab, bookKey, safeAreaMargin]);
 
@@ -244,6 +270,7 @@ const TTSMiniPlayer = ({
       useReaderStore.getState?.()?.setTTSAudioTransport?.(bookKey, false);
     };
   }, [bookKey, audioTransport]);
+  const voiceDesktop = isVoiceBuild && !usesMobileBar;
   const bottomOffset = viewSettings
     ? getTTSMiniPlayerBottomOffset(viewSettings, {
         barVisible,
@@ -251,10 +278,15 @@ const TTSMiniPlayer = ({
         panelTopOffset,
         paragraphBarOffset,
         isFixedLayout: bookData?.isFixedLayout,
+        voiceDesktop,
       })
-    : 16;
+    : voiceDesktop
+      ? VOICE_DESKTOP_RESTING_OFFSET
+      : 16;
+  const hideForVoicePopover = isVoiceBuild && barVisible && bottomBarTab !== '';
+  const effectiveVisible = visible && !hideForVoicePopover;
   const playerStyle = viewSettings?.ttsPlayerStyle ?? 'full';
-  const showVoiceSwitcher = !audioTransport && (showVoicePill ?? isVoiceAppLocal());
+  const showVoiceSwitcher = !audioTransport && (showVoicePill ?? isVoiceBuild);
   const voiceDisplay = showVoiceSwitcher
     ? resolveMiniPlayerVoiceDisplay({
         audibleVoice,
@@ -309,19 +341,33 @@ const TTSMiniPlayer = ({
   const timeTextScale = Math.min(textZoom, TIME_TEXT_ZOOM_CAP) / textZoom;
   const timeTextSize = (rem: number) =>
     timeTextScale < 1 ? { fontSize: `${rem * timeTextScale}rem` } : undefined;
+  const isHudProtected =
+    isVoiceBuild && (!!hudLockedBookKey || (!!bottomBarTab && !!hoveredBookKey));
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (effectiveVisible) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (active && containerRef.current?.contains(active)) {
+      active.blur();
+    }
+  }, [effectiveVisible]);
 
   return (
     <div
+      ref={containerRef}
       role='status'
       aria-label={`${_('Reading aloud')}: ${book?.title ?? ''}`}
+      inert={!effectiveVisible}
       className={clsx(
         // The Paragraph Mode overlay covers the window, sidebar included, and
         // centers its paragraph and bar there (#4474); center the card on the
         // window too, not on the book cell a pinned sidebar pushes aside.
         viewSettings?.paragraphMode?.enabled ? 'fixed' : 'absolute in-data-under-toolbar:z-0',
-        'z-40 inset-x-4 sm:inset-x-0 sm:mx-auto sm:w-full sm:max-w-md',
+        'z-40 inset-x-4 sm:inset-x-0 sm:mx-auto sm:w-full',
+        isVoiceBuild ? 'sm:max-w-[400px]' : 'sm:max-w-md',
         'transition-[bottom,opacity] duration-300',
-        visible ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0',
+        effectiveVisible ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0',
       )}
       style={{
         bottom: `${bottomOffset}px`,
@@ -345,15 +391,22 @@ const TTSMiniPlayer = ({
             }
           : {}),
       }}
-      onMouseEnter={() => !appService?.isMobile && setHoveredBookKey('')}
+      onMouseEnter={() => !appService?.isMobile && !isHudProtected && setHoveredBookKey('')}
       // Pointer events, not mouse events, for the auto-hide hold: a touch tap's
       // compatibility mouseenter has no mouseleave after it, while a touch
       // pointer leaves when the finger lifts.
       onPointerEnter={() => !appService?.isMobile && onPointerHoverChange?.(true)}
       onPointerLeave={() => !appService?.isMobile && onPointerHoverChange?.(false)}
-      onTouchStart={() => !appService?.isMobile && setHoveredBookKey('')}
+      onTouchStart={() => !appService?.isMobile && !isHudProtected && setHoveredBookKey('')}
     >
-      <div className='not-eink:bg-base-300 eink-bordered relative overflow-hidden rounded-2xl shadow-lg'>
+      <div
+        className={clsx(
+          'eink-bordered relative overflow-hidden rounded-2xl',
+          isVoiceBuild
+            ? 'not-eink:bg-base-100/95 not-eink:backdrop-blur-md not-eink:border-base-content/10 not-eink:border shadow-xl'
+            : 'not-eink:bg-base-300 shadow-lg',
+        )}
+      >
         {hasTimeline && (
           // E-ink has no legible grey tints: delineate the track with a crisp
           // 1px hairline, drop the buffer fill, and paint progress solid.
@@ -540,13 +593,13 @@ const TTSMiniPlayer = ({
           // mistaken for each other on a phone (#5310). The row is dir=ltr
           // because the progress line it annotates fills physically
           // left-to-right.
-          // In Voice builds, a slim top voice-pill bar (h-8) stacks cleanly
+          // In Voice builds, a slim top voice-pill bar (h-7) stacks cleanly
           // above this untouched 56px transport row so play stays dead center.
           <>
             {showVoiceSwitcher && voiceDisplay && (
               <div
                 data-testid='tts-mini-voice-bar'
-                className='border-base-content/10 flex h-8 w-full min-w-0 items-center justify-between gap-1.5 border-b px-2.5'
+                className='border-base-content/10 flex h-7 w-full min-w-0 items-center justify-between gap-1.5 border-b px-2.5'
               >
                 <button
                   type='button'
@@ -558,7 +611,7 @@ const TTSMiniPlayer = ({
                   onClick={handleOpenVoices}
                   className={clsx(
                     'eink-bordered text-base-content/85 hover:text-base-content hover:bg-base-200/70',
-                    'flex h-6 max-w-full min-w-0 flex-1 items-center justify-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors',
+                    'flex h-5 max-w-full min-w-0 flex-1 items-center justify-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors',
                     'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
                   )}
                 >
@@ -580,7 +633,7 @@ const TTSMiniPlayer = ({
                   aria-label={_('Speed')}
                   title={_('Voice Control Dashboard')}
                   onClick={onExpand}
-                  className='eink-bordered text-base-content/80 hover:text-base-content hover:bg-base-200/70 flex h-6 shrink-0 items-center rounded-full px-2 text-xs font-semibold tabular-nums transition-colors'
+                  className='eink-bordered text-base-content/80 hover:text-base-content hover:bg-base-200/70 flex h-5 shrink-0 items-center rounded-full px-2 text-xs font-semibold tabular-nums transition-colors'
                 >
                   {formatRate(viewSettings?.ttsRate ?? 1.0)}
                 </button>
@@ -590,15 +643,18 @@ const TTSMiniPlayer = ({
                   aria-label={_('Stop reading aloud')}
                   title={_('Stop reading aloud')}
                   onClick={onStop}
-                  className='text-base-content/70 hover:text-base-content hover:bg-base-200/70 flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors'
+                  className='text-base-content/70 hover:text-base-content hover:bg-base-200/70 flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition-colors'
                 >
-                  <MdClose className='h-4 w-4' aria-hidden='true' />
+                  <MdClose className='h-3.5 w-3.5' aria-hidden='true' />
                 </button>
               </div>
             )}
             <div
               dir='ltr'
-              className='text-base-content flex h-14 items-center justify-between px-3'
+              className={clsx(
+                'text-base-content flex h-14 items-center justify-between px-3',
+                showVoiceSwitcher && 'py-1.5',
+              )}
             >
               {/* In Readest Voice builds (showVoiceSwitcher), keep the far-left
                 slot dedicated to opening the Voice Control Dashboard so users

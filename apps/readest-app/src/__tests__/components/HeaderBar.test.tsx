@@ -53,12 +53,14 @@ vi.mock('@/store/sidebarStore', () => ({
 const setHoveredBookKey = vi.hoisted(() => vi.fn());
 let enableAnnotationQuickActions = false;
 let showInstantDrawButton = true;
+let bottomBarTab = '';
 let view: ReturnType<typeof createHoverView> | null = null;
 vi.mock('@/store/readerStore', () => ({
   useReaderStore: storeHook(() => ({
     viewStates: {},
     bookKeys: ['book-1'],
     hoveredBookKey: 'book-1',
+    bottomBarTab,
     getView: () => view,
     getViewSettings: () => ({ enableAnnotationQuickActions, showInstantDrawButton }),
     setHoveredBookKey,
@@ -103,7 +105,9 @@ vi.mock('@/app/reader/components/ViewMenu', () => ({ default: () => null }));
 vi.mock('@/app/reader/components/SyncInfoDialog', () => ({ default: () => null }));
 vi.mock('@/components/WindowButtons', () => ({ default: () => null }));
 vi.mock('@/components/Dropdown', () => ({
-  default: ({ label }: { label: string }) => <div data-dropdown={label} />,
+  default: ({ label, onToggle }: { label: string; onToggle?: (isOpen: boolean) => void }) => (
+    <div data-dropdown={label} onClick={() => onToggle?.(false)} />
+  ),
 }));
 vi.mock('@/components/ModalPortal', () => ({ default: () => null }));
 
@@ -136,11 +140,14 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  delete window.__READEST_VOICE_APP_LOCAL;
   useEnvMock.mockReset();
   setHoveredBookKey.mockReset();
   currentBookData = null;
   isIPhoneDuo = false;
   enableAnnotationQuickActions = false;
+  bottomBarTab = '';
   showInstantDrawButton = true;
   view = null;
 });
@@ -355,5 +362,100 @@ describe('HeaderBar focus reveal (#6940)', () => {
     });
     focusHeaderButton();
     expect(setHoveredBookKey).not.toHaveBeenCalledWith('book-1');
+  });
+});
+
+describe('HeaderBar Readest Voice frosted surface', () => {
+  it('applies frosted surface in Voice mode while keeping macOS traffic-light clearance and leaving standard builds untouched', () => {
+    useEnvMock.mockReturnValue({
+      envConfig: {},
+      appService: { isMobile: false, hasTrafficLight: true },
+    });
+    setViewport(1440, 900);
+
+    // Non-Voice build keeps solid bg-base-100
+    const standard = render(
+      <HeaderBar
+        bookKey='book-1'
+        bookTitle='Book'
+        isTopLeft={true}
+        isHoveredAnim={false}
+        gridInsets={insets}
+        screenInsets={insets}
+        onCloseBook={vi.fn()}
+        onGoToLibrary={vi.fn()}
+      />,
+    );
+    const standardBar = standard.container.querySelector('.header-bar') as HTMLElement;
+    expect(standardBar.className).toContain('bg-base-100');
+    expect(standardBar.className).not.toContain('backdrop-blur-md');
+    expect(standardBar.className).toContain('pl-20');
+
+    cleanup();
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+
+    const voice = render(
+      <HeaderBar
+        bookKey='book-1'
+        bookTitle='Book'
+        isTopLeft={true}
+        isHoveredAnim={false}
+        gridInsets={insets}
+        screenInsets={insets}
+        onCloseBook={vi.fn()}
+        onGoToLibrary={vi.fn()}
+      />,
+    );
+    const voiceBar = voice.container.querySelector('.header-bar') as HTMLElement;
+    expect(voiceBar.className).toContain('not-eink:bg-base-100/95');
+    expect(voiceBar.className).toContain('not-eink:backdrop-blur-md');
+    expect(voiceBar.className).toContain('border-b');
+    expect(voiceBar.className).toContain('border-base-content/10');
+    expect(voiceBar.className).toContain('pl-20');
+  });
+
+  it('keeps the outer desktop wrapper free of backdrop-blur-md so it does not trap .header-bar behind slideRef', () => {
+    useEnvMock.mockReturnValue({
+      envConfig: {},
+      appService: { isMobile: false, hasTrafficLight: true },
+    });
+    setViewport(1440, 900);
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+
+    const { container } = render(
+      <HeaderBar
+        bookKey='book-1'
+        bookTitle='Book'
+        isTopLeft={true}
+        isHoveredAnim={false}
+        gridInsets={insets}
+        screenInsets={insets}
+        onCloseBook={vi.fn()}
+        onGoToLibrary={vi.fn()}
+      />,
+    );
+
+    const outerWrapper = container.firstElementChild as HTMLElement;
+    const headerBar = container.querySelector('.header-bar') as HTMLElement;
+    expect(outerWrapper.className).toContain('absolute');
+    expect(outerWrapper.className).toContain('bg-base-100');
+    expect(outerWrapper.className).not.toContain('backdrop-blur');
+    expect(outerWrapper.className).not.toContain('bg-base-100/95');
+    expect(headerBar.className).toContain('not-eink:backdrop-blur-md');
+    expect(headerBar.className).toContain('not-eink:bg-base-100/95');
+    expect(headerBar.className).toContain('z-10');
+  });
+
+  it('Round 4 P3: non-Voice HeaderBar dropdown close clears hoveredBookKey even when bottomBarTab is non-empty', () => {
+    useEnvMock.mockReturnValue({ envConfig: {}, appService: { isMobile: false } });
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'false');
+    bottomBarTab = 'font';
+    setViewport(1200, 900);
+
+    const { container } = renderHeader();
+    const dropdown = container.querySelector('[data-dropdown]') as HTMLElement;
+    expect(dropdown).toBeTruthy();
+    fireEvent.click(dropdown);
+    expect(setHoveredBookKey).toHaveBeenCalledWith('');
   });
 });

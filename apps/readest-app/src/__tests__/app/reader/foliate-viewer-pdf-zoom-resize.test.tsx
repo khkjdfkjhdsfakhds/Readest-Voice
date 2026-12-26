@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import FoliateViewer from '@/app/reader/components/FoliateViewer';
 import { useFoliateEvents } from '@/app/reader/hooks/useFoliateEvents';
+import { eventDispatcher } from '@/utils/event';
 
 const { readerState, bookDataState, themeState, rendererState } = vi.hoisted(() => {
   const rendererState = {
@@ -304,4 +305,52 @@ it.each([
   );
   const calls = rendererState.toggleAttribute.mock.calls;
   expect(calls.findLast(([name]) => name === 'free-scroll')?.[1]).toBe(on);
+});
+
+it('P2-2: in Voice builds, stopping Read Aloud preserves free-scroll until next user scroll/turn so Fit Page does not jump', async () => {
+  window.__READEST_VOICE_APP_LOCAL = true;
+  try {
+    readerState.ttsEnabled = true;
+    const baseProps = {
+      bookKey: 'pdf-book',
+      bookDoc: { metadata: {}, rendition: { layout: 'pre-paginated' } },
+      config: { zoomBox: { width: 1000, height: 700 } },
+      gridInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+      contentInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+    } as unknown as ComponentProps<typeof FoliateViewer>;
+    const { rerender } = render(<FoliateViewer {...baseProps} />);
+    await waitFor(() => expect(vi.mocked(useFoliateEvents).mock.calls.some(([v]) => v)).toBe(true));
+    await waitFor(() =>
+      expect(rendererState.toggleAttribute).toHaveBeenCalledWith('free-scroll', true),
+    );
+
+    rendererState.toggleAttribute.mockClear();
+    readerState.ttsEnabled = false;
+    rerender(<FoliateViewer {...baseProps} />);
+
+    // Turning off TTS alone MUST NOT synchronously remove free-scroll (which triggers #restOnScrollPage snap-jump).
+    expect(
+      rendererState.toggleAttribute.mock.calls.some(
+        ([name, val]) => name === 'free-scroll' && val === false,
+      ),
+    ).toBe(false);
+
+    // Other pane's iframe click MUST NOT release pdf-book's free-scroll hold
+    window.dispatchEvent(new WheelEvent('wheel', { deltaY: 20 }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      rendererState.toggleAttribute.mock.calls.some(
+        ([name, val]) => name === 'free-scroll' && val === false,
+      ),
+    ).toBe(false);
+
+    // Matching book's user turn/scroll event cleanly releases free-scroll
+    window.dispatchEvent(new CustomEvent('fake-noop'));
+    eventDispatcher.dispatchSync('iframe-single-click', { bookKey: 'pdf-book', clientX: 500 });
+    await waitFor(() =>
+      expect(rendererState.toggleAttribute).toHaveBeenCalledWith('free-scroll', false),
+    );
+  } finally {
+    delete window.__READEST_VOICE_APP_LOCAL;
+  }
 });

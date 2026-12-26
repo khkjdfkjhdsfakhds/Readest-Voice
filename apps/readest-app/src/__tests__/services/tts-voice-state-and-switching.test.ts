@@ -799,4 +799,905 @@ describe('Three-state voice model (selectedVoice / pendingVoice / audibleVoice) 
       0,
     );
   });
+
+  it('P2-3: discards late async section-A narration init after a newer jump to section B has already completed', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    let resolveNarrationA!: (val: string) => void;
+    const doc0 = parseDoc('<p id="p0">第零章起点。</p>', 'zh-CN');
+    const doc1 = parseDoc('<p id="p1">第一章旧旁白。</p>', 'zh-CN');
+    const doc2 = parseDoc('<p id="p2">第二章新句子。</p>', 'zh-CN');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const view = {
+      book: {
+        sections: [
+          {
+            id: 'sec-0',
+            mediaOverlay: { href: 'OEBPS/ch0.smil' },
+            createDocument: vi.fn(async () => doc0),
+          },
+          {
+            id: 'sec-1',
+            mediaOverlay: { href: 'OEBPS/ch1.smil' },
+            createDocument: vi.fn(async () => doc1),
+          },
+          {
+            id: 'sec-2',
+            mediaOverlay: { href: 'OEBPS/ch2.smil' },
+            createDocument: vi.fn(async () => doc2),
+          },
+        ],
+        getSize: vi.fn(() => 1024),
+        resolveHref: vi.fn((href: string) => href),
+        loadBlob: vi.fn(async () => new Blob([new Uint8Array(64)], { type: 'audio/mpeg' })),
+        loadText: vi.fn((href: string) => {
+          if (href === 'OEBPS/ch0.smil') {
+            return Promise.resolve(
+              '<smil xmlns="http://www.w3.org/ns/SMIL"><body><par id="par0"><text src="#p0"/><audio src="audio0.mp3" clipBegin="0s" clipEnd="2s"/></par></body></smil>',
+            );
+          }
+          if (href === 'OEBPS/ch2.smil') {
+            return Promise.resolve(
+              '<smil xmlns="http://www.w3.org/ns/SMIL"><body><par id="par2"><text src="#p2"/><audio src="audio2.mp3" clipBegin="0s" clipEnd="2s"/></par></body></smil>',
+            );
+          }
+          return new Promise<string>((resolve) => {
+            resolveNarrationA = resolve;
+          });
+        }),
+      },
+      renderer: {
+        getContents: () => [
+          { doc: doc0, index: 0, overlayer: { add: vi.fn(), remove: vi.fn() } },
+          { doc: doc1, index: 1, overlayer: { add: vi.fn(), remove: vi.fn() } },
+          { doc: doc2, index: 2, overlayer: { add: vi.fn(), remove: vi.fn() } },
+        ],
+        primaryIndex: 0,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.useNarration = true;
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+
+    // Jump to narrated section 1 (suspends awaiting ch1 SMIL load)
+    const r1 = doc1.createRange();
+    r1.selectNodeContents(doc1.getElementById('p1')!.firstChild!);
+    const jumpA = controller.jumpToRange(r1, 1, false);
+    await flush(5);
+
+    // Rapidly jump to narrated section 2, which settles immediately
+    const r2 = doc2.createRange();
+    r2.selectNodeContents(doc2.getElementById('p2')!.firstChild!);
+    const jumpBStatus = await controller.jumpToRange(r2, 2, false);
+    expect(jumpBStatus).toBe('ok');
+    const viewTtsAfterB = view.tts;
+
+    // Now resolve late section-1 narration load -> MUST NOT overwrite section 2!
+    resolveNarrationA(
+      '<smil xmlns="http://www.w3.org/ns/SMIL"><body><par id="par1"><text src="#p1"/><audio src="audio1.mp3" clipBegin="0s" clipEnd="2s"/></par></body></smil>',
+    );
+    const jumpAStatus = await jumpA;
+    await flush();
+
+    expect(jumpAStatus).toBe('cancelled');
+    expect(view.tts).toBe(viewTtsAfterB);
+    expect(view.tts?.doc).toBe(doc2);
+  });
+
+  it('Round 3 P0: transitioning from narration to a local-only voice never leaks selection text to web-speech when section rebuild throws', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    let failNextCreateDoc = false;
+    const doc0 = parseDoc('<p id="p0">第零章旁白。</p><p id="p1">第二句。</p>', 'zh-CN');
+    const view = {
+      book: {
+        sections: [
+          {
+            id: 'sec-0',
+            mediaOverlay: { href: 'OEBPS/ch0.smil' },
+            createDocument: vi.fn(async () => {
+              if (failNextCreateDoc) throw new Error('chapter reload failed');
+              return doc0;
+            }),
+          },
+        ],
+        getSize: vi.fn(() => 1024),
+        resolveHref: vi.fn((href: string) => href),
+        loadBlob: vi.fn(async () => new Blob([new Uint8Array(64)], { type: 'audio/mpeg' })),
+        loadText: vi.fn(() =>
+          Promise.resolve(
+            '<smil xmlns="http://www.w3.org/ns/SMIL"><body><par id="par0"><text src="#p0"/><audio src="audio0.mp3" clipBegin="0s" clipEnd="2s"/></par></body></smil>',
+          ),
+        ),
+      },
+      renderer: {
+        getContents: () => [],
+        primaryIndex: 0,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.useNarration = true;
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+
+    const webSpeakSpy = vi.spyOn(controller.ttsWebClient, 'speak');
+    edgeSynthesizeMock.mockClear();
+    failNextCreateDoc = true;
+
+    const switchPromise = controller.switchVoice('local-voxcpm2:sweet', 'zh-CN', { resume: true });
+    const selRange = doc0.createRange();
+    selRange.selectNodeContents(doc0.getElementById('p1')!.firstChild!);
+    const jumpStatus = await controller.jumpToRange(selRange, 0, true);
+    await switchPromise;
+
+    expect(jumpStatus).toBe('init-failed');
+    expect(webSpeakSpy).not.toHaveBeenCalled();
+    expect(edgeSynthesizeMock).not.toHaveBeenCalled();
+    expect(controller.isLocalOnlyLocked).toBe(true);
+  });
+
+  it('Round 3 P1-2: stopping or re-jumping while handover stop(true) is pending prevents stale selection speak from reviving playback', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const doc0 = parseDoc('<p id="p0">第一句。</p><p id="p1">第二句。</p>', 'zh-CN');
+    const view = {
+      book: {
+        sections: [{ id: 'sec-0', createDocument: vi.fn(async () => doc0) }],
+      },
+      renderer: {
+        getContents: () => [{ doc: doc0, index: 0, overlayer: { add: vi.fn(), remove: vi.fn() } }],
+        primaryIndex: 0,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+    const controller = new TTSController(null, view, true);
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+
+    let resolveHandover!: () => void;
+    const origStop = controller.stop.bind(controller);
+    const speakSpy = vi.spyOn(controller.ttsCustomClient, 'speak');
+    vi.spyOn(controller, 'stop').mockImplementationOnce(
+      (handover = false) =>
+        new Promise<void>((resolve) => {
+          resolveHandover = () => {
+            void origStop(handover).then(resolve);
+          };
+        }),
+    );
+
+    const r1 = doc0.createRange();
+    r1.selectNodeContents(doc0.getElementById('p0')!.firstChild!);
+    const jumpPromise = controller.jumpToRange(r1, 0, true);
+    await flush(5);
+    expect(resolveHandover).toBeTypeOf('function');
+
+    // User stops while #speak awaits stop(true)
+    await controller.stop(false);
+    resolveHandover();
+    await jumpPromise;
+    await flush(5);
+
+    expect(speakSpy).not.toHaveBeenCalled();
+    expect(controller.state).toBe('stopped');
+  });
+
+  it('Round 3 P3-1 / Round 4 P2-1: TTSController.shutdown() aborts pending WebSpeechClient init listener and keeps initialized=false', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+    const { WebSpeechClient: RealWebSpeechClient } = await vi.importActual<
+      typeof import('@/services/tts/WebSpeechClient')
+    >('@/services/tts/WebSpeechClient');
+    const mockSynth = {
+      getVoices: vi.fn(() => []),
+      onvoiceschanged: null as (() => void) | null,
+      cancel: vi.fn(),
+      speak: vi.fn(),
+      pause: vi.fn(),
+      resume: vi.fn(),
+    };
+    const origSynth = window.speechSynthesis;
+    Object.defineProperty(window, 'speechSynthesis', { value: mockSynth, configurable: true });
+    try {
+      const view = {
+        book: { sections: [{ id: 'sec-0', createDocument: vi.fn() }] },
+        renderer: { getContents: () => [], primaryIndex: 0 },
+        language: { isCJK: true, canonical: 'zh-CN' },
+        getCFI: vi.fn(() => 'cfi'),
+        resolveCFI: vi.fn(() => ({ anchor: () => null })),
+        tts: null,
+      } as unknown as FoliateView;
+      const controller = new TTSController(null, view, true);
+      controller.ttsWebClient = new RealWebSpeechClient(controller);
+      const initPromise = controller.ttsWebClient.init();
+      expect(mockSynth.onvoiceschanged).toBeTypeOf('function');
+      expect(controller.ttsWebClient.initialized).toBe(false);
+      expect(controller.ttsWebClient.hasPendingInit).toBe(true);
+
+      await controller.shutdown();
+      const ready = await initPromise;
+      expect(ready).toBe(false);
+      expect(controller.ttsWebClient.initialized).toBe(false);
+      expect(controller.ttsWebClient.hasPendingInit).toBe(false);
+      expect(mockSynth.onvoiceschanged).toBeNull();
+    } finally {
+      Object.defineProperty(window, 'speechSynthesis', { value: origSynth, configurable: true });
+    }
+  });
+
+  it('Round 4 P1: jumpToRange cancels queued #loadInTurn forward() so the queued step cannot advance past the selection', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const doc0 = parseDoc('<p id="p0">第零章。</p>', 'zh-CN');
+    const doc1 = parseDoc('<p id="p1">第一章。</p>', 'zh-CN');
+    const doc2 = parseDoc('<p id="p2">第二章。</p>', 'zh-CN');
+    const doc3 = parseDoc('<p id="p3">第三章。</p>', 'zh-CN');
+
+    let resolveSlowSec1!: (doc: Document) => void;
+    let currentIndex = 0;
+    const sec3Spy = vi.fn(async () => doc3);
+
+    const view = {
+      book: {
+        sections: [
+          { id: 'sec-0', createDocument: vi.fn(async () => doc0) },
+          {
+            id: 'sec-1',
+            createDocument: vi.fn(
+              () =>
+                new Promise<Document>((resolve) => {
+                  resolveSlowSec1 = resolve;
+                }),
+            ),
+          },
+          { id: 'sec-2', createDocument: vi.fn(async () => doc2) },
+          { id: 'sec-3', createDocument: sec3Spy },
+        ],
+      },
+      renderer: {
+        getContents: () => [
+          {
+            doc: [doc0, doc1, doc2, doc3][currentIndex],
+            index: currentIndex,
+            overlayer: { add: vi.fn(), remove: vi.fn() },
+          },
+        ],
+        primaryIndex: 0,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+
+    // Consume section 0 and enqueue two forward() calls behind slow section 1
+    view.tts?.start();
+    view.tts?.next();
+    const firstForward = controller.forward(false, false);
+    await flush(5);
+    const secondForward = controller.forward(false, false);
+    await flush(5);
+    expect(resolveSlowSec1).toBeTypeOf('function');
+
+    // User jumps to section 2 before section 1 resolves
+    currentIndex = 2;
+    const selRange = doc2.createRange();
+    selRange.selectNodeContents(doc2.getElementById('p2')!.firstChild!);
+    await controller.jumpToRange(selRange, 2, false);
+    expect(view.tts?.doc).toBe(doc2);
+    expect(controller.getSectionIndex()).toBe(2);
+
+    // Release slow section 1 load; queued secondForward must also be cancelled
+    resolveSlowSec1(doc1);
+    await Promise.all([firstForward, secondForward]);
+    await flush(10);
+
+    expect(controller.getSectionIndex()).toBe(2);
+    expect(view.tts?.doc).toBe(doc2);
+    expect(sec3Spy).not.toHaveBeenCalled();
+    await controller.shutdown();
+  });
+
+  it('Round 3 P2-2: late same-section async load without jumpSeq cannot overwrite newer jumpToRange view.tts', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const doc0 = parseDoc('<p id="p0">第零章。</p>', 'zh-CN');
+    const docStale1 = parseDoc('<p id="p1-stale">旧章节文本。</p>', 'zh-CN');
+    const docFresh1 = parseDoc('<p id="p1-fresh">新选区文本。</p>', 'zh-CN');
+
+    let resolveSlowSec1!: (doc: Document) => void;
+    let sec1Calls = 0;
+    let currentIndex = 0;
+
+    const view = {
+      book: {
+        sections: [
+          { id: 'sec-0', createDocument: vi.fn(async () => doc0) },
+          {
+            id: 'sec-1',
+            createDocument: vi.fn(() => {
+              sec1Calls++;
+              if (sec1Calls === 1) {
+                return new Promise<Document>((resolve) => {
+                  resolveSlowSec1 = resolve;
+                });
+              }
+              return Promise.resolve(docFresh1);
+            }),
+          },
+        ],
+      },
+      renderer: {
+        getContents: () => [
+          {
+            doc: currentIndex === 0 ? doc0 : docFresh1,
+            index: currentIndex,
+            overlayer: { add: vi.fn(), remove: vi.fn() },
+          },
+        ],
+        primaryIndex: 0,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+
+    // Consume the only sentence in section 0 so forward() crosses into section 1 and awaits createDocument(1)
+    view.tts?.start();
+    view.tts?.next();
+    const forwardPromise = controller.forward(false, false);
+    await flush(5);
+    expect(resolveSlowSec1).toBeTypeOf('function');
+
+    // Before slow section-1 load settles, jumpToRange targets the SAME section 1 with fresh rendered doc
+    currentIndex = 1;
+    const freshRange = docFresh1.createRange();
+    freshRange.selectNodeContents(docFresh1.getElementById('p1-fresh')!.firstChild!);
+    await controller.jumpToRange(freshRange, 1, false);
+    expect(view.tts?.doc).toBe(docFresh1);
+
+    // Late stale section-1 load finally resolves; must be ignored and never overwrite view.tts
+    resolveSlowSec1(docStale1);
+    await forwardPromise;
+    await flush(5);
+
+    expect(view.tts?.doc).toBe(docFresh1);
+    await controller.shutdown();
+  });
+
+  it('Round 5 P1: stale adjacent-chunk goTo resolving after jumpToRange cannot reload old chunk section', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const doc0Chunk = parseDoc('<p id="p0">第一块。</p><p data-foliate-chunk="1"></p>', 'zh-CN');
+    const doc1 = parseDoc('<p id="p1">新选区章节。</p>', 'zh-CN');
+
+    let resolveGoTo!: () => void;
+    let currentIndex = 0;
+    const sec0CreateSpy = vi.fn(async () => doc0Chunk);
+
+    const view = {
+      book: {
+        sections: [
+          { id: 'sec-0', createDocument: sec0CreateSpy },
+          { id: 'sec-1', createDocument: vi.fn(async () => doc1) },
+        ],
+      },
+      renderer: {
+        getContents: () => [
+          {
+            doc: currentIndex === 0 ? doc0Chunk : doc1,
+            index: currentIndex,
+            overlayer: { add: vi.fn(), remove: vi.fn() },
+          },
+        ],
+        primaryIndex: 0,
+        goTo: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              resolveGoTo = resolve;
+            }),
+        ),
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+
+    // Consume chunk 0 so forward() enters #initTTSForAdjacentChunk(1) and awaits renderer.goTo()
+    view.tts?.start();
+    view.tts?.next();
+    sec0CreateSpy.mockClear();
+    const forwardPromise = controller.forward(false, false);
+    await flush(5);
+    expect(resolveGoTo).toBeTypeOf('function');
+
+    // Jump to section 1 while adjacent-chunk goTo is still suspended
+    currentIndex = 1;
+    const selRange = doc1.createRange();
+    selRange.selectNodeContents(doc1.getElementById('p1')!.firstChild!);
+    await controller.jumpToRange(selRange, 1, false);
+    expect(controller.getSectionIndex()).toBe(1);
+    expect(view.tts?.doc).toBe(doc1);
+
+    // Late adjacent-chunk goTo resolves; must bail out and leave section 1 untouched
+    resolveGoTo();
+    await forwardPromise;
+    await flush(10);
+
+    expect(controller.getSectionIndex()).toBe(1);
+    expect(view.tts?.doc).toBe(doc1);
+    expect(sec0CreateSpy).not.toHaveBeenCalled();
+    await controller.shutdown();
+  });
+
+  it('Round 6 P1: jumpToRange during backward narration seek prevents old #seekBy fallback from reopening stale section', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const doc0 = parseDoc('<p id="p0">第零章旁白。</p>', 'zh-CN');
+    const doc1 = parseDoc('<p id="p1">第一章旁白。</p>', 'zh-CN');
+    const doc2 = parseDoc('<p id="p2">第二章新位置。</p>', 'zh-CN');
+
+    let resolveSlowSec0!: (doc: Document) => void;
+    let sec0Calls = 0;
+    const sec1Spy = vi.fn(async () => doc1);
+
+    const view = {
+      book: {
+        sections: [
+          {
+            id: 'sec-0',
+            mediaOverlay: {},
+            createDocument: vi.fn(() => {
+              sec0Calls++;
+              if (sec0Calls === 1) {
+                return new Promise<Document>((resolve) => {
+                  resolveSlowSec0 = resolve;
+                });
+              }
+              return Promise.resolve(doc0);
+            }),
+          },
+          { id: 'sec-1', mediaOverlay: {}, createDocument: sec1Spy },
+          { id: 'sec-2', createDocument: vi.fn(async () => doc2) },
+        ],
+        getSize: vi.fn(() => 1024),
+        resolveHref: vi.fn((href: string) => href),
+        loadBlob: vi.fn(async () => new Blob([new Uint8Array(64)], { type: 'audio/mpeg' })),
+        loadText: vi.fn((_href: string) =>
+          Promise.resolve(
+            '<smil xmlns="http://www.w3.org/ns/SMIL"><body><par id="par0"><text src="#p1"/><audio src="audio1.mp3" clipBegin="0s" clipEnd="2s"/></par></body></smil>',
+          ),
+        ),
+      },
+      renderer: {
+        getContents: () => [{ doc: doc2, index: 2, overlayer: { add: vi.fn(), remove: vi.fn() } }],
+        primaryIndex: 1,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.useNarration = true;
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(1);
+
+    sec1Spy.mockClear();
+    const seekPromise = controller.backward(true);
+    await flush(5);
+    expect(resolveSlowSec0).toBeTypeOf('function');
+
+    // User switches to local voice and jumps to section 2 while backward narration seek waits on section 0
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+    const r2 = doc2.createRange();
+    r2.selectNodeContents(doc2.getElementById('p2')!.firstChild!);
+    await controller.jumpToRange(r2, 2, false);
+    expect(controller.getSectionIndex()).toBe(2);
+    expect(view.tts?.doc).toBe(doc2);
+
+    resolveSlowSec0(doc0);
+    await seekPromise;
+    await flush(10);
+
+    expect(controller.getSectionIndex()).toBe(2);
+    expect(view.tts?.doc).toBe(doc2);
+    expect(sec1Spy).not.toHaveBeenCalled();
+    await controller.shutdown();
+  });
+
+  it('Round 6 P2-1: switching voice while PDF #stepPage is loading still speaks the arriving page with the new voice', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    const speechUrls: string[] = [];
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const url = String(rawUrl);
+      const catalog = voiceCatalogResponse(url);
+      if (catalog) return Promise.resolve(catalog);
+      if (url.includes('/audio/speech')) speechUrls.push(url);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const doc0 = parseDoc(
+      '<div class="textLayer"><p id="p0">第一页。</p><div class="endOfContent"></div></div>',
+      'zh-CN',
+    );
+    const doc1 = parseDoc(
+      '<div class="textLayer"><p id="p1">第二页。</p><div class="endOfContent"></div></div>',
+      'zh-CN',
+    );
+    let resolvePage1!: (doc: Document) => void;
+
+    const view = {
+      book: {
+        rendition: { layout: 'pre-paginated' },
+        sections: [
+          { id: 'p0', createDocument: vi.fn(async () => doc0) },
+          {
+            id: 'p1',
+            createDocument: vi.fn(
+              () =>
+                new Promise<Document>((resolve) => {
+                  resolvePage1 = resolve;
+                }),
+            ),
+          },
+        ],
+      },
+      renderer: {
+        getContents: () => [{ doc: doc0, index: 0, overlayer: { add: vi.fn(), remove: vi.fn() } }],
+        primaryIndex: 0,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+    controller.state = 'playing';
+
+    // Step to PDF page 1 while page 1 is slow to load (#loadingPage = true)
+    const stepPromise = controller.forward(false, false);
+    await flush(5);
+    expect(resolvePage1).toBeTypeOf('function');
+
+    // Switch voice mid-load while playing: start() sees #loadingPage and arms 'playing'
+    const switched = await controller.switchVoice('local-voxcpm2:sweet', 'zh-CN', { resume: true });
+    expect(switched).toBe(true);
+    expect(controller.state).toBe('playing');
+
+    // Page 1 finally arrives: #stepPage must speak it immediately on the new voice (voxcpm2)
+    resolvePage1(doc1);
+    await stepPromise;
+    await flush(25);
+
+    expect(controller.getSectionIndex()).toBe(1);
+    expect(speechUrls.some((u) => u.includes('/engines/voxcpm2/v1/audio/speech'))).toBe(true);
+    expect(speechUrls.some((u) => u.includes('/engines/qwen3/v1/audio/speech'))).toBe(false);
+    await controller.shutdown();
+  });
+
+  it('Round 6 P2-2: jumpToRange rebuilds #tts when same sectionIndex renders a new chunk document', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    const speechBodies: string[] = [];
+    fetchMock.mockImplementation((rawUrl: string, init?: RequestInit) => {
+      const url = String(rawUrl);
+      const catalog = voiceCatalogResponse(url);
+      if (catalog) return Promise.resolve(catalog);
+      if (url.includes('/audio/speech') && init?.body) {
+        try {
+          const parsed = JSON.parse(String(init.body)) as { input?: string };
+          if (parsed.input) speechBodies.push(parsed.input);
+        } catch {}
+      }
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const chunk0 = parseDoc('<p id="c0">第一块旧内容。</p>', 'zh-CN');
+    const chunk1 = parseDoc('<p id="c1">第二块新位置。</p>', 'zh-CN');
+    let liveDoc = chunk0;
+
+    const view = {
+      book: {
+        sections: [{ id: 'sec-0', createDocument: vi.fn(async () => liveDoc) }],
+      },
+      renderer: {
+        getContents: () => [
+          { doc: liveDoc, index: 0, overlayer: { add: vi.fn(), remove: vi.fn() } },
+        ],
+        primaryIndex: 0,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+    expect(view.tts?.doc).toBe(chunk0);
+
+    // User pages inside same huge section 0 to chunk 1, then triggers jumpToRange on chunk 1
+    liveDoc = chunk1;
+    const rangeChunk1 = chunk1.createRange();
+    rangeChunk1.selectNodeContents(chunk1.getElementById('c1')!.firstChild!);
+    const status = await controller.jumpToRange(rangeChunk1, 0, true);
+    expect(status).toBe('ok');
+    await flush(25);
+
+    expect(view.tts?.doc).toBe(chunk1);
+    expect(speechBodies.some((text) => text.includes('第二块新位置'))).toBe(true);
+    await controller.shutdown();
+  });
+
+  it('Round 7 P2-1: jumpToRange clears pending #loadingPage so a subsequent switchVoice starts immediately instead of waiting on abandoned page load', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    const speechUrls: string[] = [];
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const url = String(rawUrl);
+      const catalog = voiceCatalogResponse(url);
+      if (catalog) return Promise.resolve(catalog);
+      if (url.includes('/audio/speech')) speechUrls.push(url);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const doc0 = parseDoc(
+      '<div class="textLayer"><p id="p0">第一页。</p><div class="endOfContent"></div></div>',
+      'zh-CN',
+    );
+    const doc1 = parseDoc(
+      '<div class="textLayer"><p id="p1">第二页。</p><div class="endOfContent"></div></div>',
+      'zh-CN',
+    );
+    const doc2 = parseDoc(
+      '<div class="textLayer"><p id="p2">第三页选区。</p><div class="endOfContent"></div></div>',
+      'zh-CN',
+    );
+    let resolvePage1!: (doc: Document) => void;
+
+    const view = {
+      book: {
+        rendition: { layout: 'pre-paginated' },
+        sections: [
+          { id: 'p0', createDocument: vi.fn(async () => doc0) },
+          {
+            id: 'p1',
+            createDocument: vi.fn(
+              () =>
+                new Promise<Document>((resolve) => {
+                  resolvePage1 = resolve;
+                }),
+            ),
+          },
+          { id: 'p2', createDocument: vi.fn(async () => doc2) },
+        ],
+      },
+      renderer: {
+        getContents: () => [{ doc: doc2, index: 2, overlayer: { add: vi.fn(), remove: vi.fn() } }],
+        primaryIndex: 0,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+    controller.state = 'playing';
+
+    // Start slow PDF step into page 1 (#loadingPage = true)
+    const stepPromise = controller.forward(false, false);
+    await flush(5);
+    expect(resolvePage1).toBeTypeOf('function');
+
+    // User jumps to page 2, then immediately switches voice while page 1 is STILL unloaded
+    const r2 = doc2.createRange();
+    r2.selectNodeContents(doc2.getElementById('p2')!.firstChild!);
+    await controller.jumpToRange(r2, 2, false);
+    speechUrls.length = 0;
+
+    const switched = await controller.switchVoice('local-voxcpm2:sweet', 'zh-CN', { resume: true });
+    expect(switched).toBe(true);
+    await flush(25);
+
+    // Must already be synthesizing with voxcpm2 on page 2 BEFORE page 1 resolves!
+    expect(speechUrls.some((u) => u.includes('/engines/voxcpm2/v1/audio/speech'))).toBe(true);
+    expect(controller.getSectionIndex()).toBe(2);
+
+    resolvePage1(doc1);
+    await stepPromise;
+    await flush(10);
+    expect(controller.getSectionIndex()).toBe(2);
+    await controller.shutdown();
+  });
+
+  it('Round 7 P2-2: queued second backward narration seek is cancelled if jumpToRange intervenes before dequeue', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const doc0 = parseDoc('<p id="p0">第零章。</p>', 'zh-CN');
+    const doc1 = parseDoc('<p id="p1">第一章。</p>', 'zh-CN');
+    const doc2 = parseDoc('<p id="p2">第二章新位置。</p>', 'zh-CN');
+
+    let resolveSlowSec0!: (doc: Document) => void;
+    let sec0Calls = 0;
+
+    const view = {
+      book: {
+        sections: [
+          {
+            id: 'sec-0',
+            mediaOverlay: {},
+            createDocument: vi.fn(() => {
+              sec0Calls++;
+              if (sec0Calls === 1) {
+                return new Promise<Document>((resolve) => {
+                  resolveSlowSec0 = resolve;
+                });
+              }
+              return Promise.resolve(doc0);
+            }),
+          },
+          { id: 'sec-1', mediaOverlay: {}, createDocument: vi.fn(async () => doc1) },
+          { id: 'sec-2', createDocument: vi.fn(async () => doc2) },
+        ],
+        getSize: vi.fn(() => 1024),
+        resolveHref: vi.fn((href: string) => href),
+        loadBlob: vi.fn(async () => new Blob([new Uint8Array(64)], { type: 'audio/mpeg' })),
+        loadText: vi.fn(() =>
+          Promise.resolve(
+            '<smil xmlns="http://www.w3.org/ns/SMIL"><body><par id="par0"><text src="#p0"/><audio src="audio0.mp3" clipBegin="0s" clipEnd="2s"/></par><par id="par1"><text src="#p1"/><audio src="audio1.mp3" clipBegin="0s" clipEnd="2s"/></par></body></smil>',
+          ),
+        ),
+      },
+      renderer: {
+        getContents: () => [{ doc: doc2, index: 2, overlayer: { add: vi.fn(), remove: vi.fn() } }],
+        primaryIndex: 1,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.useNarration = true;
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(1);
+
+    // Queue TWO backward narration seeks while section 0 is slow
+    const seek1 = controller.backward(true);
+    const seek2 = controller.backward(true);
+    await flush(5);
+    expect(resolveSlowSec0).toBeTypeOf('function');
+
+    // Jump manually to local voice at section 2 while both seeks are pending/queued
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+    const r2 = doc2.createRange();
+    r2.selectNodeContents(doc2.getElementById('p2')!.firstChild!);
+    await controller.jumpToRange(r2, 2, false);
+    expect(controller.getSectionIndex()).toBe(2);
+    expect(view.tts?.doc).toBe(doc2);
+
+    resolveSlowSec0(doc0);
+    await Promise.all([seek1, seek2]);
+    await flush(10);
+
+    expect(controller.getSectionIndex()).toBe(2);
+    expect(view.tts?.doc).toBe(doc2);
+    expect(sec0Calls).toBe(1);
+    await controller.shutdown();
+  });
 });

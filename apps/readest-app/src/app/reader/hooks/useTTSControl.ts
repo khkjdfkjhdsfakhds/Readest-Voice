@@ -32,6 +32,7 @@ import { genSSMLRaw, parseSSMLLang } from '@/utils/ssml';
 import { throttle } from '@/utils/throttle';
 import { isCfiInLocation, startInNextText } from '@/utils/cfi';
 import { getLocale } from '@/utils/misc';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { isBookLanguageSet } from '@/utils/book';
 import { getPDFSpeechLang } from '@/utils/lang';
 import { estimateTTSTime } from '@/utils/ttsTime';
@@ -132,7 +133,19 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const resumePageFollowRef = useRef<() => void>(() => {});
   const previousSectionLabelRef = useRef<string | undefined>(undefined);
   const ttsControllerRef = useRef<TTSController | null>(null);
+  const initializingControllerRef = useRef<TTSController | null>(null);
   const isStartingTTSRef = useRef(false);
+  const pendingSelectionSpeakRef = useRef<{
+    range: Range | null;
+    index: number | null;
+    generation: number;
+  } | null>(null);
+  const takePendingSelectionSpeak = (generation: number) => {
+    const queued = pendingSelectionSpeakRef.current;
+    if (!queued || queued.generation !== generation) return null;
+    pendingSelectionSpeakRef.current = null;
+    return queued;
+  };
   // Monotonic latest-wins sequence for handleSetVoice so rapid clicks never
   // wait on a 3s throttle and stale switches never resume or overwrite prefs.
   const voiceSwitchSeqRef = useRef(0);
@@ -193,6 +206,68 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const emitPlaybackState = (state: 'playing' | 'paused' | 'stopped') => {
     playbackStateRef.current = state;
     eventDispatcher.dispatch('tts-playback-state', { bookKey, state });
+  };
+
+  const handleJumpOutcome = useCallback(
+    (controller: TTSController, status: 'ok' | 'cancelled' | 'no-text' | 'init-failed') => {
+      if (status === 'ok') {
+        const speakingLang = controller.getSpeakingLang?.();
+        if (speakingLang) setTtsLang(speakingLang);
+        return;
+      }
+      if (status === 'cancelled') {
+        if (controller.terminated) {
+          setIsPlaying(false);
+          setIsPaused(false);
+          emitPlaybackState('stopped');
+        }
+        return;
+      }
+      // Strict local-only privacy invariant: never fall back to recreating a new
+      // controller on jump failure ('no-text' | 'init-failed').
+      setIsPlaying(false);
+      setIsPaused(true);
+      emitPlaybackState('paused');
+      eventDispatcher.dispatch('toast', {
+        message: _('TTS not available for this page'),
+        type: 'error',
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [_],
+  );
+
+  const syncSelectionJumpLocation = (targetIndex: number, targetRange: Range | null) => {
+    const view = getView(bookKey);
+    const viewSettings = getViewSettings(bookKey);
+    if (!view || !viewSettings) return;
+    followingTTSLocationRef.current = true;
+    setShowBackToCurrentTTSLocation(false);
+    const section = view.renderer.getContents().find((x) => x.index === targetIndex);
+    if (!section || !targetRange) return;
+    try {
+      const ttsLocation = view.getCFI(section.index ?? 0, targetRange);
+      viewSettings.ttsLocation = ttsLocation;
+      setViewSettings(bookKey, viewSettings);
+    } catch {}
+  };
+
+  const executeSelectionJump = async (
+    controller: TTSController,
+    range: Range | null,
+    targetIndex: number,
+    play = true,
+    shouldApplyOutcome: () => boolean = () => ttsControllerRef.current === controller,
+  ) => {
+    syncSelectionJumpLocation(targetIndex, range);
+    setTtsError(null);
+    setShowIndicator(true);
+    setIsPlaying(play);
+    setIsPaused(!play);
+    emitPlaybackState(play ? 'playing' : 'paused');
+    const status = await controller.jumpToRange(range, targetIndex, play);
+    if (!shouldApplyOutcome()) return;
+    handleJumpOutcome(controller, status);
   };
 
   // A follower (paragraph / RSVP mode) that engages mid-session asks the
@@ -357,11 +432,17 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       eventDispatcher.off('tts-set-rate', handleTTSSetRate);
       eventDispatcher.off('tts-highlight', handleTTSHighlight);
       eventDispatcher.off('tts-sync-request', handleTTSSyncRequest);
+      startGenerationRef.current++;
+      pendingSelectionSpeakRef.current = null;
       if (ttsControllerRef.current) {
         const controller = ttsControllerRef.current;
         const bookHash = getBookHashFromKey(bookKey);
         const session = ttsSessionManager.getSessionByHash(bookHash);
-        if (session?.controller === controller && !controller.terminated) {
+        const stillInitializing = initializingControllerRef.current === controller;
+        if (stillInitializing) {
+          initializingControllerRef.current = null;
+        }
+        if (!stillInitializing && session?.controller === controller && !controller.terminated) {
           // Ownership transfers to the manager: the session keeps playing
           // headless (route unmount, deep-link book switch, split-view pane
           // close all funnel through this cleanup).
@@ -393,9 +474,14 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         return;
       }
       ttsControllerRef.current = null;
+      initializingControllerRef.current = null;
+      startGenerationRef.current++;
+      pendingSelectionSpeakRef.current = null;
       voiceSwitchSeqRef.current++;
       voiceSwitchInFlightRef.current = false;
       voiceSwitchShouldResumeRef.current = false;
+      isStartingTTSRef.current = false;
+      pausedStartRef.current = null;
       setTtsController(null);
       setIsPlaying(false);
       setIsPaused(false);
@@ -459,6 +545,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         !useReaderStore.getState().viewStates[bookKey]?.inited
       )
         return false;
+      const adoptGeneration = startGenerationRef.current;
       isStartingTTSRef.current = true;
       try {
         const controller = sessionController;
@@ -509,10 +596,33 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         const speakingLang = controller.getSpeakingLang();
         if (speakingLang) setTtsLang(speakingLang);
         syncClientCapabilities();
+        if (
+          !cancelled &&
+          ttsControllerRef.current === controller &&
+          startGenerationRef.current === adoptGeneration
+        ) {
+          const queuedSelection = takePendingSelectionSpeak(adoptGeneration);
+          if (queuedSelection && typeof controller.jumpToRange === 'function') {
+            const targetIndex = queuedSelection.index ?? getProgress(bookKey)?.index ?? 0;
+            isStartingTTSRef.current = false;
+            await executeSelectionJump(
+              controller,
+              queuedSelection.range,
+              targetIndex,
+              true,
+              () =>
+                !cancelled &&
+                startGenerationRef.current === adoptGeneration &&
+                ttsControllerRef.current === controller,
+            );
+          }
+        }
       } catch (err) {
         console.warn('TTS session adoption failed:', err);
       } finally {
-        isStartingTTSRef.current = false;
+        if (startGenerationRef.current === adoptGeneration) {
+          isStartingTTSRef.current = false;
+        }
       }
       return true;
     };
@@ -1299,8 +1409,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       // must never block or skip these resets if it hangs or throws, which was
       // observed with iOS system TTS (Edge TTS was unaffected). See #4676.
       ttsControllerRef.current = null;
+      initializingControllerRef.current = null;
       // Cancels a start still initializing, and lets the next one through.
       startGenerationRef.current++;
+      pendingSelectionSpeakRef.current = null;
       voiceSwitchSeqRef.current++;
       voiceSwitchInFlightRef.current = false;
       voiceSwitchShouldResumeRef.current = false;
@@ -1308,6 +1420,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       pausedStartRef.current = null;
       setTtsController(null);
       setIsPlaying(false);
+      setIsPaused(false);
       setTtsError(null);
       clearVoiceState();
       emitPlaybackState('stopped');
@@ -1334,14 +1447,64 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
 
   // handleTTSSpeak / handleTTSStop (plain functions, registered once at mount via closure)
   const handleTTSSpeak = async (event: CustomEvent) => {
-    const { bookKey: ttsBookKey, range, index, oneTime = false } = event.detail;
+    const {
+      bookKey: ttsBookKey,
+      range,
+      index,
+      oneTime = false,
+      fromSelection = false,
+    } = event.detail as {
+      bookKey: string;
+      range?: Range | null;
+      index?: number;
+      oneTime?: boolean;
+      fromSelection?: boolean;
+    };
     if (bookKey !== ttsBookKey) return;
+    const ttsSpeakRange = (range as Range | null) ?? null;
+    const requestedIndex = typeof index === 'number' && index >= 0 ? index : null;
+    const isVoiceSelectionContinue = Boolean(
+      fromSelection && isVoiceAppLocal() && !oneTime && ttsSpeakRange,
+    );
+
     // Guard against concurrent starts (e.g. rapid double-clicks on the TTS
     // icon). Without this, both invocations race past the `await`s below and
     // end up creating two TTSController instances that speak simultaneously.
-    if (isStartingTTSRef.current) return;
+    // For Voice selection speak-and-continue, queue the latest selection on
+    // the initializing session and drain it right after initViewTTS().
+    if (isStartingTTSRef.current) {
+      if (isVoiceSelectionContinue && ttsSpeakRange) {
+        pendingSelectionSpeakRef.current = {
+          range: ttsSpeakRange.cloneRange(),
+          index: requestedIndex,
+          generation: startGenerationRef.current,
+        };
+      }
+      return;
+    }
+
+    // Active controller jump path for Voice selection speak-and-continue:
+    // keeps active voice, local-only privacy lock, speed, volume, and timer.
+    if (
+      isVoiceSelectionContinue &&
+      ttsSpeakRange &&
+      ttsControllerRef.current &&
+      !ttsControllerRef.current.terminated &&
+      typeof ttsControllerRef.current.jumpToRange === 'function'
+    ) {
+      const activeController = ttsControllerRef.current;
+      const view = getView(bookKey);
+      const progress = getProgress(bookKey);
+      const viewSettings = getViewSettings(bookKey);
+      if (!view || !progress || !viewSettings) return;
+      const targetIndex = requestedIndex ?? progress.index;
+      await executeSelectionJump(activeController, ttsSpeakRange, targetIndex, true);
+      return;
+    }
+
     isStartingTTSRef.current = true;
     const generation = ++startGenerationRef.current;
+    pendingSelectionSpeakRef.current = null;
 
     try {
       const view = getView(bookKey);
@@ -1350,9 +1513,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       const bookData = getBookData(bookKey);
       const { location } = progress || {};
       if (!view || !progress || !viewSettings || !bookData || !bookData.book) return;
-      const ttsSpeakRange = range as Range | null;
       let ttsFromRange = ttsSpeakRange;
-      let ttsFromIndex = typeof index === 'number' ? index : null;
+      let ttsFromIndex = requestedIndex;
       if (!ttsFromRange && viewSettings.ttsLocation) {
         const ttsCfi = viewSettings.ttsLocation;
         if (isCfiInLocation(ttsCfi, location)) {
@@ -1366,7 +1528,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         }
       }
 
-      if (!ttsFromIndex) {
+      if (ttsFromIndex === null) {
         ttsFromIndex = progress.index;
       }
 
@@ -1376,7 +1538,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
 
       const currentSection = view.renderer.getContents().find((x) => x.index === ttsFromIndex);
       if (ttsFromRange && currentSection) {
-        const ttsLocation = view.getCFI(currentSection?.index || 0, ttsFromRange);
+        const ttsLocation = view.getCFI(currentSection?.index ?? 0, ttsFromRange);
         viewSettings.ttsLocation = ttsLocation;
         setViewSettings(bookKey, viewSettings);
         if (isCfiInLocation(ttsLocation, location)) {
@@ -1388,6 +1550,19 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         ttsControllerRef.current.stop();
         ttsControllerRef.current = null;
       }
+
+      let ttsControllerForStart: TTSController | null = null;
+      const cancelAbandonedInit = () => {
+        const target = ttsControllerForStart;
+        if (!target) return;
+        if (initializingControllerRef.current === target) {
+          initializingControllerRef.current = null;
+        }
+        if (ttsControllerRef.current === target) {
+          ttsControllerRef.current = null;
+        }
+        void ttsSessionManager.stopController(getBookHashFromKey(bookKey), target, 'user');
+      };
 
       try {
         // Gesture-path audio unlocks, BEFORE any network/plugin await: WebKit
@@ -1433,6 +1608,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         ttsController.bookKey = bookKey;
         ttsController.pairedAudiobook = bookData.config?.audiobook;
         const { book } = bookData;
+        ttsControllerForStart = ttsController;
+        initializingControllerRef.current = ttsController;
         ttsController.loadOverlayRecording = () =>
           loadOverlayRecording(appService, book, view.book, bookData.config?.audiobook);
         ttsControllerRef.current = ttsController;
@@ -1464,15 +1641,15 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         // own narration or a synthesized voice.
         ttsController.useNarration = viewSettings.ttsUseNarration ?? true;
         await ttsController.init();
-        // Turned off while the engines initialized: never touch the view a
-        // newer session may own.
+        // Turned off while the engines initialized: never touch the view or
+        // leave a headless session behind.
         if (startGenerationRef.current !== generation) {
-          void ttsController.shutdown();
+          cancelAbandonedInit();
           return;
         }
         await ttsController.initViewTTS(ttsFromIndex);
         if (startGenerationRef.current !== generation) {
-          void ttsController.shutdown();
+          cancelAbandonedInit();
           return;
         }
         const speechSection = view.renderer.getContents().find((x) => x.index === ttsFromIndex);
@@ -1497,6 +1674,51 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           ),
         );
         ttsController.setHighlightGranularity(viewSettings.ttsHighlightGranularity ?? 'word');
+
+        const queuedSelection = takePendingSelectionSpeak(generation);
+        if (queuedSelection) {
+          const queuedIndex = queuedSelection.index ?? ttsFromIndex;
+          syncSelectionJumpLocation(queuedIndex, queuedSelection.range);
+          const initialLang = parseSSMLLang('', primaryLang) || primaryLang || 'en';
+          setTtsLang(initialLang);
+          await ttsController.setLang(initialLang);
+          if (startGenerationRef.current !== generation) {
+            cancelAbandonedInit();
+            return;
+          }
+          const latestSelection = takePendingSelectionSpeak(generation);
+          const finalSelection = latestSelection ?? queuedSelection;
+          const finalIndex = finalSelection.index ?? ttsFromIndex;
+          if (latestSelection) {
+            syncSelectionJumpLocation(finalIndex, finalSelection.range);
+          }
+          ttsController.setRate(viewSettings.ttsRate);
+          ttsController.setSentenceGap(viewSettings.ttsSentenceGap ?? DEFAULT_SENTENCE_GAP_SEC);
+          ttsController.setParagraphGap(viewSettings.ttsParagraphGap ?? DEFAULT_PARAGRAPH_GAP_SEC);
+          ttsController.setTargetLang(getTTSTargetLang(getViewSettings(bookKey), bookData.book));
+          setTtsClientsInitialized(true);
+          syncClientCapabilities();
+          setTTSEnabled(bookKey, true);
+          if (initializingControllerRef.current === ttsController) {
+            initializingControllerRef.current = null;
+          }
+          const startsPaused = !!pausedStartRef.current;
+          pausedStartRef.current = null;
+          if (startGenerationRef.current === generation) {
+            isStartingTTSRef.current = false;
+          }
+          await executeSelectionJump(
+            ttsController,
+            finalSelection.range,
+            finalIndex,
+            !startsPaused,
+            () =>
+              startGenerationRef.current === generation &&
+              ttsControllerRef.current === ttsController,
+          );
+          return;
+        }
+
         // A recording has no audio for arbitrary text: it only exists as the
         // clips the publisher timed. Reading a selection aloud from one
         // therefore means starting the narration where that passage is
@@ -1540,23 +1762,61 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
             },
           );
           ttsController.setTargetLang(getTTSTargetLang(getViewSettings(bookKey), bookData.book));
+          setTtsClientsInitialized(true);
+          syncClientCapabilities();
+          setTTSEnabled(bookKey, true);
+          if (initializingControllerRef.current === ttsController) {
+            initializingControllerRef.current = null;
+          }
         } else {
-          // Nothing to speak: roll back the optimistic playing state.
+          // Nothing to speak: roll back the optimistic playing state and tear
+          // down the unused controller so a dead session is never left active.
+          if (initializingControllerRef.current === ttsController) {
+            initializingControllerRef.current = null;
+          }
+          onRequestHidePanel?.();
+          setShowIndicator(false);
           setIsPlaying(false);
+          setIsPaused(false);
+          emitPlaybackState('stopped');
           pausedStartRef.current = null;
+          setTTSEnabled(bookKey, false);
+          ttsControllerRef.current = null;
+          setTtsController(null);
+          clearVoiceState();
+          void ttsSessionManager.stopController(getBookHashFromKey(bookKey), ttsController, 'user');
+          eventDispatcher.dispatch('toast', {
+            message: _('TTS not available for this page'),
+            type: 'error',
+          });
         }
-        setTtsClientsInitialized(true);
-        syncClientCapabilities();
-        setTTSEnabled(bookKey, true);
       } catch (error) {
-        // A start the user cancelled must not touch the session after it.
-        if (startGenerationRef.current !== generation) return;
+        // A start the user cancelled must tear down ONLY its own controller
+        // instance, never touching a newer session's shared ref.
+        if (startGenerationRef.current !== generation) {
+          cancelAbandonedInit();
+          return;
+        }
+        if (initializingControllerRef.current === ttsController) {
+          initializingControllerRef.current = null;
+        }
+        takePendingSelectionSpeak(generation);
         // The full player may already be open (it opens before init): close
         // it with the mini player rather than leave dead controls up.
         onRequestHidePanel?.();
         setShowIndicator(false);
         setIsPlaying(false);
+        setIsPaused(false);
+        emitPlaybackState('stopped');
         pausedStartRef.current = null;
+        setTTSEnabled(bookKey, false);
+        if (ttsControllerRef.current) {
+          const failed = ttsControllerRef.current;
+          ttsControllerRef.current = null;
+          setTtsController(null);
+          clearVoiceState();
+          void ttsSessionManager.stopController(getBookHashFromKey(bookKey), failed, 'user');
+        }
         eventDispatcher.dispatch('toast', {
           message: _('TTS not available for this page'),
           type: 'error',
@@ -1717,30 +1977,26 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     followingTTSLocationRef.current = true;
     setShowBackToCurrentTTSLocation(false);
     const targetRange = progress.range ? startInNextText(progress.range) : null;
+    const isInitializing =
+      isStartingTTSRef.current ||
+      (!!ttsController && initializingControllerRef.current === ttsController);
+    if (isInitializing) {
+      pendingSelectionSpeakRef.current = {
+        range: targetRange ? targetRange.cloneRange() : null,
+        index: progress.index,
+        generation: startGenerationRef.current,
+      };
+      setTtsError(null);
+      return;
+    }
     if (ttsController && typeof ttsController.jumpToRange === 'function') {
       setTtsError(null);
       setIsPlaying(true);
       setIsPaused(false);
       emitPlaybackState('playing');
       const status = await ttsController.jumpToRange(targetRange, progress.index, true);
-      if (status === 'ok') {
-        const speakingLang = ttsController.getSpeakingLang?.();
-        if (speakingLang) setTtsLang(speakingLang);
-        return;
-      }
-      if (status === 'cancelled') {
-        return;
-      }
-      // Strict local-only privacy invariant (P0-01): when an active session
-      // already exists, NEVER fall back to dispatching `tts-speak` (which would
-      // construct a new controller and risk falling back to a cloud default).
-      setIsPlaying(false);
-      setIsPaused(true);
-      emitPlaybackState('paused');
-      eventDispatcher.dispatch('toast', {
-        message: _('TTS not available for this page'),
-        type: 'error',
-      });
+      if (ttsControllerRef.current !== ttsController) return;
+      handleJumpOutcome(ttsController, status);
       return;
     }
     eventDispatcher.dispatch('tts-speak', {
@@ -1748,7 +2004,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       ...(targetRange ? { range: targetRange } : {}),
       index: progress.index,
     });
-  }, [bookKey, getProgress, getView, _]);
+  }, [bookKey, getProgress, getView, handleJumpOutcome]);
 
   const handleBackward = useCallback(async (byMark = false) => {
     const ttsController = ttsControllerRef.current;

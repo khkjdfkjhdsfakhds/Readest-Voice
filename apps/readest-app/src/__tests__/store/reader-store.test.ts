@@ -118,6 +118,8 @@ describe('readerStore', () => {
       viewStates: {},
       bookKeys: [],
       hoveredBookKey: null,
+      hudLockedBookKey: null,
+      bottomBarTab: '',
     });
     useBookDataStore.setState({ booksData: {} });
   });
@@ -128,6 +130,7 @@ describe('readerStore', () => {
       expect(state.viewStates).toEqual({});
       expect(state.bookKeys).toEqual([]);
       expect(state.hoveredBookKey).toBeNull();
+      expect(state.hudLockedBookKey).toBeNull();
     });
   });
 
@@ -154,6 +157,93 @@ describe('readerStore', () => {
       useReaderStore.getState().setHoveredBookKey('book-1');
       useReaderStore.getState().setHoveredBookKey(null);
       expect(useReaderStore.getState().hoveredBookKey).toBeNull();
+    });
+
+    test('preserves bottomBarTab in non-Voice mode and clears hudLockedBookKey/bottomBarTab in Voice mode when cleared with null or empty string', () => {
+      vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'false');
+      useReaderStore.getState().setHoveredBookKey('book-1');
+      useReaderStore.getState().setBottomBarTab('font');
+      useReaderStore.getState().setHoveredBookKey(null);
+      expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+      expect(useReaderStore.getState().bottomBarTab).toBe('font');
+
+      vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+      useReaderStore.getState().openLockedHud('book-1');
+      useReaderStore.getState().setBottomBarTab('font');
+      useReaderStore.getState().setHoveredBookKey(null);
+      expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+      expect(useReaderStore.getState().bottomBarTab).toBe('');
+
+      useReaderStore.getState().openLockedHud('book-1');
+      useReaderStore.getState().setBottomBarTab('theme');
+      useReaderStore.getState().setHoveredBookKey('');
+      expect(useReaderStore.getState().hoveredBookKey).toBe('');
+      expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+      expect(useReaderStore.getState().bottomBarTab).toBe('');
+      vi.unstubAllEnvs();
+    });
+
+    test('clears foreign hudLockedBookKey and Voice bottomBarTab when switching hovered book', () => {
+      vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+      useReaderStore.getState().openLockedHud('book-1');
+      useReaderStore.getState().setBottomBarTab('font');
+      useReaderStore.getState().setHoveredBookKey('book-2');
+      expect(useReaderStore.getState().hoveredBookKey).toBe('book-2');
+      expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+      expect(useReaderStore.getState().bottomBarTab).toBe('');
+      vi.unstubAllEnvs();
+    });
+
+    test('preserves hudLockedBookKey and bottomBarTab when re-setting same locked book', () => {
+      useReaderStore.getState().openLockedHud('book-1');
+      useReaderStore.getState().setBottomBarTab('font');
+      useReaderStore.getState().setHoveredBookKey('book-1');
+      expect(useReaderStore.getState().hoveredBookKey).toBe('book-1');
+      expect(useReaderStore.getState().hudLockedBookKey).toBe('book-1');
+      expect(useReaderStore.getState().bottomBarTab).toBe('font');
+    });
+  });
+
+  describe('openLockedHud / dismissHud', () => {
+    test('openLockedHud sets hoveredBookKey and hudLockedBookKey and clears foreign bottomBarTab', () => {
+      useReaderStore.getState().openLockedHud('book-1');
+      useReaderStore.getState().setBottomBarTab('font');
+      expect(useReaderStore.getState().hoveredBookKey).toBe('book-1');
+      expect(useReaderStore.getState().hudLockedBookKey).toBe('book-1');
+
+      useReaderStore.getState().openLockedHud('book-2');
+      expect(useReaderStore.getState().hoveredBookKey).toBe('book-2');
+      expect(useReaderStore.getState().hudLockedBookKey).toBe('book-2');
+      expect(useReaderStore.getState().bottomBarTab).toBe('');
+    });
+
+    test('openLockedHud preserves bottomBarTab when called again on same active book', () => {
+      useReaderStore.getState().openLockedHud('book-1');
+      useReaderStore.getState().setBottomBarTab('theme');
+      useReaderStore.getState().openLockedHud('book-1');
+      expect(useReaderStore.getState().bottomBarTab).toBe('theme');
+    });
+
+    test('dismissHud clears HUD atomically only for matching book key or when omitted', () => {
+      useReaderStore.getState().openLockedHud('book-1');
+      useReaderStore.getState().setBottomBarTab('pageTurn');
+
+      useReaderStore.getState().dismissHud('book-2');
+      expect(useReaderStore.getState().hoveredBookKey).toBe('book-1');
+      expect(useReaderStore.getState().hudLockedBookKey).toBe('book-1');
+      expect(useReaderStore.getState().bottomBarTab).toBe('pageTurn');
+
+      useReaderStore.getState().dismissHud('book-1');
+      expect(useReaderStore.getState().hoveredBookKey).toBeNull();
+      expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+      expect(useReaderStore.getState().bottomBarTab).toBe('');
+
+      useReaderStore.getState().openLockedHud('book-2');
+      useReaderStore.getState().setBottomBarTab('font');
+      useReaderStore.getState().dismissHud();
+      expect(useReaderStore.getState().hoveredBookKey).toBeNull();
+      expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+      expect(useReaderStore.getState().bottomBarTab).toBe('');
     });
   });
 
@@ -207,6 +297,25 @@ describe('readerStore', () => {
       seedViewState('existing');
       useReaderStore.getState().clearViewState('nonexistent');
       expect(useReaderStore.getState().viewStates['existing']).toBeDefined();
+    });
+
+    test('clears HUD lock and bottomBarTab when closing the HUD owner book, preserving another book lock', () => {
+      seedViewState('book-1');
+      seedViewState('book-2');
+      useReaderStore.getState().openLockedHud('book-1');
+      useReaderStore.getState().setBottomBarTab('font');
+
+      // Closing book-2 does not touch book-1's locked HUD.
+      useReaderStore.getState().clearViewState('book-2');
+      expect(useReaderStore.getState().hoveredBookKey).toBe('book-1');
+      expect(useReaderStore.getState().hudLockedBookKey).toBe('book-1');
+      expect(useReaderStore.getState().bottomBarTab).toBe('font');
+
+      // Closing book-1 clears HUD lock and bottomBarTab cleanly.
+      useReaderStore.getState().clearViewState('book-1');
+      expect(useReaderStore.getState().hoveredBookKey).toBeNull();
+      expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+      expect(useReaderStore.getState().bottomBarTab).toBe('');
     });
   });
 

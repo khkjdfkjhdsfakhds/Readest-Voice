@@ -53,36 +53,44 @@ export const getBackgroundTextureSettings = (
   };
 };
 
-export const saveViewSettings = async <K extends keyof ViewSettings>(
+export const saveViewSettingsPatch = async (
   envConfig: EnvConfigType,
   bookKey: string,
-  key: K,
-  value: ViewSettings[K],
+  patch: Partial<ViewSettings>,
   skipGlobal = false,
   applyStyles = true,
   isGlobal?: boolean,
 ) => {
+  const entries = Object.entries(patch) as [keyof ViewSettings, ViewSettings[keyof ViewSettings]][];
+  if (entries.length === 0) return;
+
   const { settings, setSettings, saveSettings } = useSettingsStore.getState();
   const { bookKeys, getView, getViewState, getViewSettings, setViewSettings } =
     useReaderStore.getState();
   const { getConfig, saveConfig } = useBookDataStore.getState();
 
-  const applyViewSettings = async (bookKey: string) => {
-    const viewSettings = getViewSettings(bookKey);
-    const viewState = getViewState(bookKey);
-    if (bookKey && viewSettings && viewSettings[key] !== value) {
-      viewSettings[key] = value;
-      setViewSettings(bookKey, viewSettings);
-      if (applyStyles) {
-        const view = getView(bookKey);
-        view?.renderer.setStyles?.(getStyles(viewSettings));
-        // Paragraph Mode shows its paragraph in the app's document, under these.
-        applyTranslationStyle(viewSettings);
-      }
-      const config = getConfig(bookKey);
-      if (viewState?.isPrimary && config) {
-        await saveConfig(envConfig, bookKey, config, settings);
-      }
+  const applyViewSettingsSync = (targetBookKey: string): boolean => {
+    const viewSettings = getViewSettings(targetBookKey);
+    if (!targetBookKey || !viewSettings) return false;
+    const hasChanges = entries.some(([k, v]) => viewSettings[k] !== v);
+    if (!hasChanges) return false;
+
+    Object.assign(viewSettings, patch);
+    setViewSettings(targetBookKey, viewSettings);
+    if (applyStyles) {
+      const view = getView(targetBookKey);
+      view?.renderer.setStyles?.(getStyles(viewSettings));
+      // Paragraph Mode shows its paragraph in the app's document, under these.
+      applyTranslationStyle(viewSettings);
+    }
+    return true;
+  };
+
+  const persistBookConfig = async (targetBookKey: string, latestSettings: SystemSettings) => {
+    const viewState = getViewState(targetBookKey);
+    const config = getConfig(targetBookKey);
+    if (viewState?.isPrimary && config) {
+      await saveConfig(envConfig, targetBookKey, config, latestSettings);
     }
   };
 
@@ -96,23 +104,44 @@ export const saveViewSettings = async <K extends keyof ViewSettings>(
     // on the next unrelated setSettings call.
     const nextSettings: SystemSettings = {
       ...settings,
-      globalViewSettings: { ...settings.globalViewSettings, [key]: value },
+      globalViewSettings: { ...settings.globalViewSettings, ...patch },
     };
     setSettings(nextSettings);
 
+    const targetBookKeys =
+      bookKey && !bookKeys.includes(bookKey) ? [...bookKeys, bookKey] : bookKeys;
+    const changedBookKeys = targetBookKeys.filter(applyViewSettingsSync);
     // Start the save with the change, not after the open books' config writes:
     // a window re-reads settings.json when another window saves (#8532), and
     // must find this change there.
     await Promise.all([
       saveSettings(envConfig, nextSettings),
       (async () => {
-        for (const bookKey of bookKeys) await applyViewSettings(bookKey);
+        for (const targetKey of changedBookKeys) await persistBookConfig(targetKey, nextSettings);
       })(),
     ]);
-  } else if (bookKey) {
-    await applyViewSettings(bookKey);
+  } else if (bookKey && applyViewSettingsSync(bookKey)) {
+    await persistBookConfig(bookKey, settings);
   }
 };
+
+export const saveViewSettings = async <K extends keyof ViewSettings>(
+  envConfig: EnvConfigType,
+  bookKey: string,
+  key: K,
+  value: ViewSettings[K],
+  skipGlobal = false,
+  applyStyles = true,
+  isGlobal?: boolean,
+) =>
+  saveViewSettingsPatch(
+    envConfig,
+    bookKey,
+    { [key]: value } as Partial<ViewSettings>,
+    skipGlobal,
+    applyStyles,
+    isGlobal,
+  );
 
 export const saveSysSettings = async <K extends keyof SystemSettings>(
   envConfig: EnvConfigType,

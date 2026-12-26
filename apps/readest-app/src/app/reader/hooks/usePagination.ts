@@ -20,7 +20,12 @@ import { getReadingRulerMoveDirection } from '../utils/readingRuler';
 import { isPageOverflowing } from '../utils/pageOverflow';
 import { isTurnTaken } from '../utils/readerTurn';
 import { isDragPastPanEdge } from '../utils/turnGestureArena';
-import { hasReaderControlsOverlay, subscribeReaderOverlays } from '../utils/readerOverlay';
+import {
+  getReadingSurfaceModal,
+  hasReaderControlsOverlay,
+  subscribeReaderOverlays,
+} from '../utils/readerOverlay';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { useTouchInterceptor } from './useTouchInterceptor';
 
 export type ScrollSource = 'touch' | 'mouse';
@@ -36,7 +41,11 @@ const swapLeftRight = (side: PaginationSide) => {
 
 // Zones are measured on the reader container, not the window, so a click on the
 // page and one on the blank space beside or below it land in the same band.
-const getClickZone = (clientX: number, viewRect: DOMRect, columnCount: number) => {
+const getClickZone = (
+  clientX: number,
+  viewRect: Pick<DOMRect, 'left' | 'width'>,
+  columnCount: number,
+) => {
   const zoneWidth = viewRect.width / columnCount;
   const column = Math.max(
     0,
@@ -46,9 +55,120 @@ const getClickZone = (clientX: number, viewRect: DOMRect, columnCount: number) =
   return { zoneStartX, zoneCenterX: zoneStartX + zoneWidth / 2, zoneWidth };
 };
 
-// The middle 25% of a zone toggles the bars; the outer bands turn the page.
-const isCenterZone = (clientX: number, zoneStartX: number, zoneWidth: number) =>
-  clientX >= zoneStartX + zoneWidth * 0.375 && clientX <= zoneStartX + zoneWidth * 0.625;
+// In 'edge' mode (WeRead style), the middle 70% [0.15, 0.85] toggles the HUD
+// while outer 15% edges turn pages. In 'wide' mode (upstream default), only
+// the middle 25% [0.375, 0.625] toggles the bars.
+export const isCenterZone = (
+  clientX: number,
+  zoneStartX: number,
+  zoneWidth: number,
+  clickTurnZone: 'edge' | 'wide' = 'wide',
+) => {
+  if (clickTurnZone === 'edge') {
+    return clientX >= zoneStartX + zoneWidth * 0.15 && clientX <= zoneStartX + zoneWidth * 0.85;
+  }
+  return clientX >= zoneStartX + zoneWidth * 0.375 && clientX <= zoneStartX + zoneWidth * 0.625;
+};
+
+export type ReaderClickAction =
+  | 'consumed'
+  | 'dismiss-hud'
+  | 'turn-taken'
+  | 'open-media'
+  | 'open-hud'
+  | 'reading-ruler'
+  | 'turn-page';
+
+export interface ResolveReaderClickParams {
+  bookKey: string;
+  clientX: number;
+  clientY: number;
+  viewRect: Pick<DOMRect, 'left' | 'width'>;
+  view: FoliateView | null;
+  viewSettings: ViewSettings;
+  isFixedLayout: boolean;
+  hoveredBookKey: string | null;
+  hudLockedBookKey: string | null;
+  media?: Record<string, unknown>;
+  isTrustedMediaSource?: boolean;
+  isVoiceMode?: boolean;
+  onDismissHud: () => void;
+  onOpenHud: () => void;
+  onOpenMedia?: (media: Record<string, unknown>) => void;
+  onMoveReadingRuler?: (side: PaginationSide) => boolean;
+  onTurnPage?: (side: PaginationSide) => void;
+}
+
+export const resolveReaderClickAction = ({
+  bookKey,
+  clientX,
+  clientY,
+  viewRect,
+  view,
+  viewSettings,
+  isFixedLayout,
+  hoveredBookKey,
+  hudLockedBookKey,
+  media,
+  isTrustedMediaSource = false,
+  isVoiceMode = false,
+  onDismissHud,
+  onOpenHud,
+  onOpenMedia,
+  onMoveReadingRuler,
+  onTurnPage,
+}: ResolveReaderClickParams): ReaderClickAction => {
+  if (
+    eventDispatcher.dispatchSync('iframe-single-click', {
+      bookKey,
+      windowX: clientX,
+      windowY: clientY,
+    })
+  ) {
+    return 'consumed';
+  }
+
+  if (getReadingSurfaceModal(bookKey)) {
+    return 'consumed';
+  }
+
+  const isOwnHudOpen = hudLockedBookKey === bookKey || hoveredBookKey === bookKey;
+  if (isVoiceMode && isOwnHudOpen) {
+    onDismissHud();
+    return 'dismiss-hud';
+  }
+
+  const columnCount =
+    media && !isFixedLayout && !viewSettings.vertical ? (view?.renderer.columnCount ?? 1) : 1;
+  const { zoneStartX, zoneCenterX, zoneWidth } = getClickZone(clientX, viewRect, columnCount);
+  const clickTurnZone = viewSettings.clickTurnZone ?? 'wide';
+
+  if (viewSettings.disableClick || isCenterZone(clientX, zoneStartX, zoneWidth, clickTurnZone)) {
+    if (view && isTurnTaken(view, false)) {
+      return 'turn-taken';
+    }
+    const titleHidden =
+      isFixedLayout && !viewSettings.vertical && !!view && isPageOverflowing(view.renderer);
+    if (media && isTrustedMediaSource && !titleHidden) {
+      onOpenMedia?.(media);
+      return 'open-media';
+    }
+    onOpenHud();
+    return 'open-hud';
+  }
+
+  if (!isVoiceMode && hoveredBookKey) {
+    onDismissHud();
+    return 'dismiss-hud';
+  }
+
+  const side = resolveTurnSide(viewSettings, clientX >= zoneCenterX);
+  if (onMoveReadingRuler?.(side)) {
+    return 'reading-ruler';
+  }
+  onTurnPage?.(side);
+  return 'turn-page';
+};
 
 const resolveTurnSide = (viewSettings: ViewSettings, forward: boolean): PaginationSide => {
   if (viewSettings.fullscreenClickArea) return 'down';
@@ -381,8 +501,9 @@ export const usePagination = (
 ) => {
   const { appService } = useEnv();
   const getBookData = useBookDataStore((s) => s.getBookData);
-  const { getViewSettings, getViewState } = useReaderStore();
-  const { hoveredBookKey, setHoveredBookKey } = useReaderStore();
+  const readerStore = useReaderStore();
+  const { getViewSettings, getViewState, hoveredBookKey, setHoveredBookKey } = readerStore;
+  const hudLockedBookKey = readerStore.hudLockedBookKey ?? null;
   const {
     acquireVolumeKeyInterception,
     releaseVolumeKeyInterception,
@@ -399,7 +520,8 @@ export const usePagination = (
     hasReaderControlsOverlay,
     () => false,
   );
-  const readerControlsOpen = !!hoveredBookKey || isSettingsDialogOpen || overlayOpen;
+  const readerControlsOpen =
+    !!hoveredBookKey || !!hudLockedBookKey || isSettingsDialogOpen || overlayOpen;
   // While this book's TTS is actively playing, the volume keys must control the
   // system volume instead of flipping pages (#4691). A paused or stopped session
   // hands them back to the page-flip interception. Safe on iOS because the
@@ -428,72 +550,82 @@ export const usePagination = (
       });
     };
 
+    const runClickAction = (
+      clientX: number,
+      clientY: number,
+      viewRect: DOMRect,
+      viewSettings: ViewSettings,
+      media?: Record<string, unknown>,
+      isTrustedMediaSource = false,
+    ) => {
+      const storeSnapshot = useReaderStore.getState?.();
+      const activeHoveredBookKey =
+        storeSnapshot && 'hoveredBookKey' in storeSnapshot
+          ? storeSnapshot.hoveredBookKey
+          : hoveredBookKey;
+      const activeHudLockedBookKey =
+        storeSnapshot && 'hudLockedBookKey' in storeSnapshot
+          ? (storeSnapshot.hudLockedBookKey ?? null)
+          : hudLockedBookKey;
+      const openLockedHud = readerStore.openLockedHud ?? storeSnapshot?.openLockedHud;
+      const dismissHud = readerStore.dismissHud ?? storeSnapshot?.dismissHud;
+      const setHovered = setHoveredBookKey ?? storeSnapshot?.setHoveredBookKey;
+      const isVoiceMode = isVoiceAppLocal();
+      const isOwnHudOpen = activeHudLockedBookKey === bookKey || activeHoveredBookKey === bookKey;
+
+      resolveReaderClickAction({
+        bookKey,
+        clientX,
+        clientY,
+        viewRect,
+        view: viewRef.current,
+        viewSettings: isVoiceMode ? viewSettings : { ...viewSettings, clickTurnZone: 'wide' },
+        isFixedLayout: !!bookData.isFixedLayout,
+        hoveredBookKey: activeHoveredBookKey,
+        hudLockedBookKey: activeHudLockedBookKey,
+        media,
+        isTrustedMediaSource,
+        isVoiceMode,
+        onDismissHud: () => {
+          if (isOwnHudOpen && dismissHud) {
+            dismissHud(bookKey);
+          } else {
+            setHovered?.(null);
+          }
+        },
+        onOpenHud: () => {
+          if (isVoiceMode) {
+            if (openLockedHud) openLockedHud(bookKey);
+            else setHovered?.(bookKey);
+          } else {
+            setHovered?.(activeHoveredBookKey ? null : bookKey);
+          }
+        },
+        onOpenMedia: (resolvedMedia) => {
+          window.postMessage({ type: 'iframe-open-media', bookKey, ...resolvedMedia }, '*');
+        },
+        onMoveReadingRuler: (side) =>
+          !!viewSettings.readingRulerEnabled && dispatchReadingRulerMove(side),
+        onTurnPage: (side) => {
+          viewPagination(viewRef.current, viewSettings, side, 'page', undefined, true);
+        },
+      });
+    };
+
     if (msg instanceof MessageEvent) {
       if (msg.data && msg.data.bookKey === bookKey) {
         const viewSettings = getViewSettings(bookKey)!;
         if (msg.data.type === 'iframe-single-click') {
           const viewElement = containerRef.current;
           if (viewElement) {
-            // The click's point in this window, as a click beside the page
-            // reports it, so both resolve through the same zones (#8116).
-            const viewRect = viewElement.getBoundingClientRect();
-            const clientX: number = msg.data.windowX;
-            // A page-filling image or table in a two-page spread fills only its
-            // column, so the zones are measured on that column; the spread's
-            // own center falls on the gutter (#6745).
-            const columnCount =
-              msg.data.media && !bookData.isFixedLayout && !viewSettings.vertical
-                ? (viewRef.current?.renderer.columnCount ?? 1)
-                : 1;
-            const { zoneStartX, zoneCenterX, zoneWidth } = getClickZone(
-              clientX,
-              viewRect,
-              columnCount,
+            runClickAction(
+              msg.data.windowX,
+              msg.data.windowY,
+              viewElement.getBoundingClientRect(),
+              viewSettings,
+              msg.data.media,
+              msg.source === window,
             );
-            const consumed = eventDispatcher.dispatchSync('iframe-single-click', {
-              bookKey,
-              windowX: msg.data.windowX,
-              windowY: msg.data.windowY,
-            });
-            if (!consumed) {
-              if (viewSettings.disableClick || isCenterZone(clientX, zoneStartX, zoneWidth)) {
-                if (viewRef.current && isTurnTaken(viewRef.current, false)) return;
-                // A page-filling image/table leaves nowhere else to tap for
-                // its viewer, so the center opens it (#6424). Only media
-                // from the reader's own handlers, which post from this window.
-                // A fixed-layout page that runs past the viewport hides its
-                // title, the other way to the toolbar, so the center keeps the
-                // toolbar (#6866).
-                const titleHidden =
-                  bookData.isFixedLayout &&
-                  !viewSettings.vertical &&
-                  !!viewRef.current &&
-                  isPageOverflowing(viewRef.current.renderer);
-                if (msg.data.media && msg.source === window && !titleHidden) {
-                  window.postMessage(
-                    { type: 'iframe-open-media', bookKey, ...msg.data.media },
-                    '*',
-                  );
-                  return;
-                }
-                // toggle visibility of the header bar and the footer bar
-                setHoveredBookKey(hoveredBookKey ? null : bookKey);
-                return;
-              }
-
-              if (hoveredBookKey) {
-                setHoveredBookKey(null);
-                return;
-              }
-
-              const side = resolveTurnSide(viewSettings, clientX >= zoneCenterX);
-
-              if (viewSettings.readingRulerEnabled && dispatchReadingRulerMove(side)) {
-                return;
-              }
-
-              viewPagination(viewRef.current, viewSettings, side, 'page', undefined, true);
-            }
           }
         } else if (msg.data.type === 'iframe-wheel' && !viewSettings.scrolled) {
           // The wheel event is handled by the iframe itself in scrolled mode.
@@ -540,6 +672,7 @@ export const usePagination = (
         viewSettings?.volumeKeysToFlip &&
         !ttsPlayingRef.current &&
         !useReaderStore.getState().hoveredBookKey &&
+        !useReaderStore.getState().hudLockedBookKey &&
         !useSettingsStore.getState().isSettingsDialogOpen &&
         !hasReaderControlsOverlay()
       ) {
@@ -579,40 +712,17 @@ export const usePagination = (
         }
       }
     } else if (msg.type === 'click') {
-      const { clientX } = msg;
-      // A click beside or below the page lands here, outside the page iframes.
-      // Like a click on the page, it dismisses the selection toolbar first
-      // instead of turning the page under it (#6958), and it resolves through
-      // the same zones: a short section in Single Section Scroll leaves the
-      // lower viewport outside every iframe, and the middle band must still
-      // toggle the bars there (#8116).
-      if (
-        eventDispatcher.dispatchSync('iframe-single-click', {
-          bookKey,
-          windowX: clientX,
-          windowY: msg.clientY,
-        })
-      ) {
-        return;
-      }
       const viewSettings = getViewSettings(bookKey);
       const viewRect = containerRef.current?.getBoundingClientRect();
-      if (!viewSettings || !viewRect) return;
-      const { zoneStartX, zoneCenterX, zoneWidth } = getClickZone(clientX, viewRect, 1);
-      if (viewSettings.disableClick || isCenterZone(clientX, zoneStartX, zoneWidth)) {
-        if (viewRef.current && isTurnTaken(viewRef.current, false)) return;
-        setHoveredBookKey(hoveredBookKey ? null : bookKey);
+      if (!viewSettings || !viewRect) {
+        eventDispatcher.dispatchSync('iframe-single-click', {
+          bookKey,
+          windowX: msg.clientX,
+          windowY: msg.clientY,
+        });
         return;
       }
-      if (hoveredBookKey) {
-        setHoveredBookKey(null);
-        return;
-      }
-      const side = resolveTurnSide(viewSettings, clientX >= zoneCenterX);
-      if (viewSettings.readingRulerEnabled && dispatchReadingRulerMove(side)) {
-        return;
-      }
-      viewPagination(viewRef.current, viewSettings, side, 'page', undefined, true);
+      runClickAction(msg.clientX, msg.clientY, viewRect, viewSettings);
     }
   };
 
@@ -626,7 +736,8 @@ export const usePagination = (
     if (document.querySelector('[data-shortcut-recording="true"]')) return false;
     const settings = useSettingsStore.getState().settings.hardwarePageTurner;
     if (!settings?.enabled) return false;
-    if (useReaderStore.getState().hoveredBookKey) return false;
+    const readerState = useReaderStore.getState();
+    if (readerState.hoveredBookKey || readerState.hudLockedBookKey) return false;
 
     // Only the active book (the one driving the sidebar) responds, so a
     // single key press doesn't flip every book open in a parallel view.

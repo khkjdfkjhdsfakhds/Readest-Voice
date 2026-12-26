@@ -60,6 +60,8 @@ interface VoiceListProps {
   onSetDefault?: (group: TTSVoicesGroup, voice: TTSVoice) => void;
   // Optional callback fired immediately after toggling a favorite heart.
   onFavoritesChange?: (favorites: string[]) => void;
+  // Compact row density so 9+ voice rows fit simultaneously in desktop picker.
+  compact?: boolean;
 }
 
 // Every group names its engine, though the type leaves it optional.
@@ -88,6 +90,7 @@ const VoiceList: React.FC<VoiceListProps> = ({
   defaultVoice = null,
   onSetDefault,
   onFavoritesChange,
+  compact = false,
 }) => {
   const _ = useTranslation();
   const [gender, setGender] = useState<GenderFilter>('all');
@@ -177,10 +180,15 @@ const VoiceList: React.FC<VoiceListProps> = ({
     const status = preview.statusOf(group, voice);
     const canPreview = canPreviewEngine(group.engine) && (!voice.disabled || locked);
     const isFavorite = favorites.includes(favoriteKeyOf(group, voice));
+    const previewIconClass = compact ? 'h-4 w-4' : 'h-5 w-5';
+    const favoriteIconClass = compact ? 'h-4 w-4' : 'h-5 w-5';
     return (
       <div
         key={`${section}:${group.id}:${voice.id}`}
-        className='flex min-h-14 items-center gap-3 pe-4'
+        className={clsx(
+          'flex items-center',
+          compact ? 'min-h-9 gap-2 pe-3' : 'min-h-14 gap-3 pe-4',
+        )}
       >
         {canPreview && (
           <button
@@ -192,7 +200,8 @@ const VoiceList: React.FC<VoiceListProps> = ({
             aria-pressed={!!status}
             onClick={() => preview.toggle(group, voice)}
             className={clsx(
-              'eink-bordered flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors duration-150',
+              'eink-bordered flex shrink-0 items-center justify-center rounded-full transition-colors duration-150',
+              compact ? 'h-7 w-7' : 'h-10 w-10',
               'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
               status
                 ? 'bg-base-content text-base-100 eink-inverted'
@@ -200,11 +209,11 @@ const VoiceList: React.FC<VoiceListProps> = ({
             )}
           >
             {status === 'loading' ? (
-              <PiSpinner className='h-5 w-5 animate-spin' />
+              <PiSpinner className={clsx(previewIconClass, 'animate-spin')} />
             ) : status === 'playing' ? (
-              <MdStop className='h-5 w-5' />
+              <MdStop className={previewIconClass} />
             ) : (
-              <MdPlayArrow className='h-5 w-5' />
+              <MdPlayArrow className={previewIconClass} />
             )}
           </button>
         )}
@@ -214,12 +223,19 @@ const VoiceList: React.FC<VoiceListProps> = ({
           // The Favorites copy shows the check too, but only one row is current.
           aria-current={(isSelected && section !== 'favorites') || undefined}
           onClick={() => (locked ? onUpgrade() : onSelect(group, voice))}
-          className='flex min-w-0 flex-1 items-center gap-2 self-stretch py-2 text-start disabled:cursor-not-allowed'
+          className={clsx(
+            'flex min-w-0 flex-1 items-center self-stretch text-start disabled:cursor-not-allowed',
+            compact ? 'gap-1.5 py-0.5' : 'gap-2 py-2',
+          )}
         >
-          <span className='flex min-w-0 flex-1 flex-col gap-0.5'>
+          <span className={clsx('flex min-w-0 flex-1 flex-col', compact ? 'gap-0' : 'gap-0.5')}>
             <span className='flex min-w-0 items-center gap-1.5'>
               <SettingLabel
-                className={clsx('line-clamp-1! min-w-0', voice.disabled && 'text-base-content/60')}
+                className={clsx(
+                  'line-clamp-1! min-w-0',
+                  compact && 'text-[13px] leading-tight',
+                  voice.disabled && 'text-base-content/60',
+                )}
               >
                 {nameOf(voice)}
               </SettingLabel>
@@ -229,7 +245,12 @@ const VoiceList: React.FC<VoiceListProps> = ({
                 </span>
               )}
             </span>
-            <span className='text-base-content/65 truncate text-[0.85em]'>
+            <span
+              className={clsx(
+                'text-base-content/65 truncate',
+                compact ? 'text-[11px] leading-tight' : 'text-[0.85em]',
+              )}
+            >
               {[
                 getVoiceLanguageName(voice.lang),
                 voice.variant === 'multilingual' && _('Multilingual'),
@@ -264,7 +285,8 @@ const VoiceList: React.FC<VoiceListProps> = ({
               else onSetDefault(group, voice);
             }}
             className={clsx(
-              'shrink-0 rounded-full px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors',
+              'shrink-0 rounded-full font-medium whitespace-nowrap transition-colors',
+              compact ? 'px-2 py-0.5 text-[11px]' : 'px-2.5 py-1 text-xs',
               'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
               isDefault
                 ? 'bg-base-content text-base-100 eink-inverted'
@@ -276,7 +298,7 @@ const VoiceList: React.FC<VoiceListProps> = ({
         )}
         {isNarration(voice) ? (
           // Keeps the check at the same place as in the rows with a heart.
-          <span className='w-10 shrink-0' aria-hidden='true' />
+          <span className={clsx('shrink-0', compact ? 'w-7' : 'w-10')} aria-hidden='true' />
         ) : (
           <button
             type='button'
@@ -288,15 +310,16 @@ const VoiceList: React.FC<VoiceListProps> = ({
             title={isFavorite ? _('Remove from favorites') : _('Add to favorites')}
             onClick={() => toggleFavorite(group, voice)}
             className={clsx(
-              'flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors duration-150',
+              'flex shrink-0 items-center justify-center rounded-full transition-colors duration-150',
+              compact ? 'h-7 w-7' : 'h-10 w-10',
               'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
               isFavorite ? 'text-base-content' : 'text-base-content/50 hover:text-base-content',
             )}
           >
             {isFavorite ? (
-              <MdFavorite className='h-5 w-5' aria-hidden='true' />
+              <MdFavorite className={favoriteIconClass} aria-hidden='true' />
             ) : (
-              <MdFavoriteBorder className='h-5 w-5' aria-hidden='true' />
+              <MdFavoriteBorder className={favoriteIconClass} aria-hidden='true' />
             )}
           </button>
         )}
@@ -304,16 +327,26 @@ const VoiceList: React.FC<VoiceListProps> = ({
     );
   };
 
+  const boxedCompactClass = compact ? '[&>h3]:mb-1 [&>h3]:text-[11px]' : undefined;
+  const boxedCompactInnerClass = compact ? 'ps-3' : undefined;
+
   const renderGroup = ({ group, voices }: (typeof shown)[number]) => (
     <BoxedList
       key={group.id}
       title={group.offline ? `${nameOf(group)} · ${_('Offline')}` : nameOf(group)}
+      className={boxedCompactClass}
+      innerClassName={boxedCompactInnerClass}
     >
       {voices.length > 0 ? (
         voices.map((voice) => renderRow(group, voice, 'group'))
       ) : (
-        <div className='flex min-h-14 items-center justify-between gap-3 py-2 pe-4'>
-          <span className='text-base-content/70 text-sm'>
+        <div
+          className={clsx(
+            'flex items-center justify-between',
+            compact ? 'min-h-10 gap-2 py-1.5 pe-3' : 'min-h-14 gap-3 py-2 pe-4',
+          )}
+        >
+          <span className={clsx('text-base-content/70', compact ? 'text-xs' : 'text-sm')}>
             {_('Service offline — start the local TTS hub and refresh')}
           </span>
           {onRefresh && (
@@ -333,34 +366,44 @@ const VoiceList: React.FC<VoiceListProps> = ({
     </BoxedList>
   );
 
-  return (
-    <div className='flex w-full flex-col gap-4'>
-      {hasGenders && (
-        <div
-          role='radiogroup'
-          aria-label={_('Gender')}
-          className='bg-base-200 eink-bordered inline-flex items-center self-start rounded-full p-0.5'
+  const genderRadioGroup = (
+    <div
+      role='radiogroup'
+      aria-label={_('Gender')}
+      className='bg-base-200 eink-bordered inline-flex items-center self-start rounded-full p-0.5'
+    >
+      {(['all', 'female', 'male'] as const).map((value) => (
+        <button
+          key={value}
+          type='button'
+          role='radio'
+          aria-checked={effectiveGender === value}
+          onClick={() => setGender(value)}
+          className={clsx(
+            'flex items-center justify-center rounded-full font-medium transition-colors',
+            compact ? 'h-7 px-3 text-xs' : 'h-9 px-4 text-[0.85em]',
+            'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
+            effectiveGender === value
+              ? 'bg-base-300 text-base-content eink-inverted shadow-xs'
+              : 'text-base-content/60 hover:text-base-content',
+          )}
         >
-          {(['all', 'female', 'male'] as const).map((value) => (
-            <button
-              key={value}
-              type='button'
-              role='radio'
-              aria-checked={effectiveGender === value}
-              onClick={() => setGender(value)}
-              className={clsx(
-                'flex h-9 items-center justify-center rounded-full px-4 text-[0.85em] font-medium transition-colors',
-                'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
-                effectiveGender === value
-                  ? 'bg-base-300 text-base-content eink-inverted shadow-xs'
-                  : 'text-base-content/60 hover:text-base-content',
-              )}
-            >
-              {genderLabel(value)}
-            </button>
-          ))}
-        </div>
-      )}
+          {genderLabel(value)}
+        </button>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className={clsx('flex w-full flex-col', compact ? 'gap-1.5' : 'gap-4')}>
+      {hasGenders &&
+        (compact ? (
+          <div className='not-eink:bg-base-100/95 not-eink:backdrop-blur-xs eink:bg-base-100 sticky top-0 z-10 pt-0.5 pb-1'>
+            {genderRadioGroup}
+          </div>
+        ) : (
+          genderRadioGroup
+        ))}
       {shown.length === 0 && (
         <p className='text-base-content/70 px-4 py-6 text-center'>
           {favoritesOnly && candidateGroups.length === 0
@@ -372,7 +415,11 @@ const VoiceList: React.FC<VoiceListProps> = ({
       )}
       {narration.map(renderGroup)}
       {favoriteRows.length > 0 && (
-        <BoxedList title={_('Favorites')}>
+        <BoxedList
+          title={_('Favorites')}
+          className={boxedCompactClass}
+          innerClassName={boxedCompactInnerClass}
+        >
           {favoriteRows.map(({ group, voice }) => renderRow(group, voice, 'favorites'))}
         </BoxedList>
       )}

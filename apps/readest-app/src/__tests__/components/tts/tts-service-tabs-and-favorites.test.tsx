@@ -95,6 +95,7 @@ vi.mock('@/utils/misc', async (importOriginal) => ({
 }));
 
 import TTSPlayerSheet from '@/app/reader/components/tts/TTSPlayerSheet';
+import VoiceServiceTabs from '@/components/tts/VoiceServiceTabs';
 import TTSVoicesPage from '@/components/settings/TTSVoicesPage';
 import { TTSUtils } from '@/services/tts/TTSUtils';
 
@@ -433,5 +434,37 @@ describe('Per-service filter tabs (sectionKey) and dedicated Favorites tab', () 
     fireEvent.click(within(tablist).getByRole('tab', { name: 'Favorites' }));
     expect(await screen.findByText('MiniMax 少女音 Turbo')).toBeTruthy();
     expect(screen.queryByText('清甜少女音')).toBeNull();
+  });
+
+  it('hides native horizontal scrollbars in scrollable VoiceServiceTabs and supports wrapped compact mode', () => {
+    const { rerender } = render(
+      <VoiceServiceTabs
+        groups={FIVE_SERVICE_GROUPS}
+        activeSection=''
+        onSelectSection={vi.fn()}
+        scrollable={true}
+      />,
+    );
+
+    const scrollableTablist = screen.getByRole('tablist', { name: 'Voice Services' });
+    expect(scrollableTablist.className).toContain('overflow-x-auto');
+    expect(scrollableTablist.className).toContain('[scrollbar-width:none]');
+    expect(scrollableTablist.className).toContain('[-ms-overflow-style:none]');
+    expect(scrollableTablist.className).toContain('[&::-webkit-scrollbar]:hidden');
+
+    rerender(
+      <VoiceServiceTabs
+        groups={FIVE_SERVICE_GROUPS}
+        activeSection=''
+        onSelectSection={vi.fn()}
+        scrollable={false}
+        compact
+      />,
+    );
+
+    const wrappedTablist = screen.getByRole('tablist', { name: 'Voice Services' });
+    expect(wrappedTablist.className).toContain('flex-wrap');
+    expect(wrappedTablist.className).not.toContain('flex-nowrap');
+    expect(within(wrappedTablist).getByRole('tab', { name: 'All' }).className).toContain('h-7');
   });
 });

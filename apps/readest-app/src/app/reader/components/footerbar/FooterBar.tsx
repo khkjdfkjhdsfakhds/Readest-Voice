@@ -32,6 +32,9 @@ import { isTurnTaken } from '../../utils/readerTurn';
 import { RSVPControl } from '../rsvp';
 import MobileFooterBar from './MobileFooterBar';
 import DesktopFooterBar from './DesktopFooterBar';
+import VoiceDesktopFooterBar from './VoiceDesktopFooterBar';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
+import { dismissBookHud } from '../../utils/hud';
 import { getFooterBarPosition, HORIZONTAL_SCROLLBAR_LIFT } from './position';
 import TTSControl from '../tts/TTSControl';
 
@@ -57,6 +60,9 @@ const FooterBar: React.FC<FooterBarProps> = ({
   // re-renders with its panels and buttons. It follows its book's view state (settings, the view).
   const hoveredBookKey = useReaderStore((s) => s.hoveredBookKey);
   const setHoveredBookKey = useReaderStore((s) => s.setHoveredBookKey);
+  const hudLockedBookKey = useReaderStore((s) => s.hudLockedBookKey ?? null);
+  const openLockedHud = useReaderStore((s) => s.openLockedHud);
+  const dismissHud = useReaderStore((s) => s.dismissHud);
   const bottomBarTab = useReaderStore((s) => s.bottomBarTab);
   const setBottomBarTab = useReaderStore((s) => s.setBottomBarTab);
   const getView = useReaderStore((s) => s.getView);
@@ -73,7 +79,6 @@ const FooterBar: React.FC<FooterBarProps> = ({
   const releaseBackKeyInterception = useDeviceControlStore((s) => s.releaseBackKeyInterception);
 
   const view = getView(bookKey);
-  const viewState = getViewState(bookKey);
   const viewSettings = getViewSettings(bookKey);
 
   const actionTab = hoveredBookKey === bookKey ? bottomBarTab : '';
@@ -170,26 +175,56 @@ const FooterBar: React.FC<FooterBarProps> = ({
     view?.history.forward();
   }, [view]);
 
+  const isVoiceMode = isVoiceAppLocal();
+  const isMobile = appService?.isMobile || window.innerWidth < 640;
+  const suppressHoverUntilRef = useRef(0);
+
+  const closeBookHud = useCallback(() => {
+    if (isVoiceMode && !isMobile) {
+      suppressHoverUntilRef.current = Date.now() + 600;
+    }
+    dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
+  }, [bookKey, dismissHud, isMobile, isVoiceMode, setHoveredBookKey]);
+
   const handleSpeakText = useCallback(async () => {
     const viewState = getViewState(bookKey);
     if (!view || !getBookProgress(bookKey) || !viewState) return;
 
+    if (isVoiceMode) {
+      closeBookHud();
+      if (viewState.ttsEnabled) {
+        eventDispatcher.dispatch('tts-open-dashboard', { bookKey, view: 'controls' });
+      } else {
+        eventDispatcher.dispatch('tts-speak', { bookKey });
+      }
+      return;
+    }
+
     const eventType = viewState.ttsEnabled ? 'tts-stop' : 'tts-speak';
     eventDispatcher.dispatch(eventType, { bookKey });
-  }, [view, getViewState, bookKey]);
+  }, [view, getViewState, bookKey, isVoiceMode, closeBookHud]);
+
+  const isHudLockedForBook = isVoiceMode && hudLockedBookKey === bookKey;
+  const hasForeignHudLock =
+    isVoiceMode &&
+    ((!!hudLockedBookKey && hudLockedBookKey !== bookKey) ||
+      (!!bottomBarTab && !!hoveredBookKey && hoveredBookKey !== bookKey));
+  const isHudPinnedOpen =
+    isHudLockedForBook || (isVoiceMode && hoveredBookKey === bookKey && bottomBarTab !== '');
 
   const handleSetActionTab = useCallback(
     (tab: string) => {
       const config = getConfig(bookKey);
-      setBottomBarTab(bottomBarTab === tab ? '' : tab);
 
       if (tab === 'tts') {
-        if (viewState?.ttsEnabled) {
-          setHoveredBookKey('');
+        if (isVoiceMode || getViewState(bookKey)?.ttsEnabled) {
+          closeBookHud();
+        } else {
+          setBottomBarTab('');
         }
         handleSpeakText();
       } else if (tab === 'toc') {
-        setHoveredBookKey('');
+        closeBookHud();
         if (config?.viewSettings) {
           setConfig(bookKey, { viewSettings: { ...config.viewSettings, sideBarTab: 'toc' } });
         }
@@ -197,7 +232,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
         setSearchBarVisible(false);
         setSideBarVisible(true);
       } else if (tab === 'note') {
-        setHoveredBookKey('');
+        closeBookHud();
         setSideBarBookKey(bookKey);
         setSideBarVisible(true);
         if (config?.viewSettings) {
@@ -205,19 +240,27 @@ const FooterBar: React.FC<FooterBarProps> = ({
             viewSettings: { ...config.viewSettings, sideBarTab: 'annotations' },
           });
         }
+      } else {
+        const nextTab = bottomBarTab === tab ? '' : tab;
+        if (nextTab && isVoiceMode) {
+          openLockedHud?.(bookKey);
+        }
+        setBottomBarTab(nextTab);
       }
     },
     [
       getConfig,
+      getViewState,
       bookKey,
       bottomBarTab,
-      viewState?.ttsEnabled,
+      isVoiceMode,
+      openLockedHud,
       setConfig,
       setBottomBarTab,
       setSideBarVisible,
       setSideBarBookKey,
       setSearchBarVisible,
-      setHoveredBookKey,
+      closeBookHud,
       handleSpeakText,
     ],
   );
@@ -245,42 +288,59 @@ const FooterBar: React.FC<FooterBarProps> = ({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent | CustomEvent) => {
+      const liveBottomBarTab = useReaderStore.getState().bottomBarTab;
       if (event instanceof CustomEvent) {
         if (event.detail.keyName === 'Back') {
-          setHoveredBookKey('');
+          if (liveBottomBarTab && hoveredBookKey === bookKey) {
+            setBottomBarTab('');
+          } else {
+            closeBookHud();
+          }
           (document.activeElement as HTMLElement)?.blur();
           return true;
         }
       } else {
         if (event.key === 'Escape') {
-          setHoveredBookKey('');
+          if (liveBottomBarTab && hoveredBookKey === bookKey) {
+            setBottomBarTab('');
+          } else {
+            closeBookHud();
+          }
           (document.activeElement as HTMLElement)?.blur();
         }
         event.stopPropagation();
       }
       return false;
     },
-    [setHoveredBookKey],
+    [bookKey, closeBookHud, hoveredBookKey, setBottomBarTab],
   );
 
-  useEffect(() => {
-    if (!appService?.isAndroidApp) return;
+  const handleKeyDownRef = useRef(handleKeyDown);
+  handleKeyDownRef.current = handleKeyDown;
+  const isActiveHoverForBook = hoveredBookKey === bookKey;
 
-    if (hoveredBookKey) {
-      acquireBackKeyInterception();
-      eventDispatcher.onSync('native-key-down', handleKeyDown);
-    }
+  useEffect(() => {
+    if (!appService?.isAndroidApp || !isActiveHoverForBook) return;
+
+    const listener = (event: CustomEvent) => handleKeyDownRef.current(event);
+    acquireBackKeyInterception();
+    eventDispatcher.onSync('native-key-down', listener);
     return () => {
-      if (hoveredBookKey) {
-        releaseBackKeyInterception();
-        eventDispatcher.offSync('native-key-down', handleKeyDown);
-      }
+      releaseBackKeyInterception();
+      eventDispatcher.offSync('native-key-down', listener);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hoveredBookKey]);
+  }, [appService?.isAndroidApp, isActiveHoverForBook]);
 
   const footerBarRef = useRef<HTMLDivElement>(null);
   useSpatialNavigation(footerBarRef, isVisible);
+
+  useEffect(() => {
+    if (isVisible) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (active && footerBarRef.current?.contains(active)) {
+      active.blur();
+    }
+  }, [isVisible]);
 
   const forceMobileLayout = isForcedMobileLayout(appService?.isMobile, isIPhoneDuo);
 
@@ -305,8 +365,10 @@ const FooterBar: React.FC<FooterBarProps> = ({
     progressFraction,
     navigationHandlers,
     forceMobileLayout,
+    isVisible,
     onSetActionTab: handleSetActionTab,
     onSpeakText: handleSpeakText,
+    onCloseHud: closeBookHud,
   };
 
   const needHorizontalScroll =
@@ -314,9 +376,13 @@ const FooterBar: React.FC<FooterBarProps> = ({
     (isFixedLayout && viewSettings?.zoomLevel && viewSettings.zoomLevel > 100);
 
   const containerClasses = clsx(
-    'footer-bar shadow-xs bottom-0 start-0 z-10 flex w-full flex-col',
-    !forceMobileLayout && 'sm:h-[52px] sm:bg-base-100 not-eink:sm:border-none',
-    'not-eink:border-base-300/50 eink:border-base-content border-t',
+    'footer-bar bottom-0 start-0 z-10 flex w-full flex-col',
+    !forceMobileLayout && isVoiceMode
+      ? 'sm:h-auto sm:border-none sm:bg-transparent sm:shadow-none max-sm:shadow-xs max-sm:border-t max-sm:not-eink:border-base-300/50 max-sm:eink:border-base-content'
+      : [
+          'shadow-xs not-eink:border-base-300/50 eink:border-base-content border-t',
+          !forceMobileLayout && 'sm:h-[52px] sm:bg-base-100 not-eink:sm:border-none',
+        ],
     'transition-[opacity,transform] duration-300',
     position,
     appService?.hasRoundedWindow &&
@@ -327,16 +393,18 @@ const FooterBar: React.FC<FooterBarProps> = ({
     isHoveredAnim && 'hover-bar-anim',
     !forceMobileLayout &&
       (needHorizontalScroll
-        ? [HORIZONTAL_SCROLLBAR_LIFT, 'sm:h-10! sm:justify-end']
-        : 'sm:justify-center'),
+        ? [HORIZONTAL_SCROLLBAR_LIFT, isVoiceMode ? 'sm:justify-end' : 'sm:h-10! sm:justify-end']
+        : isVoiceMode
+          ? 'sm:justify-end'
+          : 'sm:justify-center'),
     isVisible
-      ? 'pointer-events-auto translate-y-0 opacity-100'
+      ? isVoiceMode && !forceMobileLayout
+        ? 'pointer-events-auto sm:pointer-events-none translate-y-0 opacity-100'
+        : 'pointer-events-auto translate-y-0 opacity-100'
       : forceMobileLayout
         ? 'pointer-events-none translate-y-full opacity-0'
         : 'pointer-events-none translate-y-full opacity-0 sm:translate-y-0',
   );
-
-  const isMobile = appService?.isMobile || window.innerWidth < 640;
 
   return (
     <>
@@ -347,22 +415,36 @@ const FooterBar: React.FC<FooterBarProps> = ({
         className={clsx(
           'absolute bottom-0 start-0 z-10 flex h-[52px] w-full',
           needHorizontalScroll && [HORIZONTAL_SCROLLBAR_LIFT, 'sm:h-7!'],
-          isMobile || annotationHovered ? 'pointer-events-none' : '',
+          isMobile || annotationHovered || (isVoiceMode && isHudLockedForBook)
+            ? 'pointer-events-none'
+            : '',
         )}
-        onMouseEnter={() => !isMobile && setHoveredBookKey(bookKey)}
-        onTouchStart={() => !isMobile && setHoveredBookKey(bookKey)}
+        onMouseEnter={() =>
+          !isMobile &&
+          !hasForeignHudLock &&
+          Date.now() >= suppressHoverUntilRef.current &&
+          setHoveredBookKey(bookKey)
+        }
+        onTouchStart={() => !isMobile && !hasForeignHudLock && setHoveredBookKey(bookKey)}
         // A pointer that crosses the strip straight into the book (coming up
-        // from a taskbar that covers most of it) never enters the footer, so
-        // the footer's own mouseleave never comes (#6999).
+        // from a taskbar that covers most of it, #6999) never enters the
+        // footer, so the footer's own mouseleave never comes (#6999).
         onMouseLeave={(e) => {
-          const rect = footerBarRef.current?.getBoundingClientRect();
+          const footerEl = footerBarRef.current;
+          const hitEl =
+            isVoiceMode && !forceMobileLayout
+              ? (footerEl?.querySelector<HTMLElement>('[data-voice-footer-dock]') ?? footerEl)
+              : footerEl;
+          const rect = hitEl?.getBoundingClientRect();
           const inFooter =
             !!rect &&
             e.clientX >= rect.left &&
             e.clientX < rect.right &&
             e.clientY >= rect.top &&
             e.clientY < rect.bottom;
-          if (!isMobile && !inFooter) setHoveredBookKey('');
+          if (!isMobile && !inFooter && !hasForeignHudLock && !isHudPinnedOpen) {
+            setHoveredBookKey('');
+          }
         }}
       />
 
@@ -371,6 +453,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
         ref={footerBarRef}
         role='contentinfo'
         aria-label={_('Footer Bar')}
+        inert={!isVisible}
         className={containerClasses}
         // Android's navigation buttons (#9231): the desktop row, on a tablet in
         // landscape, sits above them. The mobile layout reaches behind them and
@@ -387,18 +470,30 @@ const FooterBar: React.FC<FooterBarProps> = ({
                 : undefined
         }
         onFocus={() =>
-          !appService?.isMobile && !isWindowFocusRestore() && setHoveredBookKey(bookKey)
+          !appService?.isMobile &&
+          isVisible &&
+          !isWindowFocusRestore() &&
+          !hasForeignHudLock &&
+          setHoveredBookKey(bookKey)
         }
-        onMouseLeave={() => window.innerWidth >= 640 && setHoveredBookKey('')}
+        onMouseLeave={() => {
+          if (window.innerWidth >= 640 && !hasForeignHudLock && !isHudPinnedOpen) {
+            setHoveredBookKey('');
+          }
+        }}
       >
         {showTools && (
           <>
             <MobileFooterBar {...commonProps} />
-            <DesktopFooterBar {...commonProps} />
+            {isVoiceMode ? (
+              <VoiceDesktopFooterBar {...commonProps} />
+            ) : (
+              <DesktopFooterBar {...commonProps} />
+            )}
           </>
         )}
       </div>
-      {isVisible && needHorizontalScroll && (
+      {isVisible && needHorizontalScroll && !isVoiceMode && (
         <div className='bg-base-100 pointer-events-none absolute bottom-0 start-0 hidden h-[17px] w-full sm:block' />
       )}
 

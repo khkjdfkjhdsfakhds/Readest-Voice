@@ -39,6 +39,7 @@ import { SIZE_PER_LOC, SIZE_PER_TIME_UNIT } from '@/services/constants';
 import { getChapterScreensVersion, subscribeChapterScreens } from '@/utils/chapterScreens';
 import { getScreenPageInfo, usesScreenPages } from '../utils/screenPages';
 import { useMedianPageDurationSecs } from '@/hooks/useMedianPageDurationSecs';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 
 // Private-use characters standing in for the time and the page count in a
 // translated readout; no translation contains them.
@@ -108,6 +109,13 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
   const view = getView(bookKey);
   const bookData = getBookData(bookKey);
   const viewSettings = getViewSettings(bookKey)!;
+  const isVertical = viewSettings.vertical;
+  const isVoiceHudHidden = useReaderStore(
+    (s) =>
+      isVoiceAppLocal() &&
+      !isVertical &&
+      (s.hoveredBookKey === bookKey || s.hudLockedBookKey === bookKey),
+  );
   // Reactive: this is the on-screen footer that has to refresh on every
   // page turn. Reads from readerProgressStore only: the reading position, or
   // the page a native turn is capturing under its cover.
@@ -116,8 +124,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
   const progress = preview?.progress ?? liveProgress;
   const { section, pageinfo } = progress || {};
 
-  const showDoubleBorder = viewSettings.vertical && viewSettings.doubleBorder;
-  const isVertical = viewSettings.vertical;
+  const showDoubleBorder = isVertical && viewSettings.doubleBorder;
   const isEink = viewSettings.isEink;
   const { progressStyle: readingProgressStyle } = viewSettings;
 
@@ -388,7 +395,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
           ? 'text-white/75 mix-blend-difference'
           : 'text-base-content',
         isVertical ? 'writing-vertical-rl leading-tight' : 'w-full',
-        hidden && !belowPages && 'invisible',
+        ((hidden && !belowPages) || isVoiceHudHidden) && 'invisible',
       )}
       aria-label={[
         progress

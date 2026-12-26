@@ -29,6 +29,8 @@ export interface FooterBarChildProps {
   gridInsets: Insets;
   actionTab: string;
   forceMobileLayout: boolean;
+  isVisible?: boolean;
   onSetActionTab: (tab: string) => void;
   onSpeakText: () => void;
+  onCloseHud?: () => void;
 }

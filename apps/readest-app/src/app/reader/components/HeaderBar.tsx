@@ -29,6 +29,8 @@ import { getHeaderTriggerHeight, getHorizontalInsetStyle } from '@/utils/insets'
 import { getBookDataAttributes } from '@/utils/book';
 import { eventDispatcher } from '@/utils/event';
 import { getDirFromUILanguage } from '@/utils/rtl';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
+import { dismissBookHud } from '../utils/hud';
 import { isForcedMobileLayout } from '../utils/mobileLayout';
 import { HighlighterIcon } from '@/components/HighlighterIcon';
 import Button from '@/components/Button';
@@ -77,9 +79,12 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
   // re-renders with all its buttons. It follows its book's view state (its settings, the view).
   const bookKeys = useReaderStore((s) => s.bookKeys);
   const hoveredBookKey = useReaderStore((s) => s.hoveredBookKey);
+  const hudLockedBookKey = useReaderStore((s) => s.hudLockedBookKey ?? null);
+  const bottomBarTab = useReaderStore((s) => s.bottomBarTab ?? '');
   const getView = useReaderStore((s) => s.getView);
   const getViewSettings = useReaderStore((s) => s.getViewSettings);
   const setHoveredBookKey = useReaderStore((s) => s.setHoveredBookKey);
+  const dismissHud = useReaderStore((s) => s.dismissHud);
   useBookViewState(bookKey);
   const firstPageShown = useFirstPageShown(bookKey);
   const { isDarkMode, systemUIVisible, statusBarHeight, isIPhoneDuo, navigationBarInsets } =
@@ -131,10 +136,27 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
   const highlightColor = settings.globalReadSettings.highlightStyles[highlightStyle];
   const highlightHexColor = getHighlightColorHex(settings, highlightColor);
 
+  const isVoiceMode = isVoiceAppLocal();
+  const isHudLockedForBook = isVoiceMode && hudLockedBookKey === bookKey;
+  const hasForeignHudLock =
+    isVoiceMode &&
+    ((!!hudLockedBookKey && hudLockedBookKey !== bookKey) ||
+      (!!bottomBarTab && !!hoveredBookKey && hoveredBookKey !== bookKey));
+  const isHudPinnedOpen =
+    isHudLockedForBook ||
+    (isVoiceMode && hoveredBookKey === bookKey && bottomBarTab !== '') ||
+    isDropdownOpen;
+
   const handleToggleDropdown = (isOpen: boolean) => {
     setIsDropdownOpen(isOpen);
     onDropdownOpenChange?.(isOpen);
-    if (!isOpen) setHoveredBookKey('');
+    if (
+      !isOpen &&
+      !isHudLockedForBook &&
+      !(isVoiceMode && hoveredBookKey === bookKey && bottomBarTab !== '')
+    ) {
+      setHoveredBookKey('');
+    }
   };
 
   const handleAnnotationQuickActionSelect = (action: AnnotationToolType | null) => {
@@ -187,6 +209,17 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
     );
   }, []);
 
+  const handleHeaderMouseLeave = (e: React.MouseEvent) => {
+    if (
+      !appService?.isMobile &&
+      !hasForeignHudLock &&
+      !isHudPinnedOpen &&
+      isMouseOutsideHeader(e.clientX, e.clientY)
+    ) {
+      setHoveredBookKey('');
+    }
+  };
+
   const isHeaderCompact = headerWidth > 0 && headerWidth < 350;
   const insets = window.innerWidth < 640 ? screenInsets : gridInsets;
   const isHeaderVisible = hoveredBookKey === bookKey || isDropdownOpen;
@@ -212,7 +245,10 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
         // swallowed long presses on text rendered there (#5429) — children
         // that take input restore pointer-events themselves.
         'pointer-events-none left-0 top-0 w-full',
-        isHeaderVisible && 'bg-base-100',
+        isHeaderVisible &&
+          (isVoiceMode && window.innerWidth < 640
+            ? 'not-eink:bg-base-100/95 not-eink:backdrop-blur-md eink:bg-base-100'
+            : 'bg-base-100'),
         window.innerWidth < 640 ? 'fixed z-20' : 'absolute',
       )}
       style={{
@@ -237,20 +273,23 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
           isMobile || annotationHovered ? 'pointer-events-none' : 'pointer-events-auto',
         )}
         style={{ height: `${triggerHeight}px` }}
-        onClick={() => setHoveredBookKey(bookKey)}
-        onMouseEnter={() => !appService?.isMobile && setHoveredBookKey(bookKey)}
-        onTouchStart={() => !appService?.isMobile && setHoveredBookKey(bookKey)}
+        onClick={() => !hasForeignHudLock && setHoveredBookKey(bookKey)}
+        onMouseEnter={() =>
+          !appService?.isMobile && !hasForeignHudLock && setHoveredBookKey(bookKey)
+        }
+        onTouchStart={() =>
+          !appService?.isMobile && !hasForeignHudLock && setHoveredBookKey(bookKey)
+        }
         // A pointer that crosses the strip straight into the book never enters
         // the header, so the header's own mouseleave never comes (#6999).
-        onMouseLeave={(e) => {
-          if (!appService?.isMobile && isMouseOutsideHeader(e.clientX, e.clientY)) {
-            setHoveredBookKey('');
-          }
-        }}
+        onMouseLeave={handleHeaderMouseLeave}
       />
       <div
         className={clsx(
-          'bg-base-100 absolute left-0 right-0 top-0 z-10',
+          isVoiceMode
+            ? 'not-eink:bg-base-100/95 not-eink:backdrop-blur-md eink:bg-base-100'
+            : 'bg-base-100',
+          'absolute left-0 right-0 top-0 z-10',
           appService?.hasRoundedWindow &&
             (uiRtl ? 'rounded-window-top-left' : 'rounded-window-top-right'),
           isHeaderVisible ? 'visible' : 'hidden',
@@ -264,7 +303,10 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
         role='banner'
         aria-label={_('Header Bar')}
         className={clsx(
-          `header-bar bg-base-100 absolute top-0 flex h-11 w-full items-center`,
+          'header-bar absolute top-0 flex h-11 w-full items-center',
+          isVoiceMode
+            ? 'not-eink:bg-base-100/95 not-eink:backdrop-blur-md border-b border-base-content/10 eink:bg-base-100'
+            : 'bg-base-100',
           // The desktop wrapper has no z-index, so at z-10 the open menu ties
           // with the page chrome rendered later (the footer's tap strip) and
           // loses where they overlap (#7966).
@@ -293,15 +335,19 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
           ...getHorizontalInsetStyle(insets, isIPhoneDuo || !!navigationBarInsets, 16),
         }}
         onFocus={() =>
-          !appService?.isMobile && !isWindowFocusRestore() && setHoveredBookKey(bookKey)
+          !appService?.isMobile &&
+          !isWindowFocusRestore() &&
+          !hasForeignHudLock &&
+          setHoveredBookKey(bookKey)
         }
-        onMouseLeave={(e) => {
-          if (!appService?.isMobile && isMouseOutsideHeader(e.clientX, e.clientY)) {
-            setHoveredBookKey('');
-          }
-        }}
+        onMouseLeave={handleHeaderMouseLeave}
       >
-        <div className='header-tools-start bg-base-100 sidebar-bookmark-toggler z-20 flex h-full min-w-0 items-center gap-x-4 pe-2 max-[350px]:gap-x-2'>
+        <div
+          className={clsx(
+            'header-tools-start sidebar-bookmark-toggler z-20 flex h-full min-w-0 items-center gap-x-4 pe-2 max-[350px]:gap-x-2',
+            isVoiceMode ? 'bg-transparent' : 'bg-base-100',
+          )}
+        >
           {/* h-full so this scroller spans the whole bar: `overflow-x-auto`
               also clips vertically, and shrink-wrapped to the 32px icons it
               cut the buttons' touch halos back down to 32px (#5401). */}
@@ -388,7 +434,8 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
               role='contentinfo'
               aria-label={_('Title') + ' - ' + bookTitle}
               className={clsx(
-                'header-title z-15 bg-base-100 pointer-events-none hidden flex-1 items-center justify-center sm:flex',
+                'header-title z-15 pointer-events-none hidden flex-1 items-center justify-center sm:flex',
+                isVoiceMode ? 'bg-transparent' : 'bg-base-100',
                 !windowButtonVisible && 'absolute inset-0',
                 isHeaderCompact && 'hidden!',
               )}
@@ -405,7 +452,12 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
               </div>
             </div>
 
-            <div className='header-tools-end bg-base-100 z-20 ms-auto flex h-full min-w-max items-center gap-x-4 ps-2 max-[350px]:gap-x-2'>
+            <div
+              className={clsx(
+                'header-tools-end z-20 ms-auto flex h-full min-w-max items-center gap-x-4 ps-2 max-[350px]:gap-x-2',
+                isVoiceMode ? 'bg-transparent' : 'bg-base-100',
+              )}
+            >
               <TranslationToggler bookKey={bookKey} />
               <NotebookToggler bookKey={bookKey} />
               <Dropdown
@@ -440,7 +492,7 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
                 showMaximize={bookKeys.length == 1 && windowButtonVisible}
                 closeButtonLabel={_('Close Book')}
                 onClose={() => {
-                  setHoveredBookKey(null);
+                  dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
                   onCloseBook(bookKey);
                 }}
               />

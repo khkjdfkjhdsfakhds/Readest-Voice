@@ -485,6 +485,10 @@ describe('Local privacy lock Retry / Switch Voice UI and manual Refresh Voices',
       'Selected local voice does not support this language. Playback paused without falling back to cloud.',
       'Blocked non-local target URL for offline TTS service. Playback paused to protect privacy.',
       'Cloud TTS request timed out. Playback paused to avoid duplicate charges — tap Retry to try again.',
+      'Choose Voice & Model',
+      'Switch Voice / Model',
+      'Voice & Model',
+      'Open Switch Voice / Model and tap a heart for 1-click quick switching here.',
     ];
     for (const key of requiredKeys) {
       expect(zh[key], `Missing zh-CN translation for "${key}"`).toBeTruthy();

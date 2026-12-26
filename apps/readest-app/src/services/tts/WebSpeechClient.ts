@@ -102,6 +102,10 @@ export class WebSpeechClient implements TTSClient {
   #rate = 1.0;
   #pitch = 1.0;
   #volume = TTSUtils.getVolume?.() ?? 1.0;
+  #voicesTimer: ReturnType<typeof setTimeout> | null = null;
+  #voicesHandler: (() => void) | null = null;
+  #resolveInitWait: (() => void) | null = null;
+  #shutdownRequested = false;
 
   #synth = window.speechSynthesis;
 
@@ -110,16 +114,34 @@ export class WebSpeechClient implements TTSClient {
   }
 
   async init() {
+    this.#shutdownRequested = false;
     if (!this.#synth) {
       this.initialized = false;
       return this.initialized;
     }
     await new Promise<void>((resolve) => {
       let settled = false;
+      const cleanupWait = () => {
+        if (this.#voicesTimer) {
+          clearTimeout(this.#voicesTimer);
+          this.#voicesTimer = null;
+        }
+        if (this.#voicesHandler && this.#synth?.onvoiceschanged === this.#voicesHandler) {
+          this.#synth.onvoiceschanged = null;
+        }
+        this.#voicesHandler = null;
+        this.#resolveInitWait = null;
+      };
+      this.#resolveInitWait = () => {
+        if (settled) return;
+        settled = true;
+        cleanupWait();
+        resolve();
+      };
       const populateVoices = () => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        cleanupWait();
         this.#voices = this.#synth.getVoices().map((voice) => {
           const webSpeechVoice = voice as WebSpeechVoice;
           webSpeechVoice.id = voice.voiceURI || voice.name;
@@ -134,7 +156,7 @@ export class WebSpeechClient implements TTSClient {
       // and never fires 'voiceschanged'. Waiting forever wedges the whole of
       // TTSController.init(), which takes every other engine down with it —
       // including recorded narration, which needs no system voice at all.
-      const timer = setTimeout(() => {
+      this.#voicesTimer = setTimeout(() => {
         if (settled) return;
         console.warn('[TTS] no Web Speech voices reported; continuing without them');
         populateVoices();
@@ -143,12 +165,18 @@ export class WebSpeechClient implements TTSClient {
       if (this.#synth.getVoices().length > 0) {
         populateVoices();
       } else if (this.#synth.onvoiceschanged !== undefined) {
+        this.#voicesHandler = populateVoices;
         this.#synth.onvoiceschanged = populateVoices;
       } else {
         console.warn('Voiceschanged event not supported.');
         populateVoices();
       }
     });
+    if (this.#shutdownRequested) {
+      this.initialized = false;
+      this.#voices = [];
+      return false;
+    }
     this.initialized = true;
     return this.initialized;
   }
@@ -220,7 +248,7 @@ export class WebSpeechClient implements TTSClient {
   }
 
   async stop() {
-    this.#synth.cancel();
+    this.#synth?.cancel();
   }
 
   setPrimaryLang(lang: string) {
@@ -337,8 +365,14 @@ export class WebSpeechClient implements TTSClient {
     return this.#speakingLang;
   }
 
+  get hasPendingInit(): boolean {
+    return this.#resolveInitWait !== null;
+  }
+
   async shutdown(): Promise<void> {
+    this.#shutdownRequested = true;
     this.initialized = false;
+    this.#resolveInitWait?.();
     this.#voices = [];
     await this.stop();
   }

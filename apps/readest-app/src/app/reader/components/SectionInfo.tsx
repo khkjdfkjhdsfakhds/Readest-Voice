@@ -63,7 +63,8 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
   // The page a native turn is capturing under its cover, as in ProgressBar.
   const preview = usePagePreview(bookKey);
   const section = preview ? preview.progress.sectionLabel : liveSection;
-  const { hoveredBookKey, getView, getViewSettings, setHoveredBookKey } = useReaderStore();
+  const { hoveredBookKey, getView, getViewSettings, setHoveredBookKey, openLockedHud } =
+    useReaderStore();
   const { systemUIVisible, statusBarHeight, isIPhoneDuo } = useThemeStore();
   const getBookData = useBookDataStore((s) => s.getBookData);
   const viewSettings = getViewSettings(bookKey)!;
@@ -127,7 +128,11 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
 
   const handleSectionClick = () => {
     if (eventDispatcher.dispatchSync('iframe-single-click')) return;
-    setHoveredBookKey(bookKey);
+    if (isVoiceAppLocal() && openLockedHud) {
+      openLockedHud(bookKey);
+    } else {
+      setHoveredBookKey(bookKey);
+    }
   };
 
   return (

@@ -60,6 +60,7 @@ export interface TTSCapabilities {
 export interface TTSClient {
   name: string;
   initialized: boolean;
+  readonly hasPendingInit?: boolean;
   init(): Promise<boolean>;
   shutdown(): Promise<void>;
   speak(ssml: string, signal: AbortSignal, preload?: boolean): AsyncIterable<TTSMessageEvent>;

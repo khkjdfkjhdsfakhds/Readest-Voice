@@ -156,7 +156,7 @@ import ImageViewer from './ImageViewer';
 import ImageContextMenu from './ImageContextMenu';
 import TableViewer from './TableViewer';
 import ExternalLinkConfirm from './ExternalLinkConfirm';
-import { getTTSMiniPlayerClearance } from '../utils/ttsMiniPlayerPosition';
+import { getTTSPageReservationClearance } from '../utils/ttsMiniPlayerPosition';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
 
 declare global {
@@ -317,6 +317,10 @@ const FoliateViewer: React.FC<{
   const relocateTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSampledSpineRef = useRef<number | null>(null);
   const appliedLayoutSignatureRef = useRef('');
+  const lastRendererAttrsRef = useRef<{
+    renderer: unknown;
+    attrs: Map<string, string | null>;
+  }>({ renderer: null, attrs: new Map() });
   const cancelRelocateScheduled = useCallback(() => {
     if (relocateTimeoutRef.current != null) {
       clearTimeout(relocateTimeoutRef.current);
@@ -531,7 +535,30 @@ const FoliateViewer: React.FC<{
   // expand()) without touching the settings value, so the loaded fonts are
   // part of the key.
   const settingsFingerprint = viewSettings
-    ? JSON.stringify(viewSettings) + '|' + JSON.stringify(getLoadedFonts())
+    ? JSON.stringify(
+        isVoiceAppLocal()
+          ? {
+              ...viewSettings,
+              ttsLocation: undefined,
+              ttsVoice: undefined,
+              ttsUseNarration: undefined,
+              ttsRate: undefined,
+              ttsSentenceGap: undefined,
+              ttsParagraphGap: undefined,
+              ttsPlayerStyle: undefined,
+              ttsHighlightOptions: undefined,
+              ttsHighlightGranularity: undefined,
+              ttsHideTextAhead: undefined,
+              ttsMediaMetadata: undefined,
+              ttsReadAloudText: undefined,
+              ttsSkipInlineAnnotations: undefined,
+              ttsPauseAfterSentence: undefined,
+              ttsRoles: undefined,
+            }
+          : viewSettings,
+      ) +
+      '|' +
+      JSON.stringify(getLoadedFonts())
     : '';
   const stablePageNumbers = viewSettings?.stablePageNumbers;
   useEffect(() => {
@@ -1014,11 +1041,75 @@ const FoliateViewer: React.FC<{
   const autoscrollAnchor = useMiddleClickAutoscroll(bookKey, viewRef, containerRef);
 
   // Fit Page in vertical scrolling stops at every page (#9247), but not while
-  // something else than the reader's hand moves the strip.
-  const freeScroll = autoScroll.active || !!autoscrollAnchor || !!viewState?.ttsEnabled;
+  // something else than the reader's hand moves the strip. In Voice builds,
+  // hold free-scroll across TTS stop until the next user scroll/turn so turning
+  // Read Aloud off never snaps the page mid-read.
+  const ttsEnabledNow = !!viewState?.ttsEnabled;
+  const prevTtsEnabledRef = useRef(ttsEnabledNow);
+  const heldFreeScrollRef = useRef(false);
+  const activeFreeScrollBase = autoScroll.active || !!autoscrollAnchor || ttsEnabledNow;
   useEffect(() => {
-    viewRef.current?.renderer.toggleAttribute('free-scroll', freeScroll);
-  }, [freeScroll]);
+    const wasTtsEnabled = prevTtsEnabledRef.current;
+    prevTtsEnabledRef.current = ttsEnabledNow;
+
+    if (activeFreeScrollBase) {
+      heldFreeScrollRef.current = false;
+      viewRef.current?.renderer.toggleAttribute('free-scroll', true);
+      return;
+    }
+
+    if (isVoiceAppLocal() && wasTtsEnabled) {
+      heldFreeScrollRef.current = true;
+    }
+
+    if (heldFreeScrollRef.current) {
+      let armed = false;
+      const armTimer = window.setTimeout(() => {
+        armed = true;
+      }, 0);
+      const release = () => {
+        if (!armed || !heldFreeScrollRef.current) return;
+        heldFreeScrollRef.current = false;
+        viewRef.current?.renderer.toggleAttribute('free-scroll', false);
+      };
+      const releaseIfForBook = (event?: Event) => {
+        const detailBookKey = (event as CustomEvent<{ bookKey?: string }> | undefined)?.detail
+          ?.bookKey;
+        if (detailBookKey !== bookKey) return false;
+        release();
+        return false;
+      };
+      const container = containerRef.current;
+      const view = viewRef.current;
+      const contentDocs = view?.renderer.getContents().map((c) => c.doc) ?? [];
+      container?.addEventListener('pointerdown', release, { capture: true, passive: true });
+      container?.addEventListener('wheel', release, { capture: true, passive: true });
+      view?.addEventListener('wheel', release, { passive: true });
+      view?.addEventListener('relocate', release);
+      for (const doc of contentDocs) {
+        doc?.addEventListener('pointerdown', release, { capture: true, passive: true });
+        doc?.addEventListener('wheel', release, { capture: true, passive: true });
+      }
+      eventDispatcher.onSync('iframe-shortcut-keydown', releaseIfForBook);
+      eventDispatcher.onSync('iframe-single-click', releaseIfForBook);
+      return () => {
+        window.clearTimeout(armTimer);
+        container?.removeEventListener('pointerdown', release, true);
+        container?.removeEventListener('wheel', release, true);
+        view?.removeEventListener('wheel', release);
+        view?.removeEventListener('relocate', release);
+        for (const doc of contentDocs) {
+          doc?.removeEventListener('pointerdown', release, true);
+          doc?.removeEventListener('wheel', release, true);
+        }
+        eventDispatcher.offSync('iframe-shortcut-keydown', releaseIfForBook);
+        eventDispatcher.offSync('iframe-single-click', releaseIfForBook);
+      };
+    }
+
+    viewRef.current?.renderer.toggleAttribute('free-scroll', false);
+    return undefined;
+  }, [activeFreeScrollBase, ttsEnabledNow]);
 
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   // How the page drew that image (its filter and the plate behind its
@@ -1341,8 +1432,12 @@ const FoliateViewer: React.FC<{
         registerSpeedListeners(view.renderer);
         view.renderer.setAttribute('zoom', viewSettings.zoomMode);
         view.renderer.setAttribute('scroll-zoom', viewSettings.scrolledZoomMode);
-        // Read Aloud goes on in a view that replaces the last one.
-        view.renderer.toggleAttribute('free-scroll', !!getViewState(bookKey)?.ttsEnabled);
+        // Read Aloud goes on in a view that replaces the last one. Preserve
+        // Voice free-scroll hold across rebuilds until the next user scroll/turn.
+        view.renderer.toggleAttribute(
+          'free-scroll',
+          !!(getViewState(bookKey)?.ttsEnabled || heldFreeScrollRef.current),
+        );
         view.renderer.setAttribute('spread', rendererLayout.spreadMode);
         // The saved zoom holds its glyph size from the box it was saved in.
         // Handed over after the zoom mode and spread and right before the
@@ -1459,7 +1554,7 @@ const FoliateViewer: React.FC<{
     const paragraphBarOffset =
       rawParagraphBarHeight > 0 ? Math.max(0, rawParagraphBarHeight - safeAreaBottom) : 0;
     const miniPlayerClearance = viewState?.ttsEnabled
-      ? getTTSMiniPlayerClearance(viewSettings, safeAreaBottom, {
+      ? getTTSPageReservationClearance(viewSettings, safeAreaBottom, {
           voiceBar: !viewState.ttsAudioTransport && !ttsAudioTransport && isVoiceAppLocal(),
           paragraphBarOffset,
           isFixedLayout: bookData?.isFixedLayout,
@@ -1501,10 +1596,35 @@ const FoliateViewer: React.FC<{
           ? insets.bottom
           : viewInsets.bottom) + moreBottomInset;
     const leftMargin = baseLeftInset + moreLeftInset;
-    viewRef.current?.renderer.setAttribute('margin-top', `${topMargin}px`);
-    viewRef.current?.renderer.setAttribute('margin-right', `${rightMargin}px`);
-    viewRef.current?.renderer.setAttribute('margin-bottom', `${bottomMargin}px`);
-    viewRef.current?.renderer.setAttribute('margin-left', `${leftMargin}px`);
+    const renderer = viewRef.current?.renderer;
+    if (renderer && lastRendererAttrsRef.current.renderer !== renderer) {
+      lastRendererAttrsRef.current = { renderer, attrs: new Map() };
+    }
+    const attrCache = lastRendererAttrsRef.current.attrs;
+    const readRendererAttr = (name: string): string | null | undefined => {
+      if (renderer && typeof renderer.getAttribute === 'function') {
+        const value = renderer.getAttribute(name);
+        if (value === null || typeof value === 'string') return value;
+      }
+      return attrCache.has(name) ? attrCache.get(name) : undefined;
+    };
+    const setRendererAttr = (name: string, value: string) => {
+      if (!renderer) return;
+      if (readRendererAttr(name) === value) return;
+      attrCache.set(name, value);
+      renderer.setAttribute(name, value);
+    };
+    const removeRendererAttr = (name: string) => {
+      if (!renderer) return;
+      if (readRendererAttr(name) === null) return;
+      attrCache.set(name, null);
+      renderer.removeAttribute(name);
+    };
+
+    setRendererAttr('margin-top', `${topMargin}px`);
+    setRendererAttr('margin-right', `${rightMargin}px`);
+    setRendererAttr('margin-bottom', `${bottomMargin}px`);
+    setRendererAttr('margin-left', `${leftMargin}px`);
     // These attributes re-render every loaded view, so a change invalidates
     // the measured screen counts. Margin changes can come from state outside
     // viewSettings (the TTS mini player's bottom clearance lives in
@@ -1512,46 +1632,65 @@ const FoliateViewer: React.FC<{
     // ResizeObserver sees them - margins don't resize the observed element.
     // Keyed on the applied signature so re-applying the same values (this
     // runs on many triggers) keeps the current snapshot intact.
-    const { columnGapPx } = getCurrentRendererLayout(viewSettings);
-    const layoutSignature = `${topMargin}|${rightMargin}|${bottomMargin}|${leftMargin}|${viewSettings.gapPercent}|${columnGapPx}`;
+    const rendererLayout = getCurrentRendererLayout(viewSettings);
+    const { columnGapPx, maxColumnCount, maxInlineSize } = rendererLayout;
+    const isFixedLayout = bookDoc.rendition?.layout === 'pre-paginated';
+    const layoutSignature = `${topMargin}|${rightMargin}|${bottomMargin}|${leftMargin}|${viewSettings.gapPercent}|${columnGapPx}|${isFixedLayout ? '' : `${maxColumnCount}|${maxInlineSize}`}`;
     if (layoutSignature !== appliedLayoutSignatureRef.current) {
       appliedLayoutSignatureRef.current = layoutSignature;
       invalidateChapterScreens();
     }
 
-    if (viewSettings.scrolled) {
-      const headerVisible = showTopHeader;
-      const footerVisible = showBottomFooter;
-      const safeBottomPadding = appService?.hasSafeAreaInset ? gridInsets.bottom * 0.33 : 0;
-      const footerBarHeight = safeBottomPadding + viewSettings.marginBottomPx;
-      // topMargin, not the raw margin sum: it carries the 16px moreTopInset
-      // floor, so a negative top margin keeps the scroll viewport glued to the
-      // lifted header band instead of running under it (#5303).
-      const scrollTop = headerVisible ? topMargin : 0;
-      const scrollBottom = footerVisible
-        ? Math.max(footerBarHeight, miniPlayerClearance)
-        : miniPlayerClearance;
-      setScrollMargins({ top: bookData?.isFixedLayout ? 0 : scrollTop, bottom: scrollBottom });
-    } else {
-      setScrollMargins({ top: 0, bottom: 0 });
-    }
-    viewRef.current?.renderer.setAttribute('gap', `${viewSettings.gapPercent}%`);
+    const nextScrollMargins = viewSettings.scrolled
+      ? (() => {
+          const headerVisible = showTopHeader;
+          const footerVisible = showBottomFooter;
+          const safeBottomPadding = appService?.hasSafeAreaInset ? gridInsets.bottom * 0.33 : 0;
+          const footerBarHeight = safeBottomPadding + (viewSettings.marginBottomPx ?? 0);
+          // topMargin, not the raw margin sum: it carries the 16px moreTopInset
+          // floor, so a negative top margin keeps the scroll viewport glued to the
+          // lifted header band instead of running under it (#5303).
+          const scrollTop = headerVisible ? topMargin : 0;
+          const scrollBottom = footerVisible
+            ? Math.max(footerBarHeight, miniPlayerClearance)
+            : miniPlayerClearance;
+          return { top: bookData?.isFixedLayout ? 0 : scrollTop, bottom: scrollBottom };
+        })()
+      : { top: 0, bottom: 0 };
+    setScrollMargins((prev) =>
+      prev.top === nextScrollMargins.top && prev.bottom === nextScrollMargins.bottom
+        ? prev
+        : nextScrollMargins,
+    );
+
+    setRendererAttr('gap', `${viewSettings.gapPercent}%`);
     if (columnGapPx > 0) {
-      viewRef.current?.renderer.setAttribute('column-gap', `${columnGapPx}px`);
+      setRendererAttr('column-gap', `${columnGapPx}px`);
     } else {
-      viewRef.current?.renderer.removeAttribute('column-gap');
+      removeRendererAttr('column-gap');
     }
-    viewRef.current?.renderer.setAttribute(
+    if (!isFixedLayout) {
+      if (typeof maxColumnCount === 'number' && Number.isFinite(maxColumnCount)) {
+        setRendererAttr('max-column-count', `${maxColumnCount}`);
+      }
+      if (typeof maxInlineSize === 'number' && Number.isFinite(maxInlineSize)) {
+        setRendererAttr('max-inline-size', `${maxInlineSize}px`);
+      }
+    }
+    setRendererAttr(
       'scroll-direction',
       viewSettings.scrolledDirection === 'horizontal' ? 'horizontal' : 'vertical',
     );
     if (viewSettings.scrolled) {
-      viewRef.current?.renderer.setAttribute('flow', 'scrolled');
+      setRendererAttr('flow', 'scrolled');
       if (viewSettings.noContinuousScroll) {
-        viewRef.current?.renderer.setAttribute('no-continuous-scroll', '');
+        setRendererAttr('no-continuous-scroll', '');
       } else {
-        viewRef.current?.renderer.removeAttribute('no-continuous-scroll');
+        removeRendererAttr('no-continuous-scroll');
       }
+    } else if (readRendererAttr('flow') === 'scrolled') {
+      setRendererAttr('flow', 'paginated');
+      removeRendererAttr('no-continuous-scroll');
     }
   };
   // openBook runs once from the mount effect and applies the margins after
@@ -1827,6 +1966,13 @@ const FoliateViewer: React.FC<{
     viewSettings?.columnGapPx,
   ]);
 
+  const voiceOverlayMode = isVoiceAppLocal();
+  const marginTTSEnabled = voiceOverlayMode ? false : viewState?.ttsEnabled;
+  const marginTTSAudioTransport = voiceOverlayMode ? false : viewState?.ttsAudioTransport;
+  const marginTTSAudioTransportFlag = voiceOverlayMode ? false : ttsAudioTransport;
+  const marginParagraphBarHeight = voiceOverlayMode ? 0 : paragraphBarHeight;
+  const marginTTSPlayerStyle = voiceOverlayMode ? undefined : viewSettings?.ttsPlayerStyle;
+
   useEffect(() => {
     if (viewRef.current && viewRef.current.renderer && viewSettings) {
       applyMarginAndGap();
@@ -1844,14 +1990,27 @@ const FoliateViewer: React.FC<{
     viewSettings?.doubleBorder,
     viewSettings?.showHeader,
     viewSettings?.showFooter,
+    viewSettings?.marginTopPx,
+    viewSettings?.marginBottomPx,
+    viewSettings?.marginLeftPx,
+    viewSettings?.marginRightPx,
+    viewSettings?.compactMarginTopPx,
+    viewSettings?.compactMarginBottomPx,
+    viewSettings?.compactMarginLeftPx,
+    viewSettings?.compactMarginRightPx,
+    viewSettings?.gapPercent,
+    viewSettings?.columnGapPx,
+    viewSettings?.maxColumnCount,
+    viewSettings?.maxInlineSize,
     viewSettings?.scrolled,
+    viewSettings?.scrolledDirection,
     viewSettings?.noContinuousScroll,
-    viewState?.ttsEnabled,
-    viewState?.ttsAudioTransport,
-    ttsAudioTransport,
-    paragraphBarHeight,
+    marginTTSEnabled,
+    marginTTSAudioTransport,
+    marginTTSAudioTransportFlag,
+    marginParagraphBarHeight,
     // Switching Player Style changes whether a band is reserved at all.
-    viewSettings?.ttsPlayerStyle,
+    marginTTSPlayerStyle,
     // footerReservesBand inputs: the band must collapse/return live when the
     // user flips these settings.
     viewSettings?.showStickyProgressBar,

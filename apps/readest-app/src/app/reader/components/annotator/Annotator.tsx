@@ -82,6 +82,7 @@ import { Insets } from '@/types/misc';
 import { runSimpleCC } from '@/utils/simplecc';
 import { getWordCount, isSingleLookupTerm } from '@/utils/word';
 import { getIndexFromCfi } from '@/utils/cfi';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { writeTextToClipboard } from '@/utils/clipboard';
 import { formatCitation, getPublishedYear, getTocPathLabels } from '@/utils/citation';
 import { AnnotationLinkType, buildAnnotationUrl } from '@/utils/deeplink';
@@ -1604,7 +1605,7 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets; gridInsets?:
           handleTranslation();
           break;
         case 'tts':
-          handleSpeakText(true);
+          handleSpeakText(!isVoiceAppLocal());
           break;
         case 'share':
           handleShare();
@@ -2440,6 +2441,7 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets; gridInsets?:
     eventDispatcher.dispatch('tts-speak', {
       bookKey,
       oneTime,
+      fromSelection: true,
       // Clone so clearing the live selection below can't disturb the range
       // TTS uses to choose where to start.
       range: selection.range.cloneRange(),
@@ -2518,7 +2520,7 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets; gridInsets?:
       },
       onReadAloudSelection: () => {
         if (!selection?.text || selection.popup) return false;
-        handleSpeakText(true);
+        handleSpeakText(!isVoiceAppLocal());
         return true;
       },
       onProofreadSelection: () => {
@@ -3134,7 +3136,7 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets; gridInsets?:
         return {
           tooltipText: _(label),
           Icon,
-          onClick: () => handleSpeakText(true),
+          onClick: () => handleSpeakText(!isVoiceAppLocal()),
           disabled: !!selection?.popup,
         };
       case 'proofread':

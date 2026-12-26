@@ -309,6 +309,10 @@ export interface BookLayout {
   lockHorizontalPan: boolean;
   noContinuousScroll: boolean;
   disableClick: boolean;
+  /* What portion of a horizontal click turns a page vs toggles the HUD:
+     'edge' (outer 15% edges turn pages, center 70% toggles HUD) or 'wide'
+     (upstream center 25% toggles HUD). */
+  clickTurnZone?: 'edge' | 'wide';
   disableSwipe: boolean;
   disablePullDownToBookmark: boolean;
   fullscreenClickArea: boolean;
