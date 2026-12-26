@@ -456,14 +456,55 @@ fn updater_disabled() -> bool {
     }
 }
 
+#[cfg(desktop)]
+const VOICE_LOCAL_BUNDLE_ID: &str = "com.readest.voice.local";
+
+// Pure build/config decision for disabling the upstream auto-updater even when
+// the packaged app is launched directly from Finder with no shell env vars.
+#[cfg(desktop)]
+fn updater_disabled_by_build_or_config(
+    build_voice_local: bool,
+    build_disable_updater: bool,
+    identifier: &str,
+    updater_endpoints: Option<&[serde_json::Value]>,
+) -> bool {
+    build_voice_local
+        || build_disable_updater
+        || identifier == VOICE_LOCAL_BUNDLE_ID
+        || matches!(updater_endpoints, Some([]))
+}
+
+#[cfg(desktop)]
+fn is_voice_app_local_config(config: &tauri::Config) -> bool {
+    option_env!("READEST_VOICE_APP_LOCAL") == Some("true")
+        || config.identifier == VOICE_LOCAL_BUNDLE_ID
+}
+
+#[cfg(desktop)]
+pub(crate) fn updater_disabled_for_config(config: &tauri::Config) -> bool {
+    let endpoints = config
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("endpoints"))
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice);
+    updater_disabled_by_build_or_config(
+        option_env!("READEST_VOICE_APP_LOCAL") == Some("true"),
+        option_env!("READEST_BUILD_DISABLE_UPDATER") == Some("true"),
+        &config.identifier,
+        endpoints,
+    ) || updater_disabled()
+}
+
 // Authoritative source of truth for the frontend `hasUpdater` capability.
 // Read via IPC in `NativeAppService.init()` so the decision does not depend on
 // the injected init-script global, which is not reliably visible to page
 // scripts on every Linux/WebKitGTK setup (see issue #4874).
 #[cfg(desktop)]
 #[tauri::command]
-fn is_updater_disabled() -> bool {
-    updater_disabled()
+fn is_updater_disabled<R: tauri::Runtime>(app: AppHandle<R>) -> bool {
+    updater_disabled_for_config(app.config())
 }
 
 // Record the WebView engine/version so Sentry events can be correlated with
@@ -537,7 +578,7 @@ type AppRuntime = tauri_runtime_cef::CefRuntime;
 #[cfg(not(all(feature = "cef", target_os = "linux")))]
 type AppRuntime = tauri::Wry;
 
-#[cfg(desktop)]
+#[cfg(all(feature = "cef", target_os = "linux"))]
 const SINGLE_INSTANCE_DBUS_ID: &str = "com.bilingify.readest";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -634,6 +675,11 @@ pub fn run() {
             },
         ))
     });
+
+    #[cfg(all(target_os = "android", not(dev)))]
+    let context = tauri::tauri_build_context!();
+    #[cfg(not(all(target_os = "android", not(dev))))]
+    let context = tauri::generate_context!();
 
     let builder = tauri::Builder::<AppRuntime>::new();
 
@@ -772,6 +818,8 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol(range_file::SCHEME, range_file::handle);
 
     #[cfg(desktop)]
+    let single_instance_id = context.config().identifier.clone();
+    #[cfg(desktop)]
     let builder = builder.plugin(
         tauri_plugin_single_instance::Builder::new()
             .callback(move |app, argv, cwd| {
@@ -789,14 +837,18 @@ pub fn run() {
                 app.emit("single-instance", SingleInstancePayload { args: argv, cwd })
                     .unwrap();
             })
-            .dbus_id(SINGLE_INSTANCE_DBUS_ID.to_owned())
+            .dbus_id(single_instance_id)
             .build(),
     );
 
     let builder = builder.plugin(tauri_plugin_deep_link::init());
 
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = if updater_disabled_for_config(context.config()) {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_updater::Builder::new().build())
+    };
 
     // Strip invalid geometry from the saved window state before the
     // window-state plugin loads it, so a bad `.window-state.json` (e.g. the
@@ -858,11 +910,6 @@ pub fn run() {
             .js_init_script_on_all_frames(include_str!("windows/zoom_guard.js"))
             .build(),
     );
-
-    #[cfg(all(target_os = "android", not(dev)))]
-    let context = tauri::tauri_build_context!();
-    #[cfg(not(all(target_os = "android", not(dev))))]
-    let context = tauri::generate_context!();
 
     builder
         .setup(|#[allow(unused_variables)] app| {
@@ -939,14 +986,20 @@ pub fn run() {
             let is_appimage = false;
 
             // The in-app updater is hidden for installs it can't actually update
-            // (Linux deb/rpm/pacman and Flatpak) and when READEST_DISABLE_UPDATER
-            // is set. This mirrors the `is_updater_disabled` command that
-            // `NativeAppService.init()` reads authoritatively; the injected global
-            // below is only a best-effort fast path.
+            // (Linux deb/rpm/pacman and Flatpak), for standalone Readest Voice
+            // builds, and when READEST_DISABLE_UPDATER is set. This mirrors the
+            // `is_updater_disabled` command that `NativeAppService.init()` reads
+            // authoritatively; the injected global below is only a best-effort
+            // fast path.
             #[cfg(desktop)]
-            let updater_disabled = updater_disabled();
+            let updater_disabled = updater_disabled_for_config(app.config());
             #[cfg(not(desktop))]
             let updater_disabled = false;
+
+            #[cfg(desktop)]
+            let voice_app_local = is_voice_app_local_config(app.config());
+            #[cfg(not(desktop))]
+            let voice_app_local = false;
 
             // One id per app run. The OS keeps re-delivering the URL the app was
             // launched with — Android re-reads the sticky `activity.intent`
@@ -978,6 +1031,7 @@ pub fn run() {
                     if ({cli_access}) window.__READEST_CLI_ACCESS = true;
                     if ({is_appimage}) window.__READEST_IS_APPIMAGE = true;
                     if ({updater_disabled}) window.__READEST_UPDATER_DISABLED = true;
+                    if ({voice_app_local}) window.__READEST_VOICE_APP_LOCAL = true;
                     window.addEventListener('DOMContentLoaded', function() {{
                         document.documentElement.classList.add('edge-to-edge');
                         const isTauriLocal = window.location.protocol === 'tauri:' ||
@@ -1003,7 +1057,8 @@ pub fn run() {
                 is_eink = is_eink,
                 cli_access = cli_access,
                 is_appimage = is_appimage,
-                updater_disabled = updater_disabled
+                updater_disabled = updater_disabled,
+                voice_app_local = voice_app_local
             );
 
             let app_handle = app.handle().clone();
@@ -1053,6 +1108,13 @@ pub fn run() {
                 win_builder.inner_size(width, height).resizable(true)
             };
 
+            #[cfg(desktop)]
+            let window_title = app
+                .config()
+                .product_name
+                .as_deref()
+                .unwrap_or("Readest");
+
             // The overlay title bar draws its title over the app's own header,
             // so `macos::window::init()` hides the title text and the window
             // can carry a real name for the Window menu and VoiceOver.
@@ -1060,7 +1122,7 @@ pub fn run() {
             let win_builder = win_builder
                 .decorations(true)
                 .title_bar_style(TitleBarStyle::Overlay)
-                .title("Readest");
+                .title(window_title);
 
             #[cfg(all(not(target_os = "macos"), desktop))]
             let win_builder = {
@@ -1068,7 +1130,7 @@ pub fn run() {
                     .decorations(false)
                     .visible(false)
                     .shadow(undecorated_shadow_is_symmetric())
-                    .title("Readest");
+                    .title(window_title);
 
                 #[cfg(target_os = "windows")]
                 {
@@ -1232,7 +1294,10 @@ pub fn run() {
 
 #[cfg(all(test, desktop))]
 mod tests {
-    use super::{compute_updater_disabled, default_window_size, DEFAULT_WINDOW_SIZE};
+    use super::{
+        compute_updater_disabled, default_window_size, updater_disabled_by_build_or_config,
+        DEFAULT_WINDOW_SIZE, VOICE_LOCAL_BUNDLE_ID,
+    };
 
     #[test]
     fn monitor_with_room_keeps_the_shipped_default() {
@@ -1295,5 +1360,55 @@ mod tests {
         // macOS / Windows: the flatpak/appimage clause must not apply, so the
         // updater stays enabled unless the env opt-out is set.
         assert!(!compute_updater_disabled(false, false, false, false));
+    }
+
+    #[test]
+    fn voice_build_or_config_disables_updater_without_shell_env() {
+        let official_endpoints = [serde_json::json!(
+            "https://download.readest.com/releases/latest.json"
+        )];
+        assert!(updater_disabled_by_build_or_config(
+            true,
+            false,
+            "com.bilingify.readest",
+            Some(&official_endpoints),
+        ));
+        assert!(updater_disabled_by_build_or_config(
+            false,
+            true,
+            "com.bilingify.readest",
+            Some(&official_endpoints),
+        ));
+        assert!(updater_disabled_by_build_or_config(
+            false,
+            false,
+            VOICE_LOCAL_BUNDLE_ID,
+            Some(&official_endpoints),
+        ));
+        assert!(updater_disabled_by_build_or_config(
+            false,
+            false,
+            "com.bilingify.readest",
+            Some(&[]),
+        ));
+    }
+
+    #[test]
+    fn standard_bundle_with_official_endpoints_keeps_updater_enabled() {
+        let official_endpoints = [serde_json::json!(
+            "https://download.readest.com/releases/latest.json"
+        )];
+        assert!(!updater_disabled_by_build_or_config(
+            false,
+            false,
+            "com.bilingify.readest",
+            Some(&official_endpoints),
+        ));
+        assert!(!updater_disabled_by_build_or_config(
+            false,
+            false,
+            "com.bilingify.readest",
+            None,
+        ));
     }
 }

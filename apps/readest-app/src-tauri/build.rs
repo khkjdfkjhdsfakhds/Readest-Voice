@@ -18,6 +18,7 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,--build-id=sha1");
     }
 
+    propagate_voice_build_flags();
     propagate_sentry_dsn();
     propagate_app_version();
 
@@ -146,6 +147,37 @@ fn read_json_string_field(path: &Path, key: &str) -> Option<String> {
     None
 }
 
+/// Returns true when the build is invoked for the standalone Readest Voice
+/// local macOS fork (`NEXT_PUBLIC_VOICE_APP_LOCAL=true`).
+fn is_voice_app_local_env() -> bool {
+    env::var("NEXT_PUBLIC_VOICE_APP_LOCAL")
+        .ok()
+        .is_some_and(|v| v == "true")
+}
+
+/// Bake Readest Voice / updater-disable flags at compile time via
+/// `cargo:rustc-env` so Finder launches (which carry no shell environment
+/// variables) still keep the upstream auto-updater disabled. Always emits an
+/// explicit `true`/`false` value so stale shell env vars cannot leak across
+/// builds.
+fn propagate_voice_build_flags() {
+    println!("cargo:rerun-if-env-changed=NEXT_PUBLIC_VOICE_APP_LOCAL");
+    println!("cargo:rerun-if-env-changed=READEST_DISABLE_UPDATER");
+    let voice_local = is_voice_app_local_env();
+    let disable_updater = voice_local
+        || env::var("READEST_DISABLE_UPDATER")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    println!(
+        "cargo:rustc-env=READEST_VOICE_APP_LOCAL={}",
+        if voice_local { "true" } else { "false" }
+    );
+    println!(
+        "cargo:rustc-env=READEST_BUILD_DISABLE_UPDATER={}",
+        if disable_updater { "true" } else { "false" }
+    );
+}
+
 /// Bake the Sentry DSN into the crate at build time via `cargo:rustc-env`, so
 /// `option_env!("SENTRY_DSN")` (and, on iOS, the `readest_sentry_dsn` FFI) sees
 /// it. Precedence: an existing `SENTRY_DSN` in the environment (CI secret / shell
@@ -168,7 +200,7 @@ fn propagate_sentry_dsn() {
     let env_local = app_dir.join(".env.local");
     let env_file = app_dir.join(".env");
 
-    if env::var("PROFILE").as_deref() != Ok("release") {
+    if is_voice_app_local_env() || env::var("PROFILE").as_deref() != Ok("release") {
         println!("cargo:rustc-env=SENTRY_DSN=");
         return;
     }

@@ -2,6 +2,7 @@ import { AppService } from '@/types/system';
 import { READEST_NODE_BASE_URL, READEST_WEB_BASE_URL } from './constants';
 import { getRuntimeConfig } from './runtimeConfig';
 import { getOSPlatform } from '@/utils/misc';
+export { isVoiceAppLocal } from '@/utils/voiceApp';
 
 declare global {
   interface Window {

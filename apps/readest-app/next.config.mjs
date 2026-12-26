@@ -32,7 +32,10 @@ const nextConfig = {
   // Emit browser source maps for the Tauri export build so Sentry can
   // symbolicate crashes. `scripts/upload-sourcemaps.mjs` uploads them after the
   // build and strips the .map files, so they never ship inside the app bundle.
-  productionBrowserSourceMaps: exportOutput,
+  // Readest Voice local builds omit Sentry sourcemap uploads, so skip emitting
+  // browser source maps there as well.
+  productionBrowserSourceMaps:
+    exportOutput && process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] !== 'true',
   // Monorepo: trace from the repo root so workspace packages land in the
   // standalone tree. Only relevant to — and only set for — the Docker build.
   outputFileTracingRoot: standaloneOutput ? path.join(__dirname, '../../') : undefined,
