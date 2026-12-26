@@ -408,4 +408,36 @@ describe('HeaderBar Readest Voice frosted surface', () => {
     expect(voiceBar.className).toContain('border-base-content/10');
     expect(voiceBar.className).toContain('pl-20');
   });
+
+  it('keeps the outer desktop wrapper free of backdrop-blur-md so it does not trap .header-bar behind slideRef', () => {
+    useEnvMock.mockReturnValue({
+      envConfig: {},
+      appService: { isMobile: false, hasTrafficLight: true },
+    });
+    setViewport(1440, 900);
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+
+    const { container } = render(
+      <HeaderBar
+        bookKey='book-1'
+        bookTitle='Book'
+        isTopLeft={true}
+        isHoveredAnim={false}
+        gridInsets={insets}
+        screenInsets={insets}
+        onCloseBook={vi.fn()}
+        onGoToLibrary={vi.fn()}
+      />,
+    );
+
+    const outerWrapper = container.firstElementChild as HTMLElement;
+    const headerBar = container.querySelector('.header-bar') as HTMLElement;
+    expect(outerWrapper.className).toContain('absolute');
+    expect(outerWrapper.className).toContain('bg-base-100');
+    expect(outerWrapper.className).not.toContain('backdrop-blur');
+    expect(outerWrapper.className).not.toContain('bg-base-100/95');
+    expect(headerBar.className).toContain('not-eink:backdrop-blur-md');
+    expect(headerBar.className).toContain('not-eink:bg-base-100/95');
+    expect(headerBar.className).toContain('z-10');
+  });
 });

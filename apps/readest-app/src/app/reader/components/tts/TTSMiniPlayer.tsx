@@ -37,7 +37,10 @@ import { TTSPlaybackInfo, usePlaybackInfo } from './usePlaybackInfo';
 import { useCountdownLabel } from './useCountdownLabel';
 import { formatRate } from './SpeedRuler';
 import BufferingRing from './BufferingRing';
-import { getTTSMiniPlayerBottomOffset } from '../../utils/ttsMiniPlayerPosition';
+import {
+  getTTSMiniPlayerBottomOffset,
+  VOICE_DESKTOP_RESTING_OFFSET,
+} from '../../utils/ttsMiniPlayerPosition';
 import { resolveMiniPlayerVoiceDisplay } from '../../utils/ttsVoiceDisplay';
 
 // Playback-settings glyph: a hex nut whose top-right edge is left open so
@@ -267,6 +270,7 @@ const TTSMiniPlayer = ({
       useReaderStore.getState?.()?.setTTSAudioTransport?.(bookKey, false);
     };
   }, [bookKey, audioTransport]);
+  const voiceDesktop = isVoiceBuild && !usesMobileBar;
   const bottomOffset = viewSettings
     ? getTTSMiniPlayerBottomOffset(viewSettings, {
         barVisible,
@@ -274,8 +278,11 @@ const TTSMiniPlayer = ({
         panelTopOffset,
         paragraphBarOffset,
         isFixedLayout: bookData?.isFixedLayout,
+        voiceDesktop,
       })
-    : 16;
+    : voiceDesktop
+      ? VOICE_DESKTOP_RESTING_OFFSET
+      : 16;
   const hideForVoicePopover = isVoiceBuild && barVisible && bottomBarTab !== '';
   const effectiveVisible = visible && !hideForVoicePopover;
   const playerStyle = viewSettings?.ttsPlayerStyle ?? 'full';
@@ -574,13 +581,13 @@ const TTSMiniPlayer = ({
           // mistaken for each other on a phone (#5310). The row is dir=ltr
           // because the progress line it annotates fills physically
           // left-to-right.
-          // In Voice builds, a slim top voice-pill bar (h-8) stacks cleanly
+          // In Voice builds, a slim top voice-pill bar (h-7) stacks cleanly
           // above this untouched 56px transport row so play stays dead center.
           <>
             {showVoiceSwitcher && voiceDisplay && (
               <div
                 data-testid='tts-mini-voice-bar'
-                className='border-base-content/10 flex h-8 w-full min-w-0 items-center justify-between gap-1.5 border-b px-2.5'
+                className='border-base-content/10 flex h-7 w-full min-w-0 items-center justify-between gap-1.5 border-b px-2.5'
               >
                 <button
                   type='button'
@@ -592,7 +599,7 @@ const TTSMiniPlayer = ({
                   onClick={handleOpenVoices}
                   className={clsx(
                     'eink-bordered text-base-content/85 hover:text-base-content hover:bg-base-200/70',
-                    'flex h-6 max-w-full min-w-0 flex-1 items-center justify-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors',
+                    'flex h-5 max-w-full min-w-0 flex-1 items-center justify-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors',
                     'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
                   )}
                 >
@@ -614,7 +621,7 @@ const TTSMiniPlayer = ({
                   aria-label={_('Speed')}
                   title={_('Voice Control Dashboard')}
                   onClick={onExpand}
-                  className='eink-bordered text-base-content/80 hover:text-base-content hover:bg-base-200/70 flex h-6 shrink-0 items-center rounded-full px-2 text-xs font-semibold tabular-nums transition-colors'
+                  className='eink-bordered text-base-content/80 hover:text-base-content hover:bg-base-200/70 flex h-5 shrink-0 items-center rounded-full px-2 text-xs font-semibold tabular-nums transition-colors'
                 >
                   {formatRate(viewSettings?.ttsRate ?? 1.0)}
                 </button>
@@ -624,15 +631,18 @@ const TTSMiniPlayer = ({
                   aria-label={_('Stop reading aloud')}
                   title={_('Stop reading aloud')}
                   onClick={onStop}
-                  className='text-base-content/70 hover:text-base-content hover:bg-base-200/70 flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors'
+                  className='text-base-content/70 hover:text-base-content hover:bg-base-200/70 flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition-colors'
                 >
-                  <MdClose className='h-4 w-4' aria-hidden='true' />
+                  <MdClose className='h-3.5 w-3.5' aria-hidden='true' />
                 </button>
               </div>
             )}
             <div
               dir='ltr'
-              className='text-base-content flex h-14 items-center justify-between px-3'
+              className={clsx(
+                'text-base-content flex h-14 items-center justify-between px-3',
+                showVoiceSwitcher && 'py-1.5',
+              )}
             >
               {/* In Readest Voice builds (showVoiceSwitcher), keep the far-left
                 slot dedicated to opening the Voice Control Dashboard so users

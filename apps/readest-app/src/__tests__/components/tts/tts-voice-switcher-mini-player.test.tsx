@@ -135,6 +135,7 @@ const makeProps = (overrides: Record<string, unknown> = {}) => ({
 
 describe('TTSMiniPlayer one-click voice switcher pill', () => {
   const prevInnerWidth = window.innerWidth;
+  const prevInnerHeight = window.innerHeight;
   let resizeCallback: ResizeObserverCallback | undefined;
 
   beforeEach(() => {
@@ -164,6 +165,11 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
       writable: true,
       value: prevInnerWidth,
     });
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      writable: true,
+      value: prevInnerHeight,
+    });
     cleanup();
     vi.clearAllMocks();
     vi.unstubAllGlobals();
@@ -191,7 +197,7 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
 
     const bar = screen.getByTestId('tts-mini-voice-bar');
     const pill = screen.getByTestId('tts-mini-voice-pill');
-    expect(bar.className).toContain('h-8');
+    expect(bar.className).toContain('h-7');
     expect(pill.getAttribute('data-voice-state')).toBe('audible');
     expect(pill.getAttribute('aria-busy')).toBe('false');
     // Steady playing MUST prefer audibleVoice over selectedVoice.
@@ -486,5 +492,38 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
     } finally {
       cell.remove();
     }
+  });
+
+  test('seats resting minimal player at 10px on Voice desktop while keeping marginBottomPx on mobile and standard builds', () => {
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 1440,
+    });
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      writable: true,
+      value: 900,
+    });
+    viewSettingsOverride = { ttsPlayerStyle: 'minimal', marginBottomPx: 52 };
+
+    // Standard build desktop keeps marginBottomPx (52px)
+    const { rerender } = render(<TTSMiniPlayer {...makeProps()} />);
+    expect(screen.getByRole('status').style.bottom).toBe('52px');
+
+    // Voice desktop rests cleanly at 10px
+    window.__READEST_VOICE_APP_LOCAL = true;
+    rerender(<TTSMiniPlayer {...makeProps()} />);
+    expect(screen.getByRole('status').style.bottom).toBe('10px');
+
+    // Voice mobile preserves marginBottomPx (52px)
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      writable: true,
+      value: 844,
+    });
+    rerender(<TTSMiniPlayer {...makeProps()} />);
+    expect(screen.getByRole('status').style.bottom).toBe('52px');
   });
 });

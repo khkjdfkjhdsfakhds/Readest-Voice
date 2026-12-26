@@ -507,7 +507,7 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
           'eink-bordered bg-base-100 text-base-content border-base-content/15',
           'flex flex-col rounded-2xl border font-sans shadow-2xl',
           activeView === 'voices'
-            ? 'h-[min(86vh,720px)] w-[min(640px,calc(100vw-2rem))] overflow-hidden'
+            ? 'h-[min(86vh,720px)] sm:h-[min(88vh,740px)] sm:max-h-[min(88vh,740px)] w-[min(640px,calc(100vw-2rem))] overflow-hidden'
             : 'max-h-[min(88vh,680px)] w-[min(460px,calc(100vw-2rem))] overflow-y-auto',
         )}
       >
@@ -894,7 +894,7 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
             {renderErrorAlert()}
 
             {/* Spacious Picker Body: Wrapped Service Tabs + Compact Search + Scrollable VoiceList */}
-            <div className='flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden px-4 py-2'>
+            <div className='flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden px-4 py-1.5'>
               <VoiceServiceTabs
                 groups={offeredGroups}
                 activeSection={activeSection}
@@ -936,7 +936,7 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
                   </button>
                 )}
               </div>
-              <div className='min-h-0 flex-1 overflow-y-auto pe-0.5'>
+              <div className='min-h-0 flex-1 overflow-y-auto pe-1.5'>
                 <VoiceList
                   compact
                   groups={shownGroups}

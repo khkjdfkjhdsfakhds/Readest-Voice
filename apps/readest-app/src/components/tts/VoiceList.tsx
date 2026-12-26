@@ -225,7 +225,7 @@ const VoiceList: React.FC<VoiceListProps> = ({
           onClick={() => (locked ? onUpgrade() : onSelect(group, voice))}
           className={clsx(
             'flex min-w-0 flex-1 items-center self-stretch text-start disabled:cursor-not-allowed',
-            compact ? 'gap-1.5 py-1' : 'gap-2 py-2',
+            compact ? 'gap-1.5 py-0.5' : 'gap-2 py-2',
           )}
         >
           <span className={clsx('flex min-w-0 flex-1 flex-col', compact ? 'gap-0' : 'gap-0.5')}>
@@ -366,35 +366,44 @@ const VoiceList: React.FC<VoiceListProps> = ({
     </BoxedList>
   );
 
-  return (
-    <div className={clsx('flex w-full flex-col', compact ? 'gap-2' : 'gap-4')}>
-      {hasGenders && (
-        <div
-          role='radiogroup'
-          aria-label={_('Gender')}
-          className='bg-base-200 eink-bordered inline-flex items-center self-start rounded-full p-0.5'
+  const genderRadioGroup = (
+    <div
+      role='radiogroup'
+      aria-label={_('Gender')}
+      className='bg-base-200 eink-bordered inline-flex items-center self-start rounded-full p-0.5'
+    >
+      {(['all', 'female', 'male'] as const).map((value) => (
+        <button
+          key={value}
+          type='button'
+          role='radio'
+          aria-checked={effectiveGender === value}
+          onClick={() => setGender(value)}
+          className={clsx(
+            'flex items-center justify-center rounded-full font-medium transition-colors',
+            compact ? 'h-7 px-3 text-xs' : 'h-9 px-4 text-[0.85em]',
+            'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
+            effectiveGender === value
+              ? 'bg-base-300 text-base-content eink-inverted shadow-xs'
+              : 'text-base-content/60 hover:text-base-content',
+          )}
         >
-          {(['all', 'female', 'male'] as const).map((value) => (
-            <button
-              key={value}
-              type='button'
-              role='radio'
-              aria-checked={effectiveGender === value}
-              onClick={() => setGender(value)}
-              className={clsx(
-                'flex items-center justify-center rounded-full font-medium transition-colors',
-                compact ? 'h-7 px-3 text-xs' : 'h-9 px-4 text-[0.85em]',
-                'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
-                effectiveGender === value
-                  ? 'bg-base-300 text-base-content eink-inverted shadow-xs'
-                  : 'text-base-content/60 hover:text-base-content',
-              )}
-            >
-              {genderLabel(value)}
-            </button>
-          ))}
-        </div>
-      )}
+          {genderLabel(value)}
+        </button>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className={clsx('flex w-full flex-col', compact ? 'gap-1.5' : 'gap-4')}>
+      {hasGenders &&
+        (compact ? (
+          <div className='not-eink:bg-base-100/95 not-eink:backdrop-blur-xs eink:bg-base-100 sticky top-0 z-10 pt-0.5 pb-1'>
+            {genderRadioGroup}
+          </div>
+        ) : (
+          genderRadioGroup
+        ))}
       {shown.length === 0 && (
         <p className='text-base-content/70 px-4 py-6 text-center'>
           {favoritesOnly && candidateGroups.length === 0

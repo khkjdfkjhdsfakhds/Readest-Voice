@@ -279,6 +279,8 @@ describe('VoiceControlDashboard', () => {
     const voicesDialog = screen.getByTestId('voice-control-dashboard');
     expect(voicesDialog.className).toContain('w-[min(640px,calc(100vw-2rem))]');
     expect(voicesDialog.className).toContain('h-[min(86vh,720px)]');
+    expect(voicesDialog.className).toContain('sm:h-[min(88vh,740px)]');
+    expect(voicesDialog.className).toContain('sm:max-h-[min(88vh,740px)]');
     expect(voicesDialog.className).toContain('flex-col');
     expect(voicesDialog.className).toContain('overflow-hidden');
 
@@ -293,19 +295,23 @@ describe('VoiceControlDashboard', () => {
     expect(screen.getByTestId('dashboard-active-voice')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Refresh Voices' })).toBeTruthy();
 
-    // Multi-row wrapped VoiceServiceTabs + compact search + single built-in Gender radiogroup.
+    // Multi-row wrapped VoiceServiceTabs + compact search + sticky Gender radiogroup.
     const tablist = screen.getByRole('tablist', { name: 'Voice Services' });
     expect(tablist.className).toContain('flex-wrap');
     expect(tablist.className).not.toContain('flex-nowrap');
     const search = screen.getByLabelText('Filter voices');
     expect(search.parentElement?.className).toContain('h-8');
-    expect(screen.getAllByRole('radiogroup', { name: 'Gender' })).toHaveLength(1);
+    const genderGroups = screen.getAllByRole('radiogroup', { name: 'Gender' });
+    expect(genderGroups).toHaveLength(1);
+    expect(genderGroups[0]!.parentElement?.className).toContain('sticky');
+    expect(genderGroups[0]!.parentElement?.className).toContain('top-0');
 
-    // Compact row density in scrollable container fits 9+ rows comfortably.
+    // Compact row density in scrollable container fits 9+ rows comfortably with scrollbar clearance.
     const scrollContainer = search.parentElement?.nextElementSibling as HTMLElement;
     expect(scrollContainer.className).toContain('min-h-0');
     expect(scrollContainer.className).toContain('flex-1');
     expect(scrollContainer.className).toContain('overflow-y-auto');
+    expect(scrollContainer.className).toContain('pe-1.5');
     const edgeRow = screen.getByText('Edge Voice 1').closest('[class*="min-h-"]') as HTMLElement;
     expect(edgeRow.className).toContain('min-h-9');
 

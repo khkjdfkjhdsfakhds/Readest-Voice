@@ -34,6 +34,7 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
   forceMobileLayout,
   isVisible: isVisibleProp,
   onSetActionTab,
+  onCloseHud,
 }) => {
   const _ = useTranslation();
   const hoveredBookKey = useReaderStore((s) => s.hoveredBookKey);
@@ -90,8 +91,12 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
   );
 
   const closeHud = useCallback(() => {
-    dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
-  }, [dismissHud, bookKey, setHoveredBookKey]);
+    if (onCloseHud) {
+      onCloseHud();
+    } else {
+      dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
+    }
+  }, [onCloseHud, dismissHud, bookKey, setHoveredBookKey]);
 
   const handleWrapperKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {

@@ -32,4 +32,5 @@ export interface FooterBarChildProps {
   isVisible?: boolean;
   onSetActionTab: (tab: string) => void;
   onSpeakText: () => void;
+  onCloseHud?: () => void;
 }

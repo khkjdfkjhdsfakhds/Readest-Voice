@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   TTS_MINI_PLAYER_HEIGHT,
   TTS_MINI_PLAYER_VOICE_BAR_HEIGHT,
+  VOICE_DESKTOP_RESTING_OFFSET,
   getTTSMiniPlayerBottomOffset,
   getTTSMiniPlayerClearance,
   getTTSMiniPlayerHeight,
@@ -136,6 +137,50 @@ describe('getTTSMiniPlayerBottomOffset', () => {
       getTTSMiniPlayerBottomOffset(settings({ marginBottomPx: 8 }), { barVisible: false }),
     ).toBe(16);
   });
+
+  it('seats resting Voice desktop player at 10px while preserving barVisible, paragraph mode, mobile, and non-Voice offsets', () => {
+    expect(VOICE_DESKTOP_RESTING_OFFSET).toBe(10);
+    // Resting Voice desktop sits cleanly at 10px even with 52px bottom margin
+    expect(
+      getTTSMiniPlayerBottomOffset(settings({ marginBottomPx: 52 }), {
+        barVisible: false,
+        usesMobileBar: false,
+        voiceDesktop: true,
+      }),
+    ).toBe(10);
+    // Active desktop dock still lifts the mini player above it
+    expect(
+      getTTSMiniPlayerBottomOffset(settings({ marginBottomPx: 52 }), {
+        barVisible: true,
+        usesMobileBar: false,
+        voiceDesktop: true,
+      }),
+    ).toBe(60);
+    // Paragraph mode still elevates above the paragraph bar
+    expect(
+      getTTSMiniPlayerBottomOffset(settings({ marginBottomPx: 52 }), {
+        paragraphBarOffset: 80,
+        usesMobileBar: false,
+        voiceDesktop: true,
+      }),
+    ).toBe(88);
+    // Mobile Voice still clears the footer margin
+    expect(
+      getTTSMiniPlayerBottomOffset(settings({ marginBottomPx: 52 }), {
+        barVisible: false,
+        usesMobileBar: true,
+        voiceDesktop: true,
+      }),
+    ).toBe(52);
+    // Non-Voice desktop preserves marginBottomPx
+    expect(
+      getTTSMiniPlayerBottomOffset(settings({ marginBottomPx: 52 }), {
+        barVisible: false,
+        usesMobileBar: false,
+        voiceDesktop: false,
+      }),
+    ).toBe(52);
+  });
 });
 
 // Clearance is the band of book text the player is allowed to cover. Only the
@@ -175,26 +220,26 @@ describe('Voice build two-tier minimal height and clearance', () => {
     }
   });
 
-  it('keeps upstream 56px height in standard builds and adds the 32px voice bar in Voice builds', () => {
+  it('keeps upstream 56px height in standard builds and adds the 28px voice bar in Voice builds', () => {
     delete process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
     expect(TTS_MINI_PLAYER_HEIGHT).toBe(56);
-    expect(TTS_MINI_PLAYER_VOICE_BAR_HEIGHT).toBe(32);
+    expect(TTS_MINI_PLAYER_VOICE_BAR_HEIGHT).toBe(28);
     expect(getTTSMiniPlayerHeight(settings({ ttsPlayerStyle: 'minimal' }))).toBe(56);
     expect(getTTSMiniPlayerHeight(settings({ ttsPlayerStyle: 'full' }))).toBe(56);
 
     process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
-    expect(getTTSMiniPlayerHeight(settings({ ttsPlayerStyle: 'minimal' }))).toBe(88);
+    expect(getTTSMiniPlayerHeight(settings({ ttsPlayerStyle: 'minimal' }))).toBe(84);
     expect(getTTSMiniPlayerHeight(settings({ ttsPlayerStyle: 'full' }))).toBe(56);
   });
 
   it('reserves extra bottom text clearance for the taller two-tier minimal player in Voice builds', () => {
     process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
     expect(getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal' }), 12)).toBe(
-      DEFAULT_BOOK_LAYOUT.marginBottomPx + 88 + 12,
+      DEFAULT_BOOK_LAYOUT.marginBottomPx + 84 + 12,
     );
     expect(
       getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal', showFooter: false }), 0),
-    ).toBe(16 + 88);
+    ).toBe(16 + 84);
     // Full player still auto-hides with the toolbar and reserves no permanent band.
     expect(getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'full' }), 12)).toBe(0);
   });
@@ -203,7 +248,7 @@ describe('Voice build two-tier minimal height and clearance', () => {
     delete process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
     expect(
       getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal' }), 0, { voiceBar: true }),
-    ).toBe(DEFAULT_BOOK_LAYOUT.marginBottomPx + 88);
+    ).toBe(DEFAULT_BOOK_LAYOUT.marginBottomPx + 84);
 
     process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
     expect(
@@ -211,7 +256,7 @@ describe('Voice build two-tier minimal height and clearance', () => {
     ).toBe(DEFAULT_BOOK_LAYOUT.marginBottomPx + 56);
   });
 
-  it('P2-01 & P2-02: advances clearance when paragraphBarOffset elevates the minimal player and drops 32px when audioTransport disables voiceBar', () => {
+  it('P2-01 & P2-02: advances clearance when paragraphBarOffset elevates the minimal player and drops 28px when audioTransport disables voiceBar', () => {
     process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
     // Paragraph mode elevates the mini-player above an 80px paragraph bar (+8px gap = 88px offset).
     expect(
@@ -219,9 +264,9 @@ describe('Voice build two-tier minimal height and clearance', () => {
         voiceBar: true,
         paragraphBarOffset: 80,
       }),
-    ).toBe(88 + 88 + 12);
+    ).toBe(88 + 84 + 12);
 
-    // Paired audiobook (audioTransport -> voiceBar: false) reserves only 56px card height, no extra 32px blank band.
+    // Paired audiobook (audioTransport -> voiceBar: false) reserves only 56px card height, no extra 28px blank band.
     expect(
       getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal' }), 12, {
         voiceBar: false,
@@ -249,7 +294,7 @@ describe('getTTSPageReservationClearance', () => {
     expect(getTTSPageReservationClearance(vs, 12, { voiceBar: true, paragraphBarOffset: 80 })).toBe(
       0,
     );
-    expect(getTTSMiniPlayerClearance(vs, 12)).toBe(DEFAULT_BOOK_LAYOUT.marginBottomPx + 88 + 12);
+    expect(getTTSMiniPlayerClearance(vs, 12)).toBe(DEFAULT_BOOK_LAYOUT.marginBottomPx + 84 + 12);
   });
 
   it('delegates to getTTSMiniPlayerClearance in standard non-Voice builds', () => {
@@ -268,7 +313,7 @@ describe('getTTSPageReservationClearance', () => {
 
     process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
     expect(getTTSPageReservationClearance(vs, 12, { overlayOnly: false })).toBe(
-      DEFAULT_BOOK_LAYOUT.marginBottomPx + 88 + 12,
+      DEFAULT_BOOK_LAYOUT.marginBottomPx + 84 + 12,
     );
   });
 });

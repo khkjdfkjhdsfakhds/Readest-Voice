@@ -239,7 +239,7 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
         // that take input restore pointer-events themselves.
         'pointer-events-none left-0 top-0 w-full',
         isHeaderVisible &&
-          (isVoiceMode
+          (isVoiceMode && window.innerWidth < 640
             ? 'not-eink:bg-base-100/95 not-eink:backdrop-blur-md eink:bg-base-100'
             : 'bg-base-100'),
         window.innerWidth < 640 ? 'fixed z-20' : 'absolute',

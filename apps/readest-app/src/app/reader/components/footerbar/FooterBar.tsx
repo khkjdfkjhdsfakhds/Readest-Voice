@@ -176,13 +176,22 @@ const FooterBar: React.FC<FooterBarProps> = ({
   }, [view]);
 
   const isVoiceMode = isVoiceAppLocal();
+  const isMobile = appService?.isMobile || window.innerWidth < 640;
+  const suppressHoverUntilRef = useRef(0);
+
+  const closeBookHud = useCallback(() => {
+    if (isVoiceMode && !isMobile) {
+      suppressHoverUntilRef.current = Date.now() + 600;
+    }
+    dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
+  }, [bookKey, dismissHud, isMobile, isVoiceMode, setHoveredBookKey]);
 
   const handleSpeakText = useCallback(async () => {
     const viewState = getViewState(bookKey);
     if (!view || !getBookProgress(bookKey) || !viewState) return;
 
     if (isVoiceMode) {
-      dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
+      closeBookHud();
       if (viewState.ttsEnabled) {
         eventDispatcher.dispatch('tts-open-dashboard', { bookKey, view: 'controls' });
       } else {
@@ -193,17 +202,13 @@ const FooterBar: React.FC<FooterBarProps> = ({
 
     const eventType = viewState.ttsEnabled ? 'tts-stop' : 'tts-speak';
     eventDispatcher.dispatch(eventType, { bookKey });
-  }, [view, getViewState, bookKey, isVoiceMode, dismissHud, setHoveredBookKey]);
+  }, [view, getViewState, bookKey, isVoiceMode, closeBookHud]);
 
   const isHudLockedForBook = hudLockedBookKey === bookKey;
   const hasForeignHudLock =
     (!!hudLockedBookKey && hudLockedBookKey !== bookKey) ||
     (!!bottomBarTab && !!hoveredBookKey && hoveredBookKey !== bookKey);
   const isHudPinnedOpen = isHudLockedForBook || (hoveredBookKey === bookKey && bottomBarTab !== '');
-
-  const closeBookHud = useCallback(() => {
-    dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
-  }, [dismissHud, bookKey, setHoveredBookKey]);
 
   const handleSetActionTab = useCallback(
     (tab: string) => {
@@ -352,6 +357,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
     isVisible,
     onSetActionTab: handleSetActionTab,
     onSpeakText: handleSpeakText,
+    onCloseHud: closeBookHud,
   };
 
   const needHorizontalScroll =
@@ -389,8 +395,6 @@ const FooterBar: React.FC<FooterBarProps> = ({
         : 'pointer-events-none translate-y-full opacity-0 sm:translate-y-0',
   );
 
-  const isMobile = appService?.isMobile || window.innerWidth < 640;
-
   return (
     <>
       {/* Hover trigger area */}
@@ -404,7 +408,12 @@ const FooterBar: React.FC<FooterBarProps> = ({
             ? 'pointer-events-none'
             : '',
         )}
-        onMouseEnter={() => !isMobile && !hasForeignHudLock && setHoveredBookKey(bookKey)}
+        onMouseEnter={() =>
+          !isMobile &&
+          !hasForeignHudLock &&
+          Date.now() >= suppressHoverUntilRef.current &&
+          setHoveredBookKey(bookKey)
+        }
         onTouchStart={() => !isMobile && !hasForeignHudLock && setHoveredBookKey(bookKey)}
         // A pointer that crosses the strip straight into the book (coming up
         // from a taskbar that covers most of it, #6999) never enters the

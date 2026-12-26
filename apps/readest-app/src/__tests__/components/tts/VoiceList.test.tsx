@@ -204,4 +204,36 @@ describe('VoiceList favorites', () => {
       'h-7 w-7',
     );
   });
+
+  it('pins the Gender filter in a sticky header bar only when compact mode is active', () => {
+    const { rerender } = render(
+      <VoiceList
+        groups={GROUPS}
+        selected={null}
+        onSelect={vi.fn()}
+        onUpgrade={vi.fn()}
+        preview={{ toggle: vi.fn(), statusOf: () => null }}
+        compact={false}
+      />,
+    );
+    const nonCompactGroup = screen.getByRole('radiogroup', { name: 'Gender' });
+    expect(nonCompactGroup.parentElement?.className).not.toContain('sticky');
+
+    rerender(
+      <VoiceList
+        groups={GROUPS}
+        selected={null}
+        onSelect={vi.fn()}
+        onUpgrade={vi.fn()}
+        preview={{ toggle: vi.fn(), statusOf: () => null }}
+        compact
+      />,
+    );
+    const compactGroup = screen.getByRole('radiogroup', { name: 'Gender' });
+    const stickyBar = compactGroup.parentElement as HTMLElement;
+    expect(stickyBar.className).toContain('sticky');
+    expect(stickyBar.className).toContain('top-0');
+    expect(stickyBar.className).toContain('z-10');
+    expect(stickyBar.className).toContain('bg-base-100/95');
+  });
 });

@@ -295,6 +295,35 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
     expect(useReaderStore.getState().hoveredBookKey).toBe('');
   });
 
+  it('suppresses immediate hover strip re-open for 600ms after closing HUD via Read Aloud on Voice desktop', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    setupStores({ ttsEnabled: false, hoveredBookKey: BOOK_KEY, hudLockedBookKey: BOOK_KEY });
+
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+
+    const dock = within(container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+    const strip = container.querySelector('div[role="none"]') as HTMLElement;
+
+    // Click Read Aloud (朗读) on the dock while pointer rests inside the bottom hover strip
+    fireEvent.click(dock.getByRole('button', { name: 'Read Aloud' }));
+    expect(useReaderStore.getState().hoveredBookKey).toBeNull();
+    expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+
+    // Immediate mouseenter on the underlying hover strip within 600ms must NOT re-open the dock
+    act(() => vi.advanceTimersByTime(200));
+    fireEvent.mouseEnter(strip);
+    expect(useReaderStore.getState().hoveredBookKey).toBeNull();
+
+    // Once the 600ms cooldown expires, hovering the bottom strip reveals the dock again
+    act(() => vi.advanceTimersByTime(400));
+    fireEvent.mouseEnter(strip);
+    expect(useReaderStore.getState().hoveredBookKey).toBe(BOOK_KEY);
+  });
+
   it('renders progress row controls, optional history buttons, and all 6 dock action buttons', () => {
     vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
     const { view } = setupStores({ canGoBack: true, canGoForward: false });

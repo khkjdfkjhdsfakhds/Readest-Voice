@@ -48,6 +48,8 @@ vi.mock('@/hooks/useTranslation', () => ({
 }));
 
 let currentTTSEnabled = false;
+let currentHoveredBookKey: string | null = null;
+let currentHudLockedBookKey: string | null = null;
 let currentAppService = { isMobile: false, hasSafeAreaInset: false };
 vi.mock('@/context/EnvContext', () => ({
   useEnv: () => ({ envConfig: {}, appService: currentAppService }),
@@ -58,6 +60,12 @@ vi.mock('@/context/EnvContext', () => ({
 // state object.
 vi.mock('@/store/readerStore', () => {
   const state = {
+    get hoveredBookKey() {
+      return currentHoveredBookKey;
+    },
+    get hudLockedBookKey() {
+      return currentHudLockedBookKey;
+    },
     getProgress: () => currentProgress,
     getViewSettings: () => currentViewSettings,
     getView: () => ({
@@ -132,6 +140,8 @@ beforeEach(() => {
   medianPageDurationSecs = null;
   currentAppService = { isMobile: false, hasSafeAreaInset: false };
   currentTTSEnabled = false;
+  currentHoveredBookKey = null;
+  currentHudLockedBookKey = null;
   currentProgress = null;
   currentPreview = null;
   currentBookData = { isFixedLayout: false };
@@ -1291,5 +1301,61 @@ describe('ProgressBar vertical band at large side margins (#7912)', () => {
     const bar = renderVertical(47, 63);
     expect(bar.style.left).toBe('calc(47px)');
     expect(bar.style.width).toBe('16px');
+  });
+});
+
+describe('ProgressBar — Voice HUD visibility', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    delete window.__READEST_VOICE_APP_LOCAL;
+  });
+
+  const isInvisible = () => {
+    const { container } = renderProgressBar();
+    const info = container.querySelector('.progressinfo') as HTMLElement;
+    const strip = container.querySelector('.progress-strip') as HTMLElement;
+    return info.classList.contains('invisible') || strip.classList.contains('invisible');
+  };
+
+  it('hides the progress readout while Voice HUD is open for this book on horizontal reading', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    currentViewSettings = { ...baseSettings, vertical: false, showProgressInfo: true };
+    currentProgress = makeProgress(1, 327);
+
+    expect(isInvisible()).toBe(false);
+
+    cleanup();
+    currentHoveredBookKey = 'book-1';
+    expect(isInvisible()).toBe(true);
+
+    cleanup();
+    currentHoveredBookKey = null;
+    currentHudLockedBookKey = 'book-1';
+    expect(isInvisible()).toBe(true);
+
+    // Another book's HUD in split view keeps this book's readout visible.
+    cleanup();
+    currentHoveredBookKey = 'book-2';
+    currentHudLockedBookKey = 'book-2';
+    expect(isInvisible()).toBe(false);
+  });
+
+  it('keeps vertical ProgressBar visible even when Voice HUD is open', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    currentViewSettings = { ...baseSettings, vertical: true, showProgressInfo: true };
+    currentProgress = makeProgress(1, 327);
+    currentHoveredBookKey = 'book-1';
+    currentHudLockedBookKey = 'book-1';
+
+    expect(isInvisible()).toBe(false);
+  });
+
+  it('leaves non-Voice ProgressBar visible while standard HUD is open', () => {
+    currentViewSettings = { ...baseSettings, vertical: false, showProgressInfo: true };
+    currentProgress = makeProgress(1, 327);
+    currentHoveredBookKey = 'book-1';
+    currentHudLockedBookKey = 'book-1';
+
+    expect(isInvisible()).toBe(false);
   });
 });
