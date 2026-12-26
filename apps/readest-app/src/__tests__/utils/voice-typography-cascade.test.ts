@@ -87,7 +87,7 @@ describe('Readest Voice typography cascade across real TXT, DOCX, and EPUB style
     document.body.className = '';
   });
 
-  it('enforces PingFang SC, 20px, and 1.85 (~37px) line-height over real TXT converter style.css', async () => {
+  it('enforces PingFang SC, 17px, and 1.85 (~31.45px) line-height over real TXT converter style.css', async () => {
     const txtContent =
       '第一章 起始\n\n这是一个用于测试中文排版效果的段落。\n\n第二段继续测试行高与段间距。';
     const txtFile = new File([txtContent], '《排版测试》.txt', { type: 'text/plain' });
@@ -104,13 +104,13 @@ describe('Readest Voice typography cascade across real TXT, DOCX, and EPUB style
     const readestCss = getStyles(vs, themeCode);
 
     expect(getBaseFontFamily(vs).startsWith('"PingFang SC"')).toBe(true);
-    expect(getBaseFontSize(vs)).toBe(20);
+    expect(getBaseFontSize(vs)).toBe(17);
     expect(readestCss).toContain('--sans-serif: "PingFang SC"');
-    expect(readestCss).toContain('font-size: 20px !important');
+    expect(readestCss).toContain('font-size: 17px !important');
     expect(readestCss).toContain('font-family: var(--sans-serif) !important');
     expect(readestCss).toContain('line-height: 1.85');
-    expect(readestCss).toContain('margin-top: 0.9em');
-    expect(readestCss).toContain('margin-bottom: 0.9em');
+    expect(readestCss).toContain('margin-top: 0.85em');
+    expect(readestCss).toContain('margin-bottom: 0.85em');
     expect(readestCss).toContain('text-indent: 2em');
     // overrideLayout is false -> layout rules do NOT force !important
     expect(readestCss).not.toContain('line-height: 1.85 !important');
@@ -125,15 +125,15 @@ describe('Readest Voice typography cascade across real TXT, DOCX, and EPUB style
     const pStyle = getComputedStyle(document.getElementById('body-p')!);
 
     expect(bodyStyle.fontFamily).toContain('PingFang SC');
-    expect(bodyStyle.fontSize).toBe('20px');
-    expect(pStyle.fontSize).toBe('20px');
-    expect(resolveLineHeightPx(pStyle)).toBeCloseTo(37, 1);
+    expect(bodyStyle.fontSize).toBe('17px');
+    expect(pStyle.fontSize).toBe('17px');
+    expect(resolveLineHeightPx(pStyle)).toBeCloseTo(31.45, 1);
     expect(parseFloat(pStyle.marginTop)).toBeGreaterThan(0);
     expect(parseFloat(pStyle.marginBottom)).toBeGreaterThan(0);
     expect(parseFloat(pStyle.textIndent)).toBeGreaterThan(0);
   });
 
-  it('enforces PingFang SC, 20px, ~37px line-height over real DOCX/buildEpub CSS while keeping code blocks monospace and illustrations clean', async () => {
+  it('enforces PingFang SC, 17px, ~31.45px line-height over real DOCX/buildEpub CSS while keeping code blocks monospace and illustrations clean', async () => {
     const docxEpub = await buildEpub(
       [
         {
@@ -180,10 +180,10 @@ describe('Readest Voice typography cascade across real TXT, DOCX, and EPUB style
     const codeStyle = getComputedStyle(document.getElementById('docx-code')!);
     const imgStyle = getComputedStyle(document.getElementById('docx-img')!);
 
-    // Body prose gets PingFang SC, 20px, 37px line-height.
+    // Body prose gets PingFang SC, 17px, 31.45px line-height.
     expect(bodyStyle.fontFamily).toContain('PingFang SC');
-    expect(pStyle.fontSize).toBe('20px');
-    expect(resolveLineHeightPx(pStyle)).toBeCloseTo(37, 1);
+    expect(pStyle.fontSize).toBe('17px');
+    expect(resolveLineHeightPx(pStyle)).toBeCloseTo(31.45, 1);
 
     // Code blocks stay monospace (NOT overridden to PingFang SC).
     expect(codeStyle.fontFamily).toContain('Consolas');
@@ -225,9 +225,9 @@ describe('Readest Voice typography cascade across real TXT, DOCX, and EPUB style
     const figStyle = getComputedStyle(document.getElementById('epub-fig')!);
 
     expect(bodyStyle.fontFamily).toContain('PingFang SC');
-    // Body paragraph gets 20px and 1.85 (~37px) line-height even when EPUB specifies 14px.
-    expect(pStyle.fontSize).toBe('20px');
-    expect(resolveLineHeightPx(pStyle)).toBeCloseTo(37, 1);
+    // Body paragraph gets 17px and 1.85 (~31.45px) line-height even when EPUB specifies 14px.
+    expect(pStyle.fontSize).toBe('17px');
+    expect(resolveLineHeightPx(pStyle)).toBeCloseTo(31.45, 1);
     // Monospace code stays monospace.
     expect(codeStyle.fontFamily).toContain('Consolas');
     // Figure layout authored by the EPUB survives because overrideLayout is false.

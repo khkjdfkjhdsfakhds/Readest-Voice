@@ -191,6 +191,15 @@ afterEach(() => {
   delete viewSettings['showProgressInfo'];
   delete viewSettings['ttsLocation'];
   delete viewSettings['ttsVoice'];
+  delete viewSettings['marginTopPx'];
+  delete viewSettings['marginLeftPx'];
+  delete viewSettings['marginRightPx'];
+  delete viewSettings['compactMarginLeftPx'];
+  delete viewSettings['compactMarginRightPx'];
+  delete viewSettings['columnGapPx'];
+  delete viewSettings['maxColumnCount'];
+  delete viewSettings['maxInlineSize'];
+  delete viewSettings['scrolled'];
   vi.restoreAllMocks();
   cleanup();
 });
@@ -357,4 +366,113 @@ it('skips redundant setAttribute/removeAttribute writes when layout attributes a
 
   expect(attrLog.setCalls).toEqual([]);
   expect(attrLog.removeCalls).toEqual([]);
+});
+
+it('synchronizes live updates to margins, gapPercent, columnGapPx, maxColumnCount, and maxInlineSize without redundant writes', async () => {
+  window.__READEST_VOICE_APP_LOCAL = true;
+  attrs.clear();
+  attrLog.setCalls = [];
+  attrLog.removeCalls = [];
+  openGate.pending = Promise.resolve();
+  openGate.started = false;
+
+  Object.assign(viewSettings, {
+    vertical: false,
+    showHeader: true,
+    showFooter: true,
+    marginTopPx: 52,
+    marginBottomPx: 52,
+    marginLeftPx: 64,
+    marginRightPx: 64,
+    compactMarginTopPx: 24,
+    compactMarginBottomPx: 24,
+    compactMarginLeftPx: 64,
+    compactMarginRightPx: 64,
+    gapPercent: 10,
+    columnGapPx: 72,
+    maxColumnCount: 2,
+    maxInlineSize: 640,
+  });
+
+  const initialProps = {
+    bookKey: 'test-book',
+    bookDoc: { metadata: {}, transformTarget: new EventTarget() },
+    config: {},
+    gridInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+    contentInsets: { top: 52, right: 64, bottom: 52, left: 64 },
+  } as unknown as ComponentProps<typeof FoliateViewer>;
+
+  const { rerender } = render(<FoliateViewer {...initialProps} />);
+  await waitFor(() => expect(attrs.get('margin-left')).toBe('64px'));
+  expect(attrs.get('column-gap')).toBe('72px');
+  expect(attrs.get('gap')).toBe('10%');
+  expect(attrs.get('max-column-count')).toBe('2');
+  expect(attrs.get('max-inline-size')).toBe('640px');
+
+  attrLog.setCalls = [];
+  attrLog.removeCalls = [];
+
+  // Live update: change horizontal margins, gapPercent, columnGapPx, maxColumnCount, maxInlineSize.
+  Object.assign(viewSettings, {
+    marginLeftPx: 48,
+    marginRightPx: 48,
+    compactMarginLeftPx: 48,
+    compactMarginRightPx: 48,
+    gapPercent: 8,
+    columnGapPx: 88,
+    maxColumnCount: 1,
+    maxInlineSize: 720,
+  });
+  rerender(
+    <FoliateViewer
+      {...({
+        ...initialProps,
+        contentInsets: { top: 52, right: 48, bottom: 52, left: 48 },
+      } as unknown as ComponentProps<typeof FoliateViewer>)}
+    />,
+  );
+
+  await waitFor(() => expect(attrs.get('margin-left')).toBe('48px'));
+  expect(attrs.get('margin-right')).toBe('48px');
+  expect(attrs.get('gap')).toBe('8%');
+  expect(attrs.get('column-gap')).toBe('88px');
+  expect(attrs.get('max-column-count')).toBe('1');
+  expect(attrs.get('max-inline-size')).toBe('720px');
+  // Top and bottom margins were unchanged (52px), so they must NOT be rewritten.
+  expect(attrLog.setCalls.some(([name]) => name === 'margin-top')).toBe(false);
+  expect(attrLog.setCalls.some(([name]) => name === 'margin-bottom')).toBe(false);
+
+  // Clearing columnGapPx to 0 removes the column-gap attribute.
+  attrLog.setCalls = [];
+  attrLog.removeCalls = [];
+  viewSettings['columnGapPx'] = 0;
+  rerender(
+    <FoliateViewer
+      {...({
+        ...initialProps,
+        contentInsets: { top: 52, right: 48, bottom: 52, left: 48 },
+      } as unknown as ComponentProps<typeof FoliateViewer>)}
+    />,
+  );
+  await waitFor(() => expect(attrs.has('column-gap')).toBe(false));
+  expect(attrLog.removeCalls).toEqual(['column-gap']);
+  expect(attrLog.setCalls).toEqual([]);
+
+  // With header/footer hidden, compactMarginTopPx/BottomPx drive margin-top/bottom live.
+  attrLog.setCalls = [];
+  attrLog.removeCalls = [];
+  viewSettings.showHeader = false;
+  viewSettings.showFooter = false;
+  viewSettings.compactMarginTopPx = 32;
+  viewSettings.compactMarginBottomPx = 32;
+  rerender(
+    <FoliateViewer
+      {...({
+        ...initialProps,
+        contentInsets: { top: 32, right: 48, bottom: 32, left: 48 },
+      } as unknown as ComponentProps<typeof FoliateViewer>)}
+    />,
+  );
+  await waitFor(() => expect(attrs.get('margin-top')).toBe('32px'));
+  expect(attrs.get('margin-bottom')).toBe('32px');
 });

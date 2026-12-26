@@ -42,27 +42,97 @@ export interface Context {
   isIOSApp?: boolean;
 }
 
-const getVoiceDefaultViewSettings = (): Partial<ViewSettings> => ({
+export const getVoiceDefaultViewSettings = (): Partial<ViewSettings> => ({
   defaultFont: 'Sans-serif',
   sansSerifFont: 'PingFang SC',
+  serifFont: 'Songti SC',
   defaultCJKFont: 'PingFang SC',
   overrideFont: true,
   overrideLayout: false,
-  defaultFontSize: 20,
+  defaultFontSize: 17,
   lineHeight: 1.85,
-  paragraphMargin: 0.9,
+  paragraphMargin: 0.85,
   textIndent: 2,
+  fullJustification: true,
   maxColumnCount: 2,
-  marginTopPx: 48,
-  marginBottomPx: 48,
-  marginLeftPx: 48,
-  marginRightPx: 48,
-  gapPercent: 8,
-  columnGapPx: 48,
+  maxInlineSize: 640,
+  marginTopPx: 52,
+  marginBottomPx: 52,
+  marginLeftPx: 64,
+  marginRightPx: 64,
+  compactMarginTopPx: 24,
+  compactMarginBottomPx: 24,
+  compactMarginLeftPx: 64,
+  compactMarginRightPx: 64,
+  gapPercent: 10,
+  columnGapPx: 72,
+  animated: true,
+  pageTurnStyle: 'slide',
+  clickTurnZone: 'edge',
   ttsPlayerStyle: 'minimal',
   ttsHighlightGranularity: 'sentence',
   ttsHighlightOptions: { style: 'highlight', color: '#3b82f6' },
 });
+
+export const VOICE_UI_PROFILE_VERSION = 3;
+
+const PHASE2_TO_PHASE3_SCALARS: ReadonlyArray<{
+  key: keyof ViewSettings;
+  legacyValues: readonly unknown[];
+}> = [
+  { key: 'serifFont', legacyValues: ['Bitter'] },
+  { key: 'defaultFontSize', legacyValues: [20] },
+  { key: 'paragraphMargin', legacyValues: [0.9] },
+  { key: 'maxInlineSize', legacyValues: [720] },
+  { key: 'marginTopPx', legacyValues: [48] },
+  { key: 'marginBottomPx', legacyValues: [48] },
+  { key: 'marginLeftPx', legacyValues: [48] },
+  { key: 'marginRightPx', legacyValues: [48] },
+  { key: 'compactMarginTopPx', legacyValues: [16] },
+  { key: 'compactMarginBottomPx', legacyValues: [16] },
+  { key: 'compactMarginLeftPx', legacyValues: [16, 48] },
+  { key: 'compactMarginRightPx', legacyValues: [16, 48] },
+  { key: 'gapPercent', legacyValues: [8] },
+  { key: 'columnGapPx', legacyValues: [48] },
+  { key: 'clickTurnZone', legacyValues: [] },
+];
+
+/**
+ * Upgrade untouched Phase 2 Voice defaults (or unset fields) to Phase 3 WeRead
+ * defaults using the raw on-disk viewSettings snapshot before default merging.
+ */
+export function upgradeVoicePhase3Defaults(
+  settings: SystemSettings,
+  rawSavedViewSettings?: Partial<ViewSettings>,
+): void {
+  const view = settings.globalViewSettings;
+  const phase3 = getVoiceDefaultViewSettings();
+  const raw = rawSavedViewSettings;
+
+  for (const { key, legacyValues } of PHASE2_TO_PHASE3_SCALARS) {
+    const rawValue = raw?.[key];
+    if (rawValue === undefined || legacyValues.includes(rawValue)) {
+      (view as unknown as Record<string, unknown>)[key] = phase3[key];
+    }
+  }
+
+  const rawAnimated = raw?.animated;
+  const rawPageTurnStyle = raw?.pageTurnStyle;
+  if (raw?.disableClick === true) {
+    if (rawAnimated === undefined) {
+      view.animated = false;
+    }
+    if (rawPageTurnStyle === undefined) {
+      view.pageTurnStyle = 'push';
+    }
+  } else if (
+    (rawAnimated === undefined || rawAnimated === false) &&
+    (rawPageTurnStyle === undefined || rawPageTurnStyle === 'push')
+  ) {
+    view.animated = true;
+    view.pageTurnStyle = 'slide';
+  }
+}
 
 export function getDefaultViewSettings(ctx: Context): ViewSettings {
   return {
@@ -187,6 +257,13 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
     );
   } while (saves !== saveCount);
 
+  // Inspect raw on-disk viewSettings before spreading Phase 3 defaults so
+  // migration distinguishes unset / Phase-2 defaults from user customizations.
+  const rawSavedViewSettings: Partial<ViewSettings> | undefined =
+    settings !== defaultSettings && settings.globalViewSettings
+      ? { ...settings.globalViewSettings }
+      : undefined;
+
   const version = settings.version ?? 0;
   if (ctx.isAppDataSandbox || version < SYSTEM_SETTINGS_VERSION) {
     settings.version = SYSTEM_SETTINGS_VERSION;
@@ -208,6 +285,12 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
     ...getDefaultViewSettings(ctx),
     ...settings.globalViewSettings,
   };
+  let upgradedVoiceProfile = false;
+  if (isVoiceAppLocal() && (settings.voiceUiProfileVersion ?? 0) < VOICE_UI_PROFILE_VERSION) {
+    upgradeVoicePhase3Defaults(settings, rawSavedViewSettings);
+    settings.voiceUiProfileVersion = VOICE_UI_PROFILE_VERSION;
+    upgradedVoiceProfile = true;
+  }
   settings.aiSettings = {
     ...DEFAULT_AI_SETTINGS,
     ...settings.aiSettings,
@@ -238,7 +321,10 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
   if (settings.bookshelves) settings.bookshelves = mergeBookshelfStates(settings.bookshelves);
 
   let needsSave =
-    !settings.kosync.deviceId || !settings.bookorbit.deviceId || !settings.replicaDeviceId;
+    upgradedVoiceProfile ||
+    !settings.kosync.deviceId ||
+    !settings.bookorbit.deviceId ||
+    !settings.replicaDeviceId;
   if (needsSave) {
     // A fresh install still shares the nested defaults.
     settings.kosync = { ...settings.kosync, deviceId: settings.kosync.deviceId || uuidv4() };

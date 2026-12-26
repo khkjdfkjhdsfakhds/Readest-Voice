@@ -1562,8 +1562,10 @@ const FoliateViewer: React.FC<{
     // ResizeObserver sees them - margins don't resize the observed element.
     // Keyed on the applied signature so re-applying the same values (this
     // runs on many triggers) keeps the current snapshot intact.
-    const { columnGapPx } = getCurrentRendererLayout(viewSettings);
-    const layoutSignature = `${topMargin}|${rightMargin}|${bottomMargin}|${leftMargin}|${viewSettings.gapPercent}|${columnGapPx}`;
+    const rendererLayout = getCurrentRendererLayout(viewSettings);
+    const { columnGapPx, maxColumnCount, maxInlineSize } = rendererLayout;
+    const isFixedLayout = bookDoc.rendition?.layout === 'pre-paginated';
+    const layoutSignature = `${topMargin}|${rightMargin}|${bottomMargin}|${leftMargin}|${viewSettings.gapPercent}|${columnGapPx}|${isFixedLayout ? '' : `${maxColumnCount}|${maxInlineSize}`}`;
     if (layoutSignature !== appliedLayoutSignatureRef.current) {
       appliedLayoutSignatureRef.current = layoutSignature;
       invalidateChapterScreens();
@@ -1574,7 +1576,7 @@ const FoliateViewer: React.FC<{
           const headerVisible = showTopHeader;
           const footerVisible = showBottomFooter;
           const safeBottomPadding = appService?.hasSafeAreaInset ? gridInsets.bottom * 0.33 : 0;
-          const footerBarHeight = safeBottomPadding + viewSettings.marginBottomPx;
+          const footerBarHeight = safeBottomPadding + (viewSettings.marginBottomPx ?? 0);
           // topMargin, not the raw margin sum: it carries the 16px moreTopInset
           // floor, so a negative top margin keeps the scroll viewport glued to the
           // lifted header band instead of running under it (#5303).
@@ -1597,6 +1599,14 @@ const FoliateViewer: React.FC<{
     } else {
       removeRendererAttr('column-gap');
     }
+    if (!isFixedLayout) {
+      if (typeof maxColumnCount === 'number' && Number.isFinite(maxColumnCount)) {
+        setRendererAttr('max-column-count', `${maxColumnCount}`);
+      }
+      if (typeof maxInlineSize === 'number' && Number.isFinite(maxInlineSize)) {
+        setRendererAttr('max-inline-size', `${maxInlineSize}px`);
+      }
+    }
     setRendererAttr(
       'scroll-direction',
       viewSettings.scrolledDirection === 'horizontal' ? 'horizontal' : 'vertical',
@@ -1608,6 +1618,9 @@ const FoliateViewer: React.FC<{
       } else {
         removeRendererAttr('no-continuous-scroll');
       }
+    } else if (readRendererAttr('flow') === 'scrolled') {
+      setRendererAttr('flow', 'paginated');
+      removeRendererAttr('no-continuous-scroll');
     }
   };
   // openBook runs once from the mount effect and applies the margins after
@@ -1907,7 +1920,20 @@ const FoliateViewer: React.FC<{
     viewSettings?.doubleBorder,
     viewSettings?.showHeader,
     viewSettings?.showFooter,
+    viewSettings?.marginTopPx,
+    viewSettings?.marginBottomPx,
+    viewSettings?.marginLeftPx,
+    viewSettings?.marginRightPx,
+    viewSettings?.compactMarginTopPx,
+    viewSettings?.compactMarginBottomPx,
+    viewSettings?.compactMarginLeftPx,
+    viewSettings?.compactMarginRightPx,
+    viewSettings?.gapPercent,
+    viewSettings?.columnGapPx,
+    viewSettings?.maxColumnCount,
+    viewSettings?.maxInlineSize,
     viewSettings?.scrolled,
+    viewSettings?.scrolledDirection,
     viewSettings?.noContinuousScroll,
     marginTTSEnabled,
     marginTTSAudioTransport,

@@ -585,6 +585,11 @@ export interface HardwarePageTurnerSettings {
 export interface SystemSettings {
   version: number;
   migrationVersion: number;
+  /**
+   * Tracks Readest Voice Phase-specific globalViewSettings profile upgrades so
+   * untouched Phase 2 defaults upgrade once without overwriting custom settings.
+   */
+  voiceUiProfileVersion?: number;
   localBooksDir: string;
   customRootDir?: string;
   /**

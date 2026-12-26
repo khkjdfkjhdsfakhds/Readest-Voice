@@ -4,10 +4,10 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `getVoiceDefaultViewSettings()` updates Voice defaults to WeRead-calibrated proportions: `defaultFontSize: 17`, `lineHeight: 1.85`, `paragraphMargin: 0.85`, `textIndent: 2`, `fullJustification: true`, `maxColumnCount: 2`, `maxInlineSize: 640`, `marginTopPx: 52`, `marginBottomPx: 52`, `marginLeftPx: 64`, `marginRightPx: 64`, **`compactMarginLeftPx: 64`**, **`compactMarginRightPx: 64`**, `gapPercent: 10`, `columnGapPx: 72`, `animated: true`, `pageTurnStyle: 'slide'`, `clickTurnZone: 'edge'`.
-- [ ] `SystemSettings` adds optional `voiceUiProfileVersion?: number`. `settingsService.loadSettings` inspects **raw** on-disk `globalViewSettings` BEFORE merging defaults so `upgradeVoicePhase3Defaults` upgrades only unset or exact Phase-2 default values (preserving custom user choices and `disableClick: true`), runs idempotently once, sets `voiceUiProfileVersion = 3`, and saves.
-- [ ] `FoliateViewer` includes `compactMargin*`, `margin*`, `gapPercent`, `columnGapPx`, `maxColumnCount`, and `maxInlineSize` updates cleanly in its live margin/gap synchronization path without breaking existing `foliate-viewer-*` unit tests.
-- [ ] Horizontal column metrics (`getHorizontalColumnMetrics` / `getColumnGapHostTracks` / `style.ts`) are verified across narrow/standard/wide desktop widths with zero right-edge clipping on justified CJK paragraphs.
-- [ ] `voice-phase3-defaults-and-migration.test.ts` and `voice-ui-defaults.test.ts` + `pnpm --filter @readest/readest-app lint` pass completely.
+- [x] `getVoiceDefaultViewSettings()` updates Voice defaults to WeRead-calibrated proportions: `defaultFontSize: 17`, `lineHeight: 1.85`, `paragraphMargin: 0.85`, `textIndent: 2`, `fullJustification: true`, `maxColumnCount: 2`, `maxInlineSize: 640`, `marginTopPx: 52`, `marginBottomPx: 52`, `marginLeftPx: 64`, `marginRightPx: 64`, **`compactMarginLeftPx: 64`**, **`compactMarginRightPx: 64`**, `gapPercent: 10`, `columnGapPx: 72`, `animated: true`, `pageTurnStyle: 'slide'`, `clickTurnZone: 'edge'`.
+- [x] `SystemSettings` adds optional `voiceUiProfileVersion?: number`. `settingsService.loadSettings` inspects **raw** on-disk `globalViewSettings` BEFORE merging defaults so `upgradeVoicePhase3Defaults` upgrades only unset or exact Phase-2 default values (preserving custom user choices and `disableClick: true`), runs idempotently once, sets `voiceUiProfileVersion = 3`, and saves.
+- [x] `FoliateViewer` includes `compactMargin*`, `margin*`, `gapPercent`, `columnGapPx`, `maxColumnCount`, and `maxInlineSize` updates cleanly in its live margin/gap synchronization path without breaking existing `foliate-viewer-*` unit tests.
+- [x] Horizontal column metrics (`getHorizontalColumnMetrics` / `getColumnGapHostTracks` / `style.ts`) are verified across narrow/standard/wide desktop widths with zero right-edge clipping on justified CJK paragraphs.
+- [x] `voice-phase3-defaults-and-migration.test.ts` and `voice-ui-defaults.test.ts` + `pnpm --filter @readest/readest-app lint` pass completely.
