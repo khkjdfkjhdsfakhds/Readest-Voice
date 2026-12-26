@@ -57,6 +57,7 @@ const convertTxtToEpubInWorker = async (options: ConvertTxtToEpubOptions) => {
           bookTitle,
           chapterCount,
           language: detectedLanguage,
+          corruptedByteCount,
         } = event.data.payload;
         cleanup();
         resolve({
@@ -64,6 +65,7 @@ const convertTxtToEpubInWorker = async (options: ConvertTxtToEpubOptions) => {
           bookTitle,
           chapterCount,
           language: detectedLanguage,
+          ...(corruptedByteCount !== undefined ? { corruptedByteCount } : {}),
         });
       };
 
