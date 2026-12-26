@@ -105,6 +105,7 @@ export class WebSpeechClient implements TTSClient {
   #voicesTimer: ReturnType<typeof setTimeout> | null = null;
   #voicesHandler: (() => void) | null = null;
   #resolveInitWait: (() => void) | null = null;
+  #shutdownRequested = false;
 
   #synth = window.speechSynthesis;
 
@@ -113,6 +114,7 @@ export class WebSpeechClient implements TTSClient {
   }
 
   async init() {
+    this.#shutdownRequested = false;
     if (!this.#synth) {
       this.initialized = false;
       return this.initialized;
@@ -170,6 +172,11 @@ export class WebSpeechClient implements TTSClient {
         populateVoices();
       }
     });
+    if (this.#shutdownRequested) {
+      this.initialized = false;
+      this.#voices = [];
+      return false;
+    }
     this.initialized = true;
     return this.initialized;
   }
@@ -241,7 +248,7 @@ export class WebSpeechClient implements TTSClient {
   }
 
   async stop() {
-    this.#synth.cancel();
+    this.#synth?.cancel();
   }
 
   setPrimaryLang(lang: string) {
@@ -358,7 +365,12 @@ export class WebSpeechClient implements TTSClient {
     return this.#speakingLang;
   }
 
+  get hasPendingInit(): boolean {
+    return this.#resolveInitWait !== null;
+  }
+
   async shutdown(): Promise<void> {
+    this.#shutdownRequested = true;
     this.initialized = false;
     this.#resolveInitWait?.();
     this.#voices = [];

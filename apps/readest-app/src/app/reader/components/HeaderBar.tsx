@@ -150,7 +150,11 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
   const handleToggleDropdown = (isOpen: boolean) => {
     setIsDropdownOpen(isOpen);
     onDropdownOpenChange?.(isOpen);
-    if (!isOpen && !isHudLockedForBook && !(hoveredBookKey === bookKey && bottomBarTab !== '')) {
+    if (
+      !isOpen &&
+      !isHudLockedForBook &&
+      !(isVoiceMode && hoveredBookKey === bookKey && bottomBarTab !== '')
+    ) {
       setHoveredBookKey('');
     }
   };

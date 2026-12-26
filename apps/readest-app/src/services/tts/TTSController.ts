@@ -2940,8 +2940,15 @@ export class TTSController extends EventTarget {
   // stuck (the view draws nothing while hidden) holds up the next for 3 s.
   #loadInTurn(load: () => Promise<boolean>): Promise<boolean> {
     const previous = this.#sectionLoad;
-    // No section: the session was closed while this load waited.
-    const next = () => (this.#ttsSectionIndex === -1 ? Promise.resolve(false) : load());
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
+    // No section: the session was closed while this load waited, or a manual
+    // selection jump superseded the queued step.
+    const next = () =>
+      this.#ttsSectionIndex === -1 ||
+      this.#terminated ||
+      startSelectionJumpSeq !== this.#selectionJumpSeq
+        ? Promise.resolve(false)
+        : load();
     const turn = previous
       ? Promise.race([previous, new Promise((resolve) => setTimeout(resolve, 3000))]).then(
           next,
@@ -4170,8 +4177,8 @@ export class TTSController extends EventTarget {
   // has run out of content.
   async #stepPage(direction: 1 | -1, isPlaying: boolean) {
     const step = ++this.#pageStep;
-    const startCancelEpoch = this.#cancelEpoch;
-    const startJumpSeq = this.#jumpSeq;
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
+    const startVoiceSwitchSeq = this.#voiceSwitchSeq;
     // Pause, Play, Stop and another step can all come while a page loads: keep
     // the state they act on, and read it again once the page is there.
     if (isPlaying) this.state = 'playing';
@@ -4185,8 +4192,8 @@ export class TTSController extends EventTarget {
           step !== this.#pageStep ||
           this.state === 'stopped' ||
           this.#terminated ||
-          startCancelEpoch !== this.#cancelEpoch ||
-          startJumpSeq !== this.#jumpSeq
+          startSelectionJumpSeq !== this.#selectionJumpSeq ||
+          startVoiceSwitchSeq !== this.#voiceSwitchSeq
         ) {
           return;
         }
@@ -4210,6 +4217,15 @@ export class TTSController extends EventTarget {
       // A newer step is still loading its page.
       if (step === this.#pageStep) this.#loadingPage = false;
     }
+    if (
+      step !== this.#pageStep ||
+      this.state === 'stopped' ||
+      this.#terminated ||
+      startSelectionJumpSeq !== this.#selectionJumpSeq ||
+      startVoiceSwitchSeq !== this.#voiceSwitchSeq
+    ) {
+      return;
+    }
     const playing = this.state === 'playing';
     // Not 'paused', which Play would resume: there is no utterance to resume.
     if (!playing) this.state = 'forward-paused';
@@ -4223,11 +4239,14 @@ export class TTSController extends EventTarget {
       else await this.#stepAudioChapter(-1);
       return;
     }
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
     await this.initViewTTS();
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     const isPlaying = this.state === 'playing';
     // While playing, this is a handover to the utterance about to be spoken
     // below; only a stopped session should actually be silenced here.
     await this.stop(isPlaying);
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     if (!isPlaying) this.state = 'backward-paused';
     if (!byMark && this.stepsByPage()) {
       await this.#stepPage(-1, isPlaying);
@@ -4265,13 +4284,16 @@ export class TTSController extends EventTarget {
       else await this.#stepAudioChapter(1);
       return;
     }
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
     await this.initViewTTS();
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     const isPlaying = this.state === 'playing';
     // While playing, this is a handover to the utterance about to be spoken
     // below; only a stopped session should actually be silenced here. This is
     // the auto-advance path, so for recorded narration it is what decides
     // whether every paragraph boundary gets a gap.
     await this.stop(isPlaying);
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     if (!isPlaying) this.state = 'forward-paused';
     // Reading on by itself goes sentence by sentence; only a skip moves by page.
     if (!byMark && !isAutoAdvance && this.stepsByPage()) {
@@ -5266,7 +5288,7 @@ export class TTSController extends EventTarget {
     this.#tts = null;
     this.#mediaOverlaySection = null;
     if (ownsView) this.view.tts = null;
-    if (this.ttsWebClient.initialized) {
+    if (this.ttsWebClient.initialized || this.ttsWebClient.hasPendingInit) {
       await this.ttsWebClient.shutdown();
     }
     if (this.ttsEdgeClient.initialized) {

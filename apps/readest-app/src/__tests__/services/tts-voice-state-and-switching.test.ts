@@ -1021,8 +1021,9 @@ describe('Three-state voice model (selectedVoice / pendingVoice / audibleVoice) 
     expect(controller.state).toBe('stopped');
   });
 
-  it('Round 3 P3-1: WebSpeechClient.shutdown() clears pending onvoiceschanged listener and resolves cleanly', async () => {
-    const { WebSpeechClient } = await vi.importActual<
+  it('Round 3 P3-1 / Round 4 P2-1: TTSController.shutdown() aborts pending WebSpeechClient init listener and keeps initialized=false', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+    const { WebSpeechClient: RealWebSpeechClient } = await vi.importActual<
       typeof import('@/services/tts/WebSpeechClient')
     >('@/services/tts/WebSpeechClient');
     const mockSynth = {
@@ -1036,15 +1037,116 @@ describe('Three-state voice model (selectedVoice / pendingVoice / audibleVoice) 
     const origSynth = window.speechSynthesis;
     Object.defineProperty(window, 'speechSynthesis', { value: mockSynth, configurable: true });
     try {
-      const client = new WebSpeechClient();
-      const initPromise = client.init();
+      const view = {
+        book: { sections: [{ id: 'sec-0', createDocument: vi.fn() }] },
+        renderer: { getContents: () => [], primaryIndex: 0 },
+        language: { isCJK: true, canonical: 'zh-CN' },
+        getCFI: vi.fn(() => 'cfi'),
+        resolveCFI: vi.fn(() => ({ anchor: () => null })),
+        tts: null,
+      } as unknown as FoliateView;
+      const controller = new TTSController(null, view, true);
+      controller.ttsWebClient = new RealWebSpeechClient(controller);
+      const initPromise = controller.ttsWebClient.init();
       expect(mockSynth.onvoiceschanged).toBeTypeOf('function');
-      await client.shutdown();
-      await initPromise;
+      expect(controller.ttsWebClient.initialized).toBe(false);
+      expect(controller.ttsWebClient.hasPendingInit).toBe(true);
+
+      await controller.shutdown();
+      const ready = await initPromise;
+      expect(ready).toBe(false);
+      expect(controller.ttsWebClient.initialized).toBe(false);
+      expect(controller.ttsWebClient.hasPendingInit).toBe(false);
       expect(mockSynth.onvoiceschanged).toBeNull();
     } finally {
       Object.defineProperty(window, 'speechSynthesis', { value: origSynth, configurable: true });
     }
+  });
+
+  it('Round 4 P1: jumpToRange cancels queued #loadInTurn forward() so the queued step cannot advance past the selection', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const doc0 = parseDoc('<p id="p0">第零章。</p>', 'zh-CN');
+    const doc1 = parseDoc('<p id="p1">第一章。</p>', 'zh-CN');
+    const doc2 = parseDoc('<p id="p2">第二章。</p>', 'zh-CN');
+    const doc3 = parseDoc('<p id="p3">第三章。</p>', 'zh-CN');
+
+    let resolveSlowSec1!: (doc: Document) => void;
+    let currentIndex = 0;
+    const sec3Spy = vi.fn(async () => doc3);
+
+    const view = {
+      book: {
+        sections: [
+          { id: 'sec-0', createDocument: vi.fn(async () => doc0) },
+          {
+            id: 'sec-1',
+            createDocument: vi.fn(
+              () =>
+                new Promise<Document>((resolve) => {
+                  resolveSlowSec1 = resolve;
+                }),
+            ),
+          },
+          { id: 'sec-2', createDocument: vi.fn(async () => doc2) },
+          { id: 'sec-3', createDocument: sec3Spy },
+        ],
+      },
+      renderer: {
+        getContents: () => [
+          {
+            doc: [doc0, doc1, doc2, doc3][currentIndex],
+            index: currentIndex,
+            overlayer: { add: vi.fn(), remove: vi.fn() },
+          },
+        ],
+        primaryIndex: 0,
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+
+    // Consume section 0 and enqueue two forward() calls behind slow section 1
+    view.tts?.start();
+    view.tts?.next();
+    const firstForward = controller.forward(false, false);
+    await flush(5);
+    const secondForward = controller.forward(false, false);
+    await flush(5);
+    expect(resolveSlowSec1).toBeTypeOf('function');
+
+    // User jumps to section 2 before section 1 resolves
+    currentIndex = 2;
+    const selRange = doc2.createRange();
+    selRange.selectNodeContents(doc2.getElementById('p2')!.firstChild!);
+    await controller.jumpToRange(selRange, 2, false);
+    expect(view.tts?.doc).toBe(doc2);
+    expect(controller.getSectionIndex()).toBe(2);
+
+    // Release slow section 1 load; queued secondForward must also be cancelled
+    resolveSlowSec1(doc1);
+    await Promise.all([firstForward, secondForward]);
+    await flush(10);
+
+    expect(controller.getSectionIndex()).toBe(2);
+    expect(view.tts?.doc).toBe(doc2);
+    expect(sec3Spy).not.toHaveBeenCalled();
+    await controller.shutdown();
   });
 
   it('Round 3 P2-2: late same-section async load without jumpSeq cannot overwrite newer jumpToRange view.tts', async () => {

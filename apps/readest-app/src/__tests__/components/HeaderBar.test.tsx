@@ -53,12 +53,14 @@ vi.mock('@/store/sidebarStore', () => ({
 const setHoveredBookKey = vi.hoisted(() => vi.fn());
 let enableAnnotationQuickActions = false;
 let showInstantDrawButton = true;
+let bottomBarTab = '';
 let view: ReturnType<typeof createHoverView> | null = null;
 vi.mock('@/store/readerStore', () => ({
   useReaderStore: storeHook(() => ({
     viewStates: {},
     bookKeys: ['book-1'],
     hoveredBookKey: 'book-1',
+    bottomBarTab,
     getView: () => view,
     getViewSettings: () => ({ enableAnnotationQuickActions, showInstantDrawButton }),
     setHoveredBookKey,
@@ -103,7 +105,9 @@ vi.mock('@/app/reader/components/ViewMenu', () => ({ default: () => null }));
 vi.mock('@/app/reader/components/SyncInfoDialog', () => ({ default: () => null }));
 vi.mock('@/components/WindowButtons', () => ({ default: () => null }));
 vi.mock('@/components/Dropdown', () => ({
-  default: ({ label }: { label: string }) => <div data-dropdown={label} />,
+  default: ({ label, onToggle }: { label: string; onToggle?: (isOpen: boolean) => void }) => (
+    <div data-dropdown={label} onClick={() => onToggle?.(false)} />
+  ),
 }));
 vi.mock('@/components/ModalPortal', () => ({ default: () => null }));
 
@@ -143,6 +147,7 @@ afterEach(() => {
   currentBookData = null;
   isIPhoneDuo = false;
   enableAnnotationQuickActions = false;
+  bottomBarTab = '';
   showInstantDrawButton = true;
   view = null;
 });
@@ -439,5 +444,18 @@ describe('HeaderBar Readest Voice frosted surface', () => {
     expect(headerBar.className).toContain('not-eink:backdrop-blur-md');
     expect(headerBar.className).toContain('not-eink:bg-base-100/95');
     expect(headerBar.className).toContain('z-10');
+  });
+
+  it('Round 4 P3: non-Voice HeaderBar dropdown close clears hoveredBookKey even when bottomBarTab is non-empty', () => {
+    useEnvMock.mockReturnValue({ envConfig: {}, appService: { isMobile: false } });
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'false');
+    bottomBarTab = 'font';
+    setViewport(1200, 900);
+
+    const { container } = renderHeader();
+    const dropdown = container.querySelector('[data-dropdown]') as HTMLElement;
+    expect(dropdown).toBeTruthy();
+    fireEvent.click(dropdown);
+    expect(setHoveredBookKey).toHaveBeenCalledWith('');
   });
 });
