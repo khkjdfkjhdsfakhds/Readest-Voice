@@ -98,6 +98,16 @@ export interface ConversionResult {
   bookTitle: string;
   chapterCount: number;
   language: string;
+  corruptedByteCount?: number;
+}
+
+interface DecodeStats {
+  corruptedByteCount: number;
+}
+
+interface GuessEncodingOptions {
+  allowStartTrim?: boolean;
+  truncatedEnd?: boolean;
 }
 
 const zipWriteOptions = {
@@ -110,6 +120,13 @@ const HEADER_TEXT_MAX_CHARS = 1024;
 const HEADER_TEXT_MAX_BYTES = 128 * 1024;
 const ENCODING_HEAD_SAMPLE_BYTES = 64 * 1024;
 const ENCODING_MID_SAMPLE_BYTES = 8192;
+const MAX_GB18030_CORRUPTED_NON_ASCII_RATIO = 0.08;
+const MAX_BINARY_CTRL_RATIO = 0.005;
+const MAX_GB18030_PUA_RATIO = 0.05;
+const MIN_GB18030_EXPECTED_CHAR_RATIO = 0.7;
+const MIN_GB18030_HIGH_TRAIL_RATIO = 0.25;
+const MIN_CORRUPTED_UTF8_VALID_RATIO = 0.85;
+const EMPTY_BYTES = new Uint8Array(0);
 
 const escapeXml = (str: string) => {
   if (!str) return '';
@@ -217,26 +234,277 @@ const encodingFromBom = (bytes: Uint8Array): string | undefined => {
   return undefined;
 };
 
+const normalizeLineEndings = (text: string): string =>
+  text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text;
+
+class StreamingLineEndingNormalizer {
+  private pendingCarriageReturn = false;
+
+  push(chunk: string, isFinal = false): string {
+    let text = chunk;
+    let prefix = '';
+
+    if (this.pendingCarriageReturn) {
+      if (text.length > 0) {
+        this.pendingCarriageReturn = false;
+        if (!text.startsWith('\n')) {
+          prefix = '\n';
+        }
+      } else if (isFinal) {
+        this.pendingCarriageReturn = false;
+        return '\n';
+      } else {
+        return '';
+      }
+    }
+
+    if (!isFinal && text.endsWith('\r')) {
+      this.pendingCarriageReturn = true;
+      text = text.slice(0, -1);
+    }
+
+    text = normalizeLineEndings(text);
+    return prefix ? prefix + text : text;
+  }
+}
+
+const isGbFamilyEncoding = (encoding: string): boolean => {
+  const lower = encoding.toLowerCase();
+  return lower === 'gb18030' || lower === 'gbk' || lower === 'gb2312';
+};
+
+const isBinaryControlByte = (byte: number): boolean =>
+  byte > 0 &&
+  byte < 0x20 &&
+  byte !== 0x09 &&
+  byte !== 0x0a &&
+  byte !== 0x0b &&
+  byte !== 0x0c &&
+  byte !== 0x0d;
+
+// WHATWG Encoding Standard §10.2.1 gb18030 4-byte valid pointer ranges:
+// 0..39419 (BMP) and 189000..1237575 (U+10000..U+10FFFF).
+const isValidGb18030FourByte = (b1: number, b2: number, b3: number, b4: number): boolean => {
+  const pointer = (((b1 - 0x81) * 10 + (b2 - 0x30)) * 126 + (b3 - 0x81)) * 10 + (b4 - 0x30);
+  return (pointer >= 0 && pointer <= 39419) || (pointer >= 189000 && pointer <= 1237575);
+};
+
+const isExpectedGb18030NonAsciiCodePoint = (cp: number): boolean =>
+  (cp >= 0x4e00 && cp <= 0x9fff) || // CJK Unified Ideographs
+  (cp >= 0x3400 && cp <= 0x4dbf) || // CJK Extension A
+  (cp >= 0x20000 && cp <= 0x2ebef) || // CJK Extensions B–F
+  (cp >= 0x30000 && cp <= 0x323af) || // CJK Extensions G–H
+  (cp >= 0xf900 && cp <= 0xfaff) || // CJK Compatibility Ideographs
+  (cp >= 0x3000 && cp <= 0x303f) || // CJK Symbols & Punctuation
+  (cp >= 0xfe10 && cp <= 0xfe6f) || // Vertical / CJK Compatibility Forms
+  (cp >= 0xff00 && cp <= 0xffef) || // Fullwidth Forms
+  (cp >= 0x2000 && cp <= 0x26ff) || // General punctuation / symbols (— “ ” … ★ etc.)
+  (cp >= 0x00a0 && cp <= 0x00ff) || // Common Latin-1 symbols in GB2312 (· × ÷ ± °)
+  cp === 0xfffd; // Valid 4-byte GB18030 encoding of literal U+FFFD (0x84 0x31 0xA4 0x37)
+
+class StreamingGb18030Decoder {
+  private readonly fatalDecoder: TextDecoder;
+  private carry: Uint8Array = EMPTY_BYTES;
+  public totalBytes = 0;
+  public validTwoBytePairs = 0;
+  public highTrailTwoBytePairs = 0;
+  public validFourByteBytes = 0;
+  public validMultibyteBytes = 0;
+  public corruptedByteCount = 0;
+  public nulByteCount = 0;
+  public binaryControlByteCount = 0;
+
+  constructor(encoding = 'gb18030') {
+    let decoder: TextDecoder;
+    try {
+      decoder = new TextDecoder('gb18030', { fatal: true });
+    } catch {
+      decoder = new TextDecoder(encoding, { fatal: true });
+    }
+    this.fatalDecoder = decoder;
+  }
+
+  push(chunk: Uint8Array | undefined, isFinal = false): string {
+    if (chunk?.byteLength) {
+      this.totalBytes += chunk.byteLength;
+    }
+
+    let data: Uint8Array;
+    if (this.carry.byteLength > 0) {
+      if (chunk?.byteLength) {
+        data = new Uint8Array(this.carry.byteLength + chunk.byteLength);
+        data.set(this.carry, 0);
+        data.set(chunk, this.carry.byteLength);
+      } else {
+        data = this.carry;
+      }
+      this.carry = EMPTY_BYTES;
+    } else {
+      data = chunk ?? EMPTY_BYTES;
+    }
+
+    const len = data.byteLength;
+    if (len === 0) return '';
+
+    const parts: string[] = [];
+    let segStart = 0;
+    let i = 0;
+
+    const flushSegment = (end: number) => {
+      if (end > segStart) {
+        parts.push(this.fatalDecoder.decode(data.subarray(segStart, end)));
+      }
+    };
+
+    while (i < len) {
+      const b1 = data[i]!;
+      if (b1 <= 0x80) {
+        if (b1 === 0) {
+          this.nulByteCount++;
+        } else if (isBinaryControlByte(b1)) {
+          this.binaryControlByteCount++;
+        }
+        i += 1;
+        continue;
+      }
+
+      if (b1 === 0xff) {
+        flushSegment(i);
+        this.corruptedByteCount += 1;
+        i += 1;
+        segStart = i;
+        continue;
+      }
+
+      // Lead byte in 0x81..0xFE
+      if (i + 1 >= len) {
+        flushSegment(i);
+        if (!isFinal) {
+          this.carry = data.slice(i);
+          segStart = len;
+          break;
+        }
+        this.corruptedByteCount += 1;
+        i += 1;
+        segStart = i;
+        continue;
+      }
+
+      const b2 = data[i + 1]!;
+      if ((b2 >= 0x40 && b2 <= 0x7e) || (b2 >= 0x80 && b2 <= 0xfe)) {
+        this.validTwoBytePairs += 1;
+        if (b2 >= 0x80) this.highTrailTwoBytePairs += 1;
+        this.validMultibyteBytes += 2;
+        i += 2;
+        continue;
+      }
+
+      if (b2 >= 0x30 && b2 <= 0x39) {
+        if (i + 2 >= len) {
+          flushSegment(i);
+          if (!isFinal) {
+            this.carry = data.slice(i);
+            segStart = len;
+            break;
+          }
+          this.corruptedByteCount += 1;
+          i += 1;
+          segStart = i;
+          continue;
+        }
+
+        const b3 = data[i + 2]!;
+        if (b3 >= 0x81 && b3 <= 0xfe) {
+          if (i + 3 >= len) {
+            flushSegment(i);
+            if (!isFinal) {
+              this.carry = data.slice(i);
+              segStart = len;
+              break;
+            }
+            this.corruptedByteCount += 1;
+            i += 1;
+            segStart = i;
+            continue;
+          }
+
+          const b4 = data[i + 3]!;
+          if (b4 >= 0x30 && b4 <= 0x39) {
+            if (isValidGb18030FourByte(b1, b2, b3, b4)) {
+              this.validFourByteBytes += 4;
+              this.validMultibyteBytes += 4;
+              i += 4;
+              continue;
+            }
+            flushSegment(i);
+            this.corruptedByteCount += 4;
+            i += 4;
+            segStart = i;
+            continue;
+          }
+        }
+      }
+
+      // Orphan/invalid lead byte
+      flushSegment(i);
+      this.corruptedByteCount += 1;
+      i += 1;
+      segStart = i;
+    }
+
+    if (segStart < i) {
+      flushSegment(i);
+    }
+
+    if (parts.length === 0) return '';
+    if (parts.length === 1) return parts[0]!;
+    return parts.join('');
+  }
+
+  assertValid(): void {
+    if (this.nulByteCount > 0) {
+      throw new Error('Unable to decode TXT file: unsupported or corrupted encoding.');
+    }
+    const maxBinaryCtrl = Math.max(2, Math.floor(this.totalBytes * MAX_BINARY_CTRL_RATIO));
+    if (this.binaryControlByteCount > maxBinaryCtrl) {
+      throw new Error('Unable to decode TXT file: unsupported or corrupted encoding.');
+    }
+    if (this.corruptedByteCount > 0) {
+      const nonAsciiBytes = this.validMultibyteBytes + this.corruptedByteCount;
+      if (
+        this.validMultibyteBytes === 0 ||
+        this.corruptedByteCount / nonAsciiBytes > MAX_GB18030_CORRUPTED_NON_ASCII_RATIO
+      ) {
+        throw new Error('Unable to decode TXT file: unsupported or corrupted encoding.');
+      }
+    }
+  }
+}
+
 export class TxtToEpubConverter {
   public async convert(options: Txt2EpubOptions): Promise<ConversionResult> {
     // Let the decoded text go before the ZIP writer starts buffering chapters.
-    const { chapters, metadata } = await this.readChapters(options);
+    const { chapters, metadata, corruptedByteCount } = await this.readChapters(options);
     const blob = await this.createEpub(chapters, metadata);
     return {
       file: new File([blob], `${metadata.bookTitle}.epub`),
       bookTitle: metadata.bookTitle,
       chapterCount: chapters.length,
       language: metadata.language,
+      corruptedByteCount,
     };
   }
 
   private async readChapters({ file, author, language }: Txt2EpubOptions) {
     let text: string | undefined;
     let encoding: string;
+    let corruptedByteCount = 0;
     if (file.size <= LARGE_TXT_THRESHOLD_BYTES) {
       const buffer = await file.arrayBuffer();
       encoding = this.resolveSupportedEncoding(this.detectEncoding(buffer));
-      text = new TextDecoder(encoding).decode(buffer).trim();
+      const decoded = this.decodeBytes(new Uint8Array(buffer), encoding, { isFinal: true });
+      corruptedByteCount = decoded.corruptedByteCount;
+      text = normalizeLineEndings(decoded.text).trim();
     } else {
       encoding = this.resolveSupportedEncoding(await this.detectEncodingFromFile(file));
     }
@@ -248,11 +516,21 @@ export class TxtToEpubConverter {
       ...this.extractAuthorAndLanguage(header, filename.author || author, language),
       identifier: await partialMD5(file),
     };
-    const extract = (linesBetweenSegments: number) => {
+    const extract = async (linesBetweenSegments: number) => {
       const option = { linesBetweenSegments, fallbackParagraphsPerChapter: 100 };
-      return text === undefined
-        ? this.extractChaptersFromFileBySegments(file, encoding, metadata, option)
-        : this.extractChapters(text, metadata, option);
+      if (text === undefined) {
+        const stats: DecodeStats = { corruptedByteCount: 0 };
+        const extracted = await this.extractChaptersFromFileBySegments(
+          file,
+          encoding,
+          metadata,
+          option,
+          stats,
+        );
+        corruptedByteCount = stats.corruptedByteCount;
+        return extracted;
+      }
+      return this.extractChapters(text, metadata, option);
     };
 
     let chapters = await extract(8);
@@ -265,7 +543,7 @@ export class TxtToEpubConverter {
           : this.probeChapterCount(text, metadata, option);
       chapters = await extract(count > 1 ? 7 : 6);
     }
-    return { chapters, metadata };
+    return { chapters, metadata, corruptedByteCount };
   }
 
   private extractChapters(
@@ -276,7 +554,7 @@ export class TxtToEpubConverter {
     const { linesBetweenSegments } = option;
     const segmentRegex = this.createSegmentRegex(linesBetweenSegments);
     const chapters: Chapter[] = [];
-    const segments = txtContent.split(segmentRegex);
+    const segments = normalizeLineEndings(txtContent).split(segmentRegex);
     for (const segment of segments) {
       const segmentChapters = this.extractChaptersFromSegment(
         segment,
@@ -316,7 +594,7 @@ export class TxtToEpubConverter {
     const { linesBetweenSegments } = option;
     const segmentRegex = this.createSegmentRegex(linesBetweenSegments);
     let chapterCount = 0;
-    const segments = txtContent.split(segmentRegex);
+    const segments = normalizeLineEndings(txtContent).split(segmentRegex);
     for (const segment of segments) {
       chapterCount += this.probeChapterCountFromSegment(segment, metadata, option);
 
@@ -333,12 +611,14 @@ export class TxtToEpubConverter {
     encoding: string,
     metadata: Metadata,
     option: ExtractChapterOptions,
+    decodeStats?: DecodeStats,
   ): Promise<Chapter[]> {
     const chapters: Chapter[] = [];
     for await (const segment of this.iterateSegmentsFromFile(
       txtFile,
       encoding,
       option.linesBetweenSegments,
+      decodeStats,
     )) {
       const segmentChapters = this.extractChaptersFromSegment(
         segment,
@@ -377,15 +657,27 @@ export class TxtToEpubConverter {
     if (bom) return bom;
 
     try {
-      this.assertStrictUtf8Sample(head);
-      if (buffer.byteLength > head.length * 2) {
-        const start = Math.floor((buffer.byteLength - ENCODING_MID_SAMPLE_BYTES) / 2);
-        this.assertStrictUtf8Sample(new Uint8Array(buffer, start, ENCODING_MID_SAMPLE_BYTES));
-      }
-      return 'utf-8';
+      this.assertStrictUtf8Sample(head, false, buffer.byteLength > head.length);
     } catch {
-      return this.guessEncoding(head);
+      return this.guessEncoding(head, {
+        allowStartTrim: false,
+        truncatedEnd: buffer.byteLength > head.length,
+      });
     }
+
+    if (buffer.byteLength > head.length * 2) {
+      const start = Math.floor((buffer.byteLength - ENCODING_MID_SAMPLE_BYTES) / 2);
+      const mid = new Uint8Array(buffer, start, ENCODING_MID_SAMPLE_BYTES);
+      try {
+        this.assertStrictUtf8Sample(mid, true, start + mid.length < buffer.byteLength);
+      } catch {
+        return this.guessEncoding(mid, {
+          allowStartTrim: true,
+          truncatedEnd: start + mid.length < buffer.byteLength,
+        });
+      }
+    }
+    return 'utf-8';
   }
 
   private async detectEncodingFromFile(file: File): Promise<string> {
@@ -395,70 +687,272 @@ export class TxtToEpubConverter {
     if (bom) return bom;
 
     try {
-      this.assertStrictUtf8Sample(head);
-      if (file.size > headSize * 2) {
-        const start = Math.floor((file.size - ENCODING_MID_SAMPLE_BYTES) / 2);
-        const mid = await file.slice(start, start + ENCODING_MID_SAMPLE_BYTES).arrayBuffer();
-        this.assertStrictUtf8Sample(new Uint8Array(mid));
-      }
-      return 'utf-8';
+      this.assertStrictUtf8Sample(head, false, file.size > head.length);
     } catch {
-      return this.guessEncoding(head);
+      return this.guessEncoding(head, {
+        allowStartTrim: false,
+        truncatedEnd: file.size > head.length,
+      });
     }
+
+    if (file.size > headSize * 2) {
+      const start = Math.floor((file.size - ENCODING_MID_SAMPLE_BYTES) / 2);
+      const mid = new Uint8Array(
+        await file.slice(start, start + ENCODING_MID_SAMPLE_BYTES).arrayBuffer(),
+      );
+      try {
+        this.assertStrictUtf8Sample(mid, true, start + mid.length < file.size);
+      } catch {
+        return this.guessEncoding(mid, {
+          allowStartTrim: true,
+          truncatedEnd: start + mid.length < file.size,
+        });
+      }
+    }
+    return 'utf-8';
   }
 
-  private guessEncoding(head: Uint8Array): string {
-    // Count valid 100 byte windows, stepping one byte past an error. Even the
-    // final window can extend at most 99 bytes past the sample, so stop once
-    // reaching more than 80% valid bytes is impossible.
-    const decoder = new TextDecoder('utf-8', { fatal: true });
-    const sampleSize = Math.min(head.length, 10000);
-    let checked = 0;
-    let invalid = 0;
-    while (checked < sampleSize && invalid * 5 < sampleSize + 99) {
-      try {
-        decoder.decode(head.subarray(checked, checked + 100));
-        checked += 100;
-      } catch {
-        invalid++;
-        checked++;
+  private analyzeUtf8NonAscii(sample: Uint8Array): {
+    validMultibyteBytes: number;
+    invalidBytes: number;
+  } {
+    let i = 0;
+    let validMultibyteBytes = 0;
+    let invalidBytes = 0;
+    const len = sample.length;
+    while (i < len) {
+      const b = sample[i]!;
+      if (b < 0x80) {
+        i += 1;
+        continue;
       }
-    }
-    if (invalid * 5 < checked) return 'utf-8';
-
-    const sample = head.subarray(0, 1024);
-    let highBytes = 0;
-    for (const byte of sample) {
-      if (byte >= 0x80) highBytes++;
-    }
-    if (highBytes > sample.length * 0.3) return 'gbk';
-    if (highBytes <= sample.length * 0.1) return 'utf-8';
-
-    for (let i = 1; i < sample.length; i++) {
-      const lead = sample[i - 1]!;
-      const trail = sample[i]!;
+      if (b >= 0xc2 && b <= 0xdf && i + 1 < len && (sample[i + 1]! & 0xc0) === 0x80) {
+        validMultibyteBytes += 2;
+        i += 2;
+        continue;
+      }
       if (
-        ((lead >= 0x81 && lead <= 0x9f) || (lead >= 0xe0 && lead <= 0xfc)) &&
-        ((trail >= 0x40 && trail <= 0x7e) || (trail >= 0x80 && trail <= 0xfc))
+        b >= 0xe0 &&
+        b <= 0xef &&
+        i + 2 < len &&
+        (sample[i + 1]! & 0xc0) === 0x80 &&
+        (sample[i + 2]! & 0xc0) === 0x80
       ) {
-        return 'shift-jis';
+        const cp = ((b & 0x0f) << 12) | ((sample[i + 1]! & 0x3f) << 6) | (sample[i + 2]! & 0x3f);
+        if (cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff)) {
+          validMultibyteBytes += 3;
+          i += 3;
+          continue;
+        }
+      }
+      if (
+        b >= 0xf0 &&
+        b <= 0xf4 &&
+        i + 3 < len &&
+        (sample[i + 1]! & 0xc0) === 0x80 &&
+        (sample[i + 2]! & 0xc0) === 0x80 &&
+        (sample[i + 3]! & 0xc0) === 0x80
+      ) {
+        const cp =
+          ((b & 0x07) << 18) |
+          ((sample[i + 1]! & 0x3f) << 12) |
+          ((sample[i + 2]! & 0x3f) << 6) |
+          (sample[i + 3]! & 0x3f);
+        if (cp >= 0x10000 && cp <= 0x10ffff) {
+          validMultibyteBytes += 4;
+          i += 4;
+          continue;
+        }
+      }
+      invalidBytes += 1;
+      i += 1;
+    }
+    return { validMultibyteBytes, invalidBytes };
+  }
+
+  private looksLikeShiftJisSample(
+    sample: Uint8Array,
+    allowStartTrim: boolean,
+    truncatedEnd: boolean,
+  ): boolean {
+    let decoder: TextDecoder;
+    try {
+      decoder = new TextDecoder('shift-jis', { fatal: true });
+    } catch {
+      return false;
+    }
+
+    const maxStart = allowStartTrim ? Math.min(1, sample.length - 1) : 0;
+    const maxEnd = truncatedEnd ? Math.min(1, sample.length - 1) : 0;
+    let decoded: string | undefined;
+
+    for (let start = 0; start <= maxStart && decoded === undefined; start++) {
+      for (let endTrim = 0; endTrim <= maxEnd; endTrim++) {
+        const end = sample.length - endTrim;
+        if (end <= start) continue;
+        try {
+          decoded = decoder.decode(sample.subarray(start, end));
+          break;
+        } catch {
+          // try next boundary offset
+        }
       }
     }
-    return 'gb18030';
+
+    if (!decoded) return false;
+    let kanaCount = 0;
+    let halfWidthKanaCount = 0;
+    for (const ch of decoded) {
+      const cp = ch.codePointAt(0)!;
+      if ((cp >= 0x3040 && cp <= 0x309f) || (cp >= 0x30a0 && cp <= 0x30ff)) {
+        kanaCount++;
+      } else if (cp >= 0xff61 && cp <= 0xff9f) {
+        halfWidthKanaCount++;
+      }
+    }
+    return kanaCount > 0 && halfWidthKanaCount <= kanaCount;
+  }
+
+  private evaluateGb18030Sample(
+    sample: Uint8Array,
+    allowStartTrim: boolean,
+    truncatedEnd: boolean,
+  ): boolean {
+    const startOffsets = allowStartTrim ? [0, 1, 2, 3] : [0];
+
+    for (const offset of startOffsets) {
+      if (offset >= sample.length) continue;
+      const slice = offset === 0 ? sample : sample.subarray(offset);
+      const decoder = new StreamingGb18030Decoder('gb18030');
+      const text = decoder.push(slice, !truncatedEnd);
+
+      if (decoder.nulByteCount > 0) continue;
+      const maxBinaryCtrl = Math.max(2, Math.floor(decoder.totalBytes * MAX_BINARY_CTRL_RATIO));
+      if (decoder.binaryControlByteCount > maxBinaryCtrl) continue;
+      if (decoder.validMultibyteBytes === 0) continue;
+
+      const nonAsciiBytes = decoder.validMultibyteBytes + decoder.corruptedByteCount;
+      if (decoder.corruptedByteCount / nonAsciiBytes > MAX_GB18030_CORRUPTED_NON_ASCII_RATIO) {
+        continue;
+      }
+
+      if (
+        decoder.validFourByteBytes === 0 &&
+        decoder.validTwoBytePairs >= 4 &&
+        decoder.highTrailTwoBytePairs / decoder.validTwoBytePairs < MIN_GB18030_HIGH_TRAIL_RATIO
+      ) {
+        continue;
+      }
+
+      let nonAsciiChars = 0;
+      let expectedChars = 0;
+      let puaChars = 0;
+      let inspected = 0;
+      for (const ch of text) {
+        const cp = ch.codePointAt(0)!;
+        if (cp <= 0x7f) continue;
+        nonAsciiChars++;
+        if (cp >= 0xe000 && cp <= 0xf8ff) {
+          puaChars++;
+        } else if (isExpectedGb18030NonAsciiCodePoint(cp)) {
+          expectedChars++;
+        }
+        inspected++;
+        if (inspected >= 8192) break;
+      }
+
+      if (nonAsciiChars === 0) continue;
+      if (puaChars / nonAsciiChars > MAX_GB18030_PUA_RATIO) continue;
+      if (expectedChars / nonAsciiChars < MIN_GB18030_EXPECTED_CHAR_RATIO) continue;
+      return true;
+    }
+
+    return false;
+  }
+
+  private guessEncoding(head: Uint8Array, options: GuessEncodingOptions = {}): string {
+    const { allowStartTrim = false, truncatedEnd = false } = options;
+
+    let binaryCtrl = 0;
+    for (let i = 0; i < head.length; i++) {
+      const byte = head[i]!;
+      if (byte === 0) {
+        throw new Error('Unable to decode TXT file: unsupported or corrupted encoding.');
+      }
+      if (isBinaryControlByte(byte)) binaryCtrl++;
+    }
+    if (binaryCtrl > Math.max(2, Math.floor(head.length * MAX_BINARY_CTRL_RATIO))) {
+      throw new Error('Unable to decode TXT file: unsupported or corrupted encoding.');
+    }
+
+    const utf8Stats = this.analyzeUtf8NonAscii(head);
+    const utf8NonAscii = utf8Stats.validMultibyteBytes + utf8Stats.invalidBytes;
+    if (
+      utf8Stats.validMultibyteBytes >= 12 &&
+      utf8NonAscii > 0 &&
+      utf8Stats.validMultibyteBytes / utf8NonAscii >= MIN_CORRUPTED_UTF8_VALID_RATIO
+    ) {
+      throw new Error('Unable to decode TXT file: corrupted UTF-8 encoding.');
+    }
+
+    if (this.looksLikeShiftJisSample(head, allowStartTrim, truncatedEnd)) {
+      return 'shift-jis';
+    }
+
+    if (this.evaluateGb18030Sample(head, allowStartTrim, truncatedEnd)) {
+      return 'gb18030';
+    }
+
+    throw new Error('Unable to decode TXT file: unsupported or corrupted encoding.');
+  }
+
+  private decodeBytes(
+    bytes: Uint8Array,
+    encoding: string,
+    options: { isFinal: boolean },
+  ): { text: string; corruptedByteCount: number } {
+    if (isGbFamilyEncoding(encoding)) {
+      const decoder = new StreamingGb18030Decoder(encoding);
+      const text = decoder.push(bytes, options.isFinal);
+      if (options.isFinal) {
+        decoder.assertValid();
+      }
+      return { text, corruptedByteCount: decoder.corruptedByteCount };
+    }
+
+    const decoder = new TextDecoder(encoding, { fatal: true });
+    let text: string;
+    try {
+      text = decoder.decode(bytes, { stream: !options.isFinal });
+    } catch {
+      throw new Error(
+        `Unable to decode TXT file as ${encoding}: corrupted or invalid byte sequence.`,
+      );
+    }
+    if (text.includes('\0')) {
+      throw new Error('Unable to decode TXT file: unexpected NUL byte detected.');
+    }
+    return { text, corruptedByteCount: 0 };
   }
 
   private async readHeaderTextFromFile(file: File, encoding: string): Promise<string> {
-    const header = await file.slice(0, Math.min(file.size, HEADER_TEXT_MAX_BYTES)).arrayBuffer();
-    return new TextDecoder(encoding).decode(header).slice(0, LANGUAGE_SAMPLE_MAX_CHARS).trim();
+    const headerSize = Math.min(file.size, HEADER_TEXT_MAX_BYTES);
+    const header = new Uint8Array(await file.slice(0, headerSize).arrayBuffer());
+    const decoded = this.decodeBytes(header, encoding, { isFinal: file.size <= headerSize }).text;
+    return normalizeLineEndings(decoded).slice(0, LANGUAGE_SAMPLE_MAX_CHARS).trim();
   }
 
   private async *iterateSegmentsFromFile(
     file: File,
     encoding: string,
     linesBetweenSegments: number,
+    decodeStats?: DecodeStats,
   ): AsyncGenerator<string> {
     const reader = file.stream().getReader();
-    const decoder = new TextDecoder(encoding);
+    const useGbDecoder = isGbFamilyEncoding(encoding);
+    const gbDecoder = useGbDecoder ? new StreamingGb18030Decoder(encoding) : undefined;
+    const strictDecoder = useGbDecoder ? undefined : new TextDecoder(encoding, { fatal: true });
+    const lineNormalizer = new StreamingLineEndingNormalizer();
     const segmentRegex = this.createSegmentRegex(linesBetweenSegments);
     // The shortest divider that crosses a chunk boundary fits in `overlap`
     // characters on each side, so check the chunk and that window without
@@ -473,7 +967,26 @@ export class TxtToEpubConverter {
       while (!completed) {
         const { value, done } = await reader.read();
         completed = done;
-        const chunk = decoder.decode(value, { stream: !done });
+        let rawChunk: string;
+        if (gbDecoder) {
+          rawChunk = gbDecoder.push(value, done);
+          if (done) {
+            gbDecoder.assertValid();
+          }
+        } else {
+          try {
+            rawChunk = strictDecoder!.decode(value, { stream: !done });
+          } catch {
+            throw new Error(
+              `Unable to decode TXT file as ${encoding}: corrupted or invalid byte sequence.`,
+            );
+          }
+          if (rawChunk.includes('\0')) {
+            throw new Error('Unable to decode TXT file: unexpected NUL byte detected.');
+          }
+        }
+        const chunk = lineNormalizer.push(rawChunk, done);
+        if (!chunk) continue;
         pending += chunk;
         if (!segmentRegex.test(chunk) && !segmentRegex.test(tail + chunk.slice(0, overlap))) {
           tail = (tail + chunk).slice(-overlap);
@@ -483,6 +996,9 @@ export class TxtToEpubConverter {
         pending = segments.pop()!;
         tail = pending.slice(-overlap);
         for (const segment of segments) yield segment;
+      }
+      if (decodeStats) {
+        decodeStats.corruptedByteCount = gbDecoder ? gbDecoder.corruptedByteCount : 0;
       }
       if (pending) yield pending;
     } finally {
@@ -500,7 +1016,8 @@ export class TxtToEpubConverter {
     providedAuthor?: string,
     providedLanguage?: string,
   ): { author: string; language: string } {
-    const authorHeader = fileHeader.slice(0, HEADER_TEXT_MAX_CHARS);
+    const normalizedHeader = normalizeLineEndings(fileHeader);
+    const authorHeader = normalizedHeader.slice(0, HEADER_TEXT_MAX_CHARS);
     const authorMatch =
       authorHeader.match(/[【\[]?作者[】\]]?[:：\s]\s*(.+)\r?\n/) ||
       authorHeader.match(/[【\[]?\s*(.+)\s+著\s*[】\]]?\r?\n/);
@@ -510,12 +1027,12 @@ export class TxtToEpubConverter {
     } catch {}
     const headerAuthor = isPlausibleAuthorName(matchedAuthor) ? matchedAuthor : '';
     const author = headerAuthor || providedAuthor || '';
-    const language = providedLanguage || detectLanguage(fileHeader);
+    const language = providedLanguage || detectLanguage(normalizedHeader);
     return { author, language };
   }
 
   private matchHeadings(segment: string, language: string) {
-    let sanitizedSegment = segment;
+    let sanitizedSegment = normalizeLineEndings(segment);
     let previousSegment: string;
     do {
       previousSegment = sanitizedSegment;
@@ -1047,17 +1564,28 @@ export class TxtToEpubConverter {
     return await zipWriter.close();
   }
 
-  private assertStrictUtf8Sample(sample: Uint8Array): void {
+  private assertStrictUtf8Sample(
+    sample: Uint8Array,
+    allowStartTrim = false,
+    allowEndTrim = false,
+  ): void {
+    if (sample.includes(0)) {
+      throw new Error('invalid utf-8 sample');
+    }
     const decoder = new TextDecoder('utf-8', { fatal: true });
     try {
       decoder.decode(sample);
       return;
     } catch {
+      if (!allowStartTrim && !allowEndTrim) {
+        throw new Error('invalid utf-8 sample');
+      }
       // Sampling may start/end inside a multibyte code point.
-      // Retry a few boundary offsets while keeping most bytes untouched.
-      const maxOffset = Math.min(3, sample.length - 1);
-      for (let startOffset = 0; startOffset <= maxOffset; startOffset++) {
-        for (let endOffset = 0; endOffset <= maxOffset; endOffset++) {
+      // Retry a few boundary offsets only on truncated edges while keeping most bytes untouched.
+      const maxStart = allowStartTrim ? Math.min(3, sample.length - 1) : 0;
+      const maxEnd = allowEndTrim ? Math.min(3, sample.length - 1) : 0;
+      for (let startOffset = 0; startOffset <= maxStart; startOffset++) {
+        for (let endOffset = 0; endOffset <= maxEnd; endOffset++) {
           if (startOffset === 0 && endOffset === 0) continue;
           const end = sample.length - endOffset;
           if (end - startOffset < 16) continue;

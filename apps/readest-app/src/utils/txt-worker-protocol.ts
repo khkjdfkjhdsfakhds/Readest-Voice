@@ -15,6 +15,7 @@ export interface TxtConverterWorkerSuccess {
     bookTitle: string;
     chapterCount: number;
     language: string;
+    corruptedByteCount?: number;
   };
 }
 
