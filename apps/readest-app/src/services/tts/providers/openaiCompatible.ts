@@ -260,8 +260,13 @@ const requestVoiceList = async (
     const res = await getAIFetch()(targetUrl, {
       headers: authHeaders(service),
       signal: controller.signal,
-      ...(isLocalOnly ? { redirect: 'error' as RequestRedirect } : {}),
+      ...(isLocalOnly
+        ? ({ redirect: 'error' as RequestRedirect, maxRedirections: 0 } as RequestInit)
+        : {}),
     });
+    if (isLocalOnly && res.status >= 300 && res.status < 400) {
+      return null;
+    }
     if (isLocalOnly && res.url && !isValidLocalOnlyTargetUrl(service, res.url)) {
       return null;
     }
@@ -703,6 +708,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
         voiceId: req.voice,
         status: details.status,
         localOnly: false,
+        billingFailureKey: synthesisKey ?? undefined,
         cause: details.cause,
       });
       if (synthesisKey) recordAmbiguousBillingFailure(synthesisKey, fatal);
@@ -764,7 +770,9 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
                 : body,
           ),
           signal: controller.signal,
-          ...(isLocalOnly ? { redirect: 'error' as RequestRedirect } : {}),
+          ...(isLocalOnly
+            ? ({ redirect: 'error' as RequestRedirect, maxRedirections: 0 } as RequestInit)
+            : {}),
         });
       } catch (err) {
         if (err instanceof TTSVoiceFatalError) throw err;
@@ -792,6 +800,13 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           );
         }
         throw err;
+      }
+      if (isLocalOnly && res.status >= 300 && res.status < 400) {
+        throw new TTSVoiceFatalError(
+          'local_privacy_blocked',
+          `${service.name}: blocked HTTP ${res.status} redirect on local-only TTS service`,
+          { serviceId: service.id, voiceId: req.voice, status: res.status, localOnly: true },
+        );
       }
       if (isLocalOnly && res.url) {
         assertLocalOnlyDispatchUrl(service, res.url, req.voice);

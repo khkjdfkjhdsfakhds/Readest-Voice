@@ -1239,6 +1239,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             macos::menu::setup_macos_menu(app.handle())?;
 
+            #[cfg(desktop)]
             MAIN_WINDOW_READY.store(true, std::sync::atomic::Ordering::SeqCst);
             app.handle().emit("window-ready", ()).unwrap();
 

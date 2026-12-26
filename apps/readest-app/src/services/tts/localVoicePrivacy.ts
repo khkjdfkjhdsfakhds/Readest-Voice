@@ -52,6 +52,7 @@ export interface TTSPlaybackError {
   voiceId?: string;
   status?: number;
   localOnly: boolean;
+  billingFailureKey?: string;
 }
 
 export const formatLocalTTSError = (
@@ -103,6 +104,7 @@ export class TTSVoiceFatalError extends SpeechSynthesisFatalError {
   readonly voiceId?: string;
   readonly status?: number;
   readonly localOnly: boolean;
+  readonly billingFailureKey?: string;
 
   constructor(
     code: TTSFatalErrorCode,
@@ -112,6 +114,7 @@ export class TTSVoiceFatalError extends SpeechSynthesisFatalError {
       voiceId?: string;
       status?: number;
       localOnly?: boolean;
+      billingFailureKey?: string;
       cause?: unknown;
     } = {},
   ) {
@@ -122,6 +125,7 @@ export class TTSVoiceFatalError extends SpeechSynthesisFatalError {
     this.voiceId = details.voiceId;
     this.status = details.status;
     this.localOnly = details.localOnly ?? false;
+    this.billingFailureKey = details.billingFailureKey;
   }
 
   toPlaybackError(): TTSPlaybackError {
@@ -132,6 +136,7 @@ export class TTSVoiceFatalError extends SpeechSynthesisFatalError {
       voiceId: this.voiceId,
       status: this.status,
       localOnly: this.localOnly,
+      ...(this.billingFailureKey ? { billingFailureKey: this.billingFailureKey } : {}),
     };
   }
 }

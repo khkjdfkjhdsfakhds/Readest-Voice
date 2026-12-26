@@ -413,12 +413,118 @@ describe('Zero blind client-side retries on MiniMax timeouts & zero-call speed a
     ).rejects.toBeInstanceOf(TTSVoiceFatalError);
     expect(speechCalls()).toHaveLength(1);
 
-    // 4. Explicit user Retry clears the failure record and allows a fresh request to succeed.
+    // 4. Explicit user Retry clears ONLY that sentence's failure record and allows a fresh request to succeed.
     allowSuccess = true;
     controller.clearLastError({ clearBillingFailures: true });
     await controller.speak(para1);
     await flush();
     expect(speechCalls()).toHaveLength(2);
     await controller.stop();
+  });
+
+  it('P0-04 (disk cache off): cross-paragraph MiniMax preload reuses preloaded audio on playback with 0 duplicate synthesis calls', async () => {
+    setupMinimaxVoices();
+    const para1 =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+      '<mark name="0"/>关闭磁盘缓存时预读后正式播放只能发一次请求。</speak>';
+
+    const controller = new TTSController(null, makeView(para1), true);
+    controller.setCustomTTSServices(() => getVoiceLocalTTSPresets());
+    await controller.init();
+    await controller.setLang('zh-CN');
+    await controller.setVoice('cloud-minimax-turbo:female-shaonv', 'zh-CN');
+
+    fetchMock.mockClear();
+    // 1. Cross-paragraph preload synthesizes para1 once.
+    const preloadErr = await controller.preloadSSML(para1, new AbortController().signal);
+    expect(preloadErr).toBeNull();
+    expect(speechCalls()).toHaveLength(1);
+
+    // 2. Normal playback reaches para1 -> consumes preloaded audio, 0 extra MiniMax calls!
+    await controller.speak(para1);
+    await flush();
+    expect(speechCalls()).toHaveLength(1);
+    await controller.stop();
+  });
+
+  it('P1-10: retrying one failed sentence/error does NOT clear unrelated MiniMax billing failure records', async () => {
+    setupMinimaxVoices();
+    const paraA =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+      '<mark name="0"/>句子甲超时。</speak>';
+    const paraB =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+      '<mark name="0"/>句子乙超时。</speak>';
+
+    const controller = new TTSController(null, makeView(paraA), true);
+    controller.setCustomTTSServices(() => getVoiceLocalTTSPresets());
+    await controller.init();
+    await controller.setLang('zh-CN');
+    await controller.setVoice('cloud-minimax-turbo:female-shaonv', 'zh-CN');
+
+    fetchMock.mockClear();
+    fetchMock.mockImplementation(async () => {
+      return new Response(
+        JSON.stringify({ error: { code: 'minimax_upstream_timeout', message: 'Timed out' } }),
+        { status: 504, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    // Both paraA and paraB fail with 504 (2 calls total).
+    await controller.preloadSSML(paraA, new AbortController().signal);
+    await controller.preloadSSML(paraB, new AbortController().signal);
+    expect(speechCalls()).toHaveLength(2);
+
+    // Playback hits paraA -> sets lastError to paraA's billingFailureKey.
+    await controller.speak(paraA);
+    await vi.waitFor(() => expect(controller.lastError?.billingFailureKey).toBeTruthy());
+
+    // Retry clears ONLY paraA's key.
+    controller.clearLastError({ clearBillingFailures: true });
+
+    // paraB MUST STILL refuse to issue a 2nd paid call!
+    await controller.speak(paraB);
+    await flush();
+    expect(speechCalls()).toHaveLength(2);
+    await controller.stop();
+  });
+
+  it('P1-02: external stop() arriving while switchVoice is stopping cancels the switch and never restarts playback', async () => {
+    setupMinimaxVoices();
+    const ssml =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+      '<mark name="0"/>切换中断停止测试。</speak>';
+    const controller = new TTSController(null, makeView(ssml), true);
+    controller.setCustomTTSServices(() => getVoiceLocalTTSPresets());
+    await controller.init();
+    await controller.setLang('zh-CN');
+    await controller.setVoice('cloud-minimax-turbo:female-shaonv', 'zh-CN');
+
+    let releaseInnerStop!: () => void;
+    const origClientStop = controller.ttsClient.stop.bind(controller.ttsClient);
+    let intercepted = false;
+    vi.spyOn(controller.ttsClient, 'stop').mockImplementation(async (handover?: boolean) => {
+      if (!intercepted) {
+        intercepted = true;
+        await new Promise<void>((resolve) => {
+          releaseInnerStop = resolve;
+        });
+      }
+      return origClientStop(handover);
+    });
+    const startSpy = vi.spyOn(controller, 'start');
+
+    const switchPromise = controller.switchVoice('cloud-minimax-hd:female-shaonv', 'zh-CN', {
+      resume: true,
+    });
+    await vi.waitFor(() => expect(typeof releaseInnerStop).toBe('function'));
+
+    // External user Stop arrives right while switchVoice is inside its internal stop!
+    const externalStop = controller.stop(false);
+    releaseInnerStop();
+    const [switched] = await Promise.all([switchPromise, externalStop]);
+
+    expect(switched).toBe(false);
+    expect(startSpy).not.toHaveBeenCalled();
   });
 });

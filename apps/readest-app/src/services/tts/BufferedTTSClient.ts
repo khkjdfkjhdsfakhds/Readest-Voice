@@ -82,6 +82,9 @@ interface ChunkMeta {
   trimmedDurationSec: number;
   // The exact synthesis request, for manifest key recording at chunk-start.
   req: SpeechSynthesisRequest;
+  // False if native enqueue failed after pushing metadata so skip tracking
+  // still advances the lookahead gate.
+  enqueued?: boolean;
 }
 
 interface LookaheadGate {
@@ -164,6 +167,11 @@ export class BufferedTTSClient implements TTSClient {
   // changes when no CachingProvider wraps the provider (disk cache disabled).
   #sessionAudioCache = new Map<string, { data: ArrayBuffer; boundaries: TTSWordBoundary[] }>();
   #sessionAudioCacheBytes = 0;
+  // Bounded one-shot store for cross-paragraph preloaded audio when disk cache
+  // is disabled so live playback consumes preloaded MiniMax/custom audio
+  // without issuing a second paid upstream synthesis call.
+  #preloadedSessionAudio = new Map<string, { data: ArrayBuffer; boundaries: TTSWordBoundary[] }>();
+  #preloadedSessionAudioBytes = 0;
   #reuseSessionAudioAfterRateChange = false;
 
   constructor(
@@ -204,6 +212,8 @@ export class BufferedTTSClient implements TTSClient {
     if (force) {
       this.#sessionAudioCache.clear();
       this.#sessionAudioCacheBytes = 0;
+      this.#preloadedSessionAudio.clear();
+      this.#preloadedSessionAudioBytes = 0;
     }
     return this.getAllVoices();
   }
@@ -233,6 +243,33 @@ export class BufferedTTSClient implements TTSClient {
     }
   }
 
+  #rememberPreloadedAudio(key: string, audio: ArrayBuffer, boundaries: TTSWordBoundary[]): void {
+    if (audio.byteLength > SESSION_AUDIO_CACHE_BYTES) return;
+    const prev = this.#preloadedSessionAudio.get(key);
+    if (prev) this.#preloadedSessionAudioBytes -= prev.data.byteLength;
+    this.#preloadedSessionAudio.delete(key);
+    this.#preloadedSessionAudio.set(key, { data: audio.slice(0), boundaries });
+    this.#preloadedSessionAudioBytes += audio.byteLength;
+    for (const [oldest, entry] of this.#preloadedSessionAudio) {
+      if (this.#preloadedSessionAudioBytes <= SESSION_AUDIO_CACHE_BYTES) break;
+      this.#preloadedSessionAudio.delete(oldest);
+      this.#preloadedSessionAudioBytes -= entry.data.byteLength;
+    }
+  }
+
+  #consumePreloadedAudio(
+    key: string,
+  ): { data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined {
+    const hit = this.#preloadedSessionAudio.get(key);
+    if (!hit) return undefined;
+    this.#preloadedSessionAudio.delete(key);
+    this.#preloadedSessionAudioBytes = Math.max(
+      0,
+      this.#preloadedSessionAudioBytes - hit.data.byteLength,
+    );
+    return { data: hit.data.slice(0), boundaries: hit.boundaries };
+  }
+
   // Synthesis requests fail intermittently (network transports); retry a few
   // times before giving up so a single transient failure doesn't stall
   // playback. SpeechSynthesisPermanentError is permanent for a given
@@ -246,11 +283,21 @@ export class BufferedTTSClient implements TTSClient {
     signal: AbortSignal,
     maxAttempts = 3,
     recordForRateChange = false,
+    fromPreload = false,
   ): Promise<{ data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined> => {
     const req: SpeechSynthesisRequest = { lang, text, voice: voiceId, pitch: this.#pitch };
     const useSessionFallback =
       !(this.provider instanceof CachingProvider) && this.provider.cacheable !== false;
     const cacheKey = useSessionFallback ? this.#sessionCacheKey(req) : null;
+    if (cacheKey && !fromPreload) {
+      const preloadedHit = this.#consumePreloadedAudio(cacheKey);
+      if (preloadedHit) {
+        if (recordForRateChange) {
+          this.#rememberSessionAudio(cacheKey, preloadedHit.data, preloadedHit.boundaries);
+        }
+        return preloadedHit;
+      }
+    }
     if (cacheKey && this.#reuseSessionAudioAfterRateChange) {
       const hit = this.#sessionAudioCache.get(cacheKey);
       if (hit) {
@@ -268,7 +315,9 @@ export class BufferedTTSClient implements TTSClient {
         // Rate is deliberately absent from the request: the provider
         // synthesizes at rate 1.0 and playout applies the playback rate.
         const { audio, boundaries } = await this.provider.synthesize(req, signal);
-        if (cacheKey && recordForRateChange) {
+        if (cacheKey && fromPreload) {
+          this.#rememberPreloadedAudio(cacheKey, audio, boundaries);
+        } else if (cacheKey && recordForRateChange) {
           this.#rememberSessionAudio(cacheKey, audio, boundaries);
         }
         return { data: audio, boundaries };
@@ -770,7 +819,15 @@ export class BufferedTTSClient implements TTSClient {
         }
         try {
           const voiceId = await this.#voiceFor(mark.language, mark.voice);
-          const audio = await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal);
+          const audio = await this.#synthesizeWithRetry(
+            mark.language,
+            mark.text,
+            voiceId,
+            signal,
+            3,
+            false,
+            true,
+          );
           if (audio) this.#recordDurations(voiceId, mark.text, audio.boundaries);
           if (audio && i === 0 && !signal.aborted) {
             const req = {
@@ -863,7 +920,11 @@ export class BufferedTTSClient implements TTSClient {
       sentenceOrdinals.push(currentOrdinal);
     }
     const markSentenceSkipped = (sentenceOrdinal: number, markName: string) => {
-      if (!chunkMeta.some((meta) => meta.sentenceOrdinal === sentenceOrdinal)) {
+      if (
+        !chunkMeta.some(
+          (meta) => meta.sentenceOrdinal === sentenceOrdinal && meta.enqueued !== false,
+        )
+      ) {
         lookaheadGate.skippedOrdinals.add(sentenceOrdinal);
         lookaheadGate.notify();
       }
@@ -989,6 +1050,7 @@ export class BufferedTTSClient implements TTSClient {
             meta.trimmedDurationSec = durationSec;
             this.#recordDurations(voiceId, mark.text, audio.boundaries, durationSec);
           } catch (error) {
+            meta.enqueued = false;
             console.warn('Failed to enqueue TTS audio for:', mark.text, error);
             markSentenceSkipped(sentenceOrdinal, mark.name);
           }
@@ -1471,6 +1533,8 @@ export class BufferedTTSClient implements TTSClient {
     this.#preparedChunks.clear();
     this.#sessionAudioCache.clear();
     this.#sessionAudioCacheBytes = 0;
+    this.#preloadedSessionAudio.clear();
+    this.#preloadedSessionAudioBytes = 0;
     this.#reuseSessionAudioAfterRateChange = false;
     this.#audibleVoiceId = null;
     this.#pausedAudibleVoiceId = null;

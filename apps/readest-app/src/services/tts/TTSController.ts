@@ -481,7 +481,6 @@ export class TTSController extends EventTarget {
   #preloadGeneration = 0;
   #activeSwitchInFlight = false;
   #activeSwitchShouldResume = false;
-  #stoppingForVoiceSwitch = false;
   #committedSwitchRollback: {
     client: TTSClient;
     voiceId: string;
@@ -763,9 +762,10 @@ export class TTSController extends EventTarget {
   }
 
   clearLastError(options?: { clearBillingFailures?: boolean }): void {
+    const billingFailureKey = this.#lastError?.billingFailureKey;
     this.#lastError = null;
-    if (options?.clearBillingFailures) {
-      clearAmbiguousBillingFailures();
+    if (options?.clearBillingFailures && billingFailureKey) {
+      clearAmbiguousBillingFailures(billingFailureKey);
     }
   }
 
@@ -830,12 +830,7 @@ export class TTSController extends EventTarget {
   async #pauseWithPlaybackError(playbackError: TTSPlaybackError): Promise<void> {
     this.#lastError = playbackError;
     this.#markPendingSwitchFailed();
-    this.#stoppingForVoiceSwitch = true;
-    try {
-      await this.stop();
-    } finally {
-      this.#stoppingForVoiceSwitch = false;
-    }
+    await this.#stopInternal(false, true);
     this.state = 'stop-paused';
     this.#syncAudioKeepAlive();
     this.dispatchEvent(new CustomEvent('tts-error', { detail: playbackError }));
@@ -3301,6 +3296,7 @@ export class TTSController extends EventTarget {
           if (preloadTimer !== null) clearTimeout(preloadTimer);
         };
         signal.addEventListener('abort', clearPreloadTimer, { once: true });
+        let hadAudibleBoundary = false;
         for await (const {
           code,
           mark,
@@ -3325,6 +3321,7 @@ export class TTSController extends EventTarget {
             continue;
           }
           if (code === 'boundary') {
+            hadAudibleBoundary = true;
             this.#lastError = null;
             if (mark !== undefined) {
               const markIdx = this.#currentParagraphMarkNames.indexOf(mark);
@@ -3355,7 +3352,9 @@ export class TTSController extends EventTarget {
           // Once this paragraph is audible: stepping through the next ones is
           // synchronous DOM work that would otherwise sit in the pause before it.
           clearPreloadTimer();
-          preloadNext();
+          if (maxLookahead !== 1 || hadAudibleBoundary) {
+            preloadNext();
+          }
           if (code === 'end') {
             const range = this.#getTts()?.getLastRange();
             if (this.#stopsAfter(range)) {
@@ -3709,12 +3708,7 @@ export class TTSController extends EventTarget {
     if (this.#pendingSwitch || this.#activeSwitchInFlight) {
       this.#voiceSwitchSeq++;
       this.#pausedAudibleVoice = null;
-      this.#stoppingForVoiceSwitch = true;
-      try {
-        await this.stop(false);
-      } finally {
-        this.#stoppingForVoiceSwitch = false;
-      }
+      await this.#stopInternal(false, true);
       await this.#rollbackPendingSwitch();
       this.state = 'stop-paused';
       this.#syncAudioKeepAlive();
@@ -3763,6 +3757,10 @@ export class TTSController extends EventTarget {
   }
 
   async stop(handover = false) {
+    return this.#stopInternal(handover, false);
+  }
+
+  async #stopInternal(handover = false, forVoiceSwitch = false) {
     this.#awaitingAudioSince = null;
     let needsRollback = false;
     // A handover (the next paragraph starting) keeps them: they are its audio.
@@ -3771,7 +3769,7 @@ export class TTSController extends EventTarget {
       this.#currentParagraphMarkNames = [];
       this.#currentParagraphAudibleIndex = -1;
       this.#pausedAudibleVoice = null;
-      if (!this.#stoppingForVoiceSwitch) {
+      if (!forVoiceSwitch) {
         this.#voiceSwitchSeq++;
         needsRollback =
           this.#committedSwitchRollback !== null &&
@@ -4103,12 +4101,7 @@ export class TTSController extends EventTarget {
       this.unblockSilentAudio();
     }
 
-    this.#stoppingForVoiceSwitch = true;
-    try {
-      await this.stop(false);
-    } finally {
-      this.#stoppingForVoiceSwitch = false;
-    }
+    await this.#stopInternal(false, true);
     if (seq !== this.#voiceSwitchSeq || this.#terminated) {
       return false;
     }

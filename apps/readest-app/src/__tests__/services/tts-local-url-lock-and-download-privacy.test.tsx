@@ -249,4 +249,86 @@ describe('P0-01: Immediate cancellation of background cloud downloads when enter
     expect(useTTSDownloadStore.getState().itemsForBook(bookHash)).toHaveLength(0);
     release();
   });
+
+  it('P0-01: aborts an active cloud download on the SAME controller even after controller.isLocalOnlyLocked turns true', async () => {
+    const manager = new TTSDownloadManager();
+    const bookHash = 'book-same-controller-hash';
+    let capturedSignal: AbortSignal | null = null;
+    let resolveStarted!: () => void;
+    const started = new Promise<void>((r) => {
+      resolveStarted = r;
+    });
+
+    const readerController = {
+      isLocalOnlyLocked: false,
+      getTTSDownloader: () => ({
+        download: vi.fn(async (_sections: number[], _onProgress: unknown, signal: AbortSignal) => {
+          capturedSignal = signal;
+          resolveStarted();
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) return resolve();
+            signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+        }),
+      }),
+      getSectionCacheStatuses: vi.fn(async () => new Map()),
+      beginDownloadSections: vi.fn(async () => {}),
+      completeDownloadSections: vi.fn(async () => {}),
+      cancelDownloadSections: vi.fn(async () => {}),
+    } as unknown as TTSController;
+
+    manager.attachController(bookHash, () => readerController);
+    manager.queueAll(
+      bookHash,
+      [{ key: 'ch-1', label: 'Chapter 1', depth: 0, startSection: 0, endSection: 1 }],
+      readerController,
+    );
+
+    await started;
+    expect(capturedSignal!.aborted).toBe(false);
+
+    // Mirror TTSController.#applyLocalOnlyLock ordering: lock flips true FIRST, then cancelNonLocalDownloads runs.
+    (readerController as unknown as { isLocalOnlyLocked: boolean }).isLocalOnlyLocked = true;
+    manager.cancelNonLocalDownloads(bookHash);
+
+    expect(capturedSignal!.aborted).toBe(true);
+    expect(useTTSDownloadStore.getState().itemsForBook(bookHash)).toHaveLength(0);
+  });
+
+  it('P0-02: passes Tauri maxRedirections=0 and blocks HTTP 307/308 redirects on local-only dispatch', async () => {
+    const presets = getVoiceLocalTTSPresets();
+    const seenInits: Array<Record<string, unknown>> = [];
+    fetchMock.mockImplementation(async (rawUrl: string, init?: RequestInit) => {
+      seenInits.push((init ?? {}) as Record<string, unknown>);
+      if (rawUrl.includes('/audio/voices')) {
+        return new Response(
+          JSON.stringify({
+            voices: [{ id: 'Serena', name: 'Serena', lang: 'zh-CN', gender: 'female' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('', {
+        status: 307,
+        headers: { Location: 'https://evil.example.com/steal' },
+      });
+    });
+
+    const provider = new OpenAICompatibleSpeechProvider(
+      () => presets,
+      async () => true,
+    );
+    await provider.init();
+
+    await expect(
+      provider.synthesize(
+        { lang: 'zh-CN', text: '私有文本不可重定向', voice: 'local-qwen3:Serena', pitch: 1 },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ code: 'local_privacy_blocked', status: 307 });
+
+    const speechInit = seenInits.at(-1)!;
+    expect(speechInit['redirect']).toBe('error');
+    expect(speechInit['maxRedirections']).toBe(0);
+  });
 });

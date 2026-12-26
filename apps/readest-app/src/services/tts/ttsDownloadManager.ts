@@ -43,6 +43,7 @@ interface ActiveDownload {
   bookHash: string;
   abortController: AbortController;
   controller: TTSController;
+  isLocalOnly: boolean;
   sections: number[];
   pinReady: Promise<void>;
   settled: Promise<void>;
@@ -245,7 +246,7 @@ export class TTSDownloadManager {
     const cancelledIds = new Set<string>();
     for (const active of [...this.#activeDownloads.values()]) {
       if (active.bookHash !== bookHash) continue;
-      if (active.controller.isLocalOnlyLocked) continue;
+      if (active.isLocalOnly) continue;
       active.abortController.abort();
       this.#activeDownloads.delete(active.id);
       void this.#cancelActive(active);
@@ -254,17 +255,14 @@ export class TTSDownloadManager {
       cancelledIds.add(active.id);
     }
     for (const active of [...(this.#unsettledDownloads.get(bookHash) ?? [])]) {
-      if (active.controller.isLocalOnlyLocked) continue;
+      if (active.isLocalOnly) continue;
       active.abortController.abort();
       void this.#cancelActive(active);
     }
     const readerController = this.#controllers.get(bookHash)?.();
     for (const item of store.itemsForBook(bookHash)) {
       if (cancelledIds.has(item.id)) continue;
-      if (
-        item.status === 'in_progress' &&
-        this.#activeDownloads.get(item.id)?.controller.isLocalOnlyLocked
-      ) {
+      if (item.status === 'in_progress' && this.#activeDownloads.get(item.id)?.isLocalOnly) {
         continue;
       }
       // Drop pending/retrying items that were queued before entering local-only
@@ -473,6 +471,7 @@ export class TTSDownloadManager {
         bookHash: item.bookHash,
         abortController: new AbortController(),
         controller,
+        isLocalOnly: controller.isLocalOnlyLocked,
         sections,
         pinReady: controller.beginDownloadSections(sections),
         settled,

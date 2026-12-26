@@ -486,4 +486,52 @@ describe('Unified 2-sentence lookahead cap for loopback endpoints', () => {
       decodeSpy.mockRestore();
     }
   });
+
+  it('does NOT trigger MiniMax cross-paragraph preload when a 1-sentence paragraph skips without audible boundary', async () => {
+    const service = makeLoopbackService(
+      'cloud-minimax-turbo',
+      'http://127.0.0.1:18765/engines/minimax-turbo/v1',
+      'female-shaonv',
+    );
+    const controller = await setupController(
+      ['<p>BrokenP0.</p>', '<p>NextP1.</p>'],
+      service,
+      'female-shaonv',
+    );
+
+    fetchMock.mockImplementation(async (_rawUrl: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string };
+      const text = String(body.input ?? '').trim();
+      const byteLen = text === 'BrokenP0.' ? 13 : 24000;
+      return new Response(new ArrayBuffer(byteLen), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      });
+    });
+
+    const origDecode = FakeAudioContext.prototype.decodeAudioData;
+    const decodeSpy = vi
+      .spyOn(FakeAudioContext.prototype, 'decodeAudioData')
+      .mockImplementation(function (this: FakeAudioContext, buf: ArrayBuffer) {
+        if (buf.byteLength === 13) {
+          return Promise.reject(new DOMException('Corrupt audio chunk', 'EncodingError'));
+        }
+        return origDecode.call(this, buf);
+      });
+
+    try {
+      const preloadSpy = vi.spyOn(controller, 'preloadNextSSML');
+      // Speak only BrokenP0 (oneTime=false) — it skips and emits `end` without any `boundary`.
+      await controller.speak(
+        '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN"><mark name="0"/>BrokenP0.</speak>',
+        true,
+      );
+      await flush(10);
+      expect(preloadSpy).not.toHaveBeenCalled();
+      expect(spokenInputs()).toEqual(['BrokenP0.']);
+      await controller.stop();
+    } finally {
+      decodeSpy.mockRestore();
+    }
+  });
 });
