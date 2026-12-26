@@ -4,9 +4,9 @@
 
 **Blocked by:** 06: Code Review & GPT Adversarial Audit Round 1
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `pnpm --filter @readest/readest-app build:macos-voice` succeeds and `/Applications/Readest Voice.app` launches cleanly against live local MLX TTS hub (`127.0.0.1:18765`).
-- [ ] Real window screenshots (saved strictly outside git) visually verified across: light & dark canvas at narrow/standard/wide sizes vs WeRead reference (0 right-edge clipping), right-column click opens HUD + 15% edge turns page, floating dock + `排版`/`主题`/`翻页` popovers + live macOS `slide`/`curl`/`flip`/`push` animations, pixel-identical TTS OFF vs ON zero reflow, Controls view, Voices secondary view showing 9+ rows with zero thick scrollbar, and selection speak-and-continue playback.
-- [ ] Any defects found during live macOS testing are fixed, re-tested, rebuilt, and re-verified visually, followed by final Codex confirmation audit (`--mode subscription`, `relay == 0`).
-- [ ] Sanitized docs (`README.voice.md`, `docs/ARCHITECTURE.md`, `docs/HANDOFF.md`) updated, `feat/readest-voice-phase3-weread-ux` merged cleanly into `feat/readest-voice-fast-tts`, Privacy Audit Gate passes, pushed to GitHub, and clean-clone verified.
+- [x] `pnpm --filter @readest/readest-app build:macos-voice` succeeds and `/Applications/Readest Voice.app` launches cleanly against live local MLX TTS hub (`127.0.0.1:18765`).
+- [x] Real window screenshots (saved strictly outside git) visually verified across: light & dark canvas at narrow/standard/wide sizes vs WeRead reference (0 right-edge clipping), right-column click opens HUD + 15% edge turns page, floating dock + `排版`/`主题`/`翻页` popovers + live macOS `slide`/`curl`/`flip`/`push` animations, pixel-identical TTS OFF vs ON zero reflow, Controls view, Voices secondary view showing 9+ rows with zero thick scrollbar, and selection speak-and-continue playback.
+- [x] Any defects found during live macOS testing are fixed, re-tested, rebuilt, and re-verified visually, followed by final Codex confirmation audit (`--mode subscription`, `relay == 0`).
+- [x] Sanitized docs (`README.voice.md`, `docs/ARCHITECTURE.md`, `docs/HANDOFF.md`) updated, `feat/readest-voice-phase3-weread-ux` merged cleanly into `feat/readest-voice-fast-tts`, Privacy Audit Gate passes, pushed to GitHub, and clean-clone verified.

@@ -57,16 +57,19 @@ This document maps the Readest Voice customizations on top of upstream `readest/
 
 ### 4. Reader & Voice UI (`apps/readest-app/src/app/reader/components/`)
 
-- **Voice Controls**:
+All Phase 3 desktop WeRead-aligned controls and reading layout adjustments are strictly gated behind `isVoiceAppLocal()` so upstream non-Voice builds keep their original UI and interaction behavior:
+
+- **Voice Controls & Voices Subview**:
   - `apps/readest-app/src/app/reader/components/tts/TTSControl.tsx`: renders `VoiceControlDashboard` instead of `TTSPlayerSheet` when `isVoiceAppLocal()`.
-  - `apps/readest-app/src/app/reader/components/tts/VoiceControlDashboard.tsx`: bottom-centered floating dashboard (header with `Read from Current Page` + settings, 6-button transport, speed slider & presets, volume slider & mute, sleep timer chips, favorites strip, scrollable service tabs via `src/components/tts/VoiceServiceTabs.tsx`, search/gender filters, `src/components/tts/VoiceList.tsx` with preview / set default / favorite).
-  - `apps/readest-app/src/app/reader/components/tts/TTSMiniPlayer.tsx`: upgraded compact bar showing current voice pill, speed pill, and stop button (replacing the misleading highlight-pencil trigger on the left).
-- **Reader Typography, Layout, Click Zones & Toolbar**:
-  - `apps/readest-app/src/services/settingsService.ts` (`getVoiceDefaultViewSettings`) & `apps/readest-app/src/styles/themes.ts` (`paper` theme): Voice build reading defaults.
-  - `apps/readest-app/src/app/reader/components/FoliateViewer.tsx`: applies renderer attributes (`margin-*`, `gap`, `column-gap`, `max-inline-size`, `max-column-count`, `animated`), scroll margins, and layout invalidation.
-  - `apps/readest-app/src/app/reader/hooks/usePagination.ts`: click zone math (`getClickZone`, `isCenterZone`, `resolveTurnSide`), mouse wheel paging, and single-click HUD toggle (`setHoveredBookKey`).
-  - `apps/readest-app/src/app/reader/components/annotator/Annotator.tsx`: selection context menu and `handleSpeakText(oneTime: boolean)`.
-  - `apps/readest-app/src/app/reader/components/footerbar/{FooterBar,DesktopFooterBar,MobileFooterBar,FontLayoutPanel}.tsx` & `apps/readest-app/src/app/reader/components/HeaderBar.tsx`: click-triggered header/footer toolbars.
+  - `apps/readest-app/src/app/reader/components/tts/VoiceControlDashboard.tsx`: split into a compact **Controls** view (`Read from Current Page`, settings button, 6-button transport, speed slider & presets, volume slider & mute, sleep timer chips, favorites quick-switch pills, and a dedicated Voice picker entry button) and a full-height **Voices** secondary view (`VoiceServiceTabs.tsx` with wrapped pills and zero thick scrollbar, search/gender filters, `VoiceList.tsx` showing 9+ rows cleanly).
+  - `apps/readest-app/src/app/reader/components/tts/TTSMiniPlayer.tsx` & `apps/readest-app/src/app/reader/utils/ttsMiniPlayerPosition.ts`: pure overlay mini-player dynamically positioned above the floating desktop dock or open popover (`PANEL_GAP = 8px`) without modifying page margins.
+- **Zero-Reflow Overlay, Typography, Click Zones & Click-Locked HUD**:
+  - `apps/readest-app/src/services/settingsService.ts` (`getVoiceDefaultViewSettings`, `migrateVoicePhase3Settings`), `apps/readest-app/src/helpers/settings.ts`, `apps/readest-app/src/services/constants.ts`, & `apps/readest-app/src/types/{book,settings}.ts`: WeRead-aligned desktop defaults (font size `17px`, spacious margins/gutter with zero right-edge clipping, edge click zone `clickTurnZone: 'edge'`, page-turn animation `animated` + `pageTurnStyle`), plus one-shot migration of legacy Voice settings.
+  - `apps/readest-app/src/app/reader/components/FoliateViewer.tsx`: decouples Voice TTS state from `marginBottom` (`voiceOverlayMode`), preventing page reflow/jump on TTS toggle; coordinates `free-scroll` lock & book-scoped release on navigation.
+  - `apps/readest-app/src/app/reader/hooks/usePagination.ts`: outer `15%` left/right edge paging (`edge`) vs `70%` center HUD toggle, click-through protection, and zero accidental right-column page turns.
+  - `apps/readest-app/src/store/readerStore.ts`, `HeaderBar.tsx`, `ProgressBar.tsx`, `SidebarToggler.tsx`, `NotebookToggler.tsx`, `utils/hud.ts`, `hooks/useShortcuts.ts`, & `app/reader/hooks/useBookShortcuts.ts`: per-book `hudLockedBookKey` state (`openLockedHud`, `dismissHud`, `bottomBarTab`) with two-step `Escape` dismissal (`SettingsDialog`/popover first, then HUD).
+  - `apps/readest-app/src/app/reader/components/footerbar/{FooterBar,VoiceDesktopFooterBar,VoiceFooterPopovers,PageJumpInput,types}.ts` & `public/locales/zh-CN/translation.json`: unified WeRead-style desktop floating dock (`目录`, `排版`, `主题`, `翻页`, `朗读`, `更多`), mutually exclusive popovers (`Typography`, `Theme`, `PageTurn` including fixed-layout `spreadMode` sync), quick page jump input, and `zh-CN` localization.
+  - `apps/readest-app/src/app/reader/components/annotator/Annotator.tsx` & `apps/readest-app/src/app/reader/hooks/useTTSControl.ts`: selection "Speak" dispatches `oneTime: false, fromSelection: true` in Voice builds for seamless continuation across sentences/chapters, with `pendingSelectionSpeakRef` queueing during engine init.
 
 ### 5. Document Import Pipeline
 
