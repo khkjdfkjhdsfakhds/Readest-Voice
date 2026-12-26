@@ -1656,7 +1656,7 @@ describe('Three-state voice model (selectedVoice / pendingVoice / audibleVoice) 
         loadBlob: vi.fn(async () => new Blob([new Uint8Array(64)], { type: 'audio/mpeg' })),
         loadText: vi.fn(() =>
           Promise.resolve(
-            '<smil xmlns="http://www.w3.org/ns/SMIL"><body><par id="par0"><text src="#p1"/><audio src="audio1.mp3" clipBegin="0s" clipEnd="2s"/></par></body></smil>',
+            '<smil xmlns="http://www.w3.org/ns/SMIL"><body><par id="par0"><text src="#p0"/><audio src="audio0.mp3" clipBegin="0s" clipEnd="2s"/></par><par id="par1"><text src="#p1"/><audio src="audio1.mp3" clipBegin="0s" clipEnd="2s"/></par></body></smil>',
           ),
         ),
       },

@@ -2550,15 +2550,18 @@ export class TTSController extends EventTarget {
   // plays — its only caller is the play button on the line under the reader's
   // finger, and that button means "read from here".
   async seekToLyric(line: number): Promise<void> {
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
     this.clearSeekPreview();
     await this.initViewTTS();
     const timeline = await this.ensureTimeline();
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     const index = this.#timelineIndexOfLyric(line);
     const sentence = timeline?.sentenceAt(index);
     if (!sentence) return;
     // Same handover rule as seekToTime: a live session hands over to the
     // utterance started below, a parked one is really stopped first.
     await this.stop(this.state === 'playing');
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     await this.#resumeAt({ index, withinMediaSec: 0 }, sentence.range, true);
   }
 
@@ -2934,11 +2937,16 @@ export class TTSController extends EventTarget {
     if (!isPlaying) this.state = direction > 0 ? 'forward-paused' : 'backward-paused';
     if (!(await this.#initTTSForSection(target.sectionIndex))) return;
     if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
-    await this.#startSectionAt(target, isPlaying);
+    await this.#startSectionAt(target, isPlaying, startSelectionJumpSeq);
   }
 
-  async #startSectionAt(target: NarratedAudioChapter, isPlaying: boolean): Promise<void> {
+  async #startSectionAt(
+    target: NarratedAudioChapter,
+    isPlaying: boolean,
+    expectedSelectionJumpSeq = this.#selectionJumpSeq,
+  ): Promise<void> {
     const timeline = await this.ensureTimeline();
+    if (this.#terminated || expectedSelectionJumpSeq !== this.#selectionJumpSeq) return;
     const seconds = this.#sectionTimeAt(target.audioHref, target.chapter.start);
     const located = seconds === null ? null : timeline?.sentenceAtTime(seconds);
     if (!located) {
