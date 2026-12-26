@@ -1783,6 +1783,15 @@ export class TTSController extends EventTarget {
     return ssml;
   }
 
+  #getUsableLiveSectionDoc(sectionIndex: number): Document | undefined {
+    const live = this.#getLiveSectionDoc(sectionIndex);
+    const undrawn =
+      this.view.book?.rendition?.layout === 'pre-paginated' &&
+      live?.querySelector('.textLayer') &&
+      !live.querySelector('.textLayer .endOfContent');
+    return undrawn ? undefined : live;
+  }
+
   /**
    * Jump directly to a visible range (or section start for fixed-layout pages
    * without a text range) inside the EXISTING controller without tearing down
@@ -1821,13 +1830,15 @@ export class TTSController extends EventTarget {
       typeof sectionIndex === 'number' && sectionIndex >= 0
         ? sectionIndex
         : (this.#getPrimaryContent()?.index ?? Math.max(this.#ttsSectionIndex, 0));
-    // Check both #ttsSectionIndex AND #ttsTextSectionIndex: an earlier in-flight
-    // #initTTSForSection updates #ttsSectionIndex before its new doc/TTS loads,
-    // so checking only #ttsSectionIndex would skip re-init and read the old doc.
+    // Check #ttsSectionIndex, #ttsTextSectionIndex, AND whether a chunked
+    // section's rendered DOM swapped to another chunk document while keeping the
+    // same section index.
+    const liveDoc = this.#getUsableLiveSectionDoc(targetSection);
     if (
       this.#ttsSectionIndex !== targetSection ||
       this.#ttsTextSectionIndex !== targetSection ||
-      !this.#getTts()
+      !this.#getTts() ||
+      (liveDoc && liveDoc !== this.#ttsDoc)
     ) {
       let ok = false;
       try {
@@ -1926,12 +1937,8 @@ export class TTSController extends EventTarget {
     // A PDF page the view has not drawn yet, or only in part (pdf.js adds its
     // text a few lines at a time), would pass for a page with less to read:
     // read its own copy until foliate marks the end of the text layer.
-    const live = this.#getLiveSectionDoc(sectionIndex);
-    const undrawn =
-      this.view.book?.rendition?.layout === 'pre-paginated' &&
-      live?.querySelector('.textLayer') &&
-      !live.querySelector('.textLayer .endOfContent');
-    const doc = (undrawn ? undefined : live) ?? (await this.#createSectionDoc(section));
+    const doc =
+      this.#getUsableLiveSectionDoc(sectionIndex) ?? (await this.#createSectionDoc(section));
     if (isStale() || this.#ttsSectionIndex !== sectionIndex) return false;
     this.#setPDFTextLang(doc);
 
@@ -2804,8 +2811,10 @@ export class TTSController extends EventTarget {
   }
 
   async #seekBy(seconds: number): Promise<void> {
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
     await this.initViewTTS();
     await this.ensureTimeline();
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     const info = this.getPlaybackInfo();
     if (!info) return;
     let target = info.position + seconds / this.ttsRate;
@@ -2820,20 +2829,30 @@ export class TTSController extends EventTarget {
 
     const isPlaying = this.state === 'playing';
     await this.stop(isPlaying);
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     // Pause, Play and Stop can all come while a section loads: keep the state
     // they act on, and read it again once the section is there.
     this.state = isPlaying ? 'playing' : 'backward-paused';
     let opened = this.#ttsSectionIndex;
     while (target < 0 && (await this.#initTTSForPrevSection())) {
+      if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
       const duration = (await this.ensureTimeline())?.getDuration() ?? 0;
+      if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
       if (duration > 0) opened = this.#ttsSectionIndex;
       target += duration;
     }
-    if ((this.state as TTSState) === 'stopped') return;
+    if (
+      (this.state as TTSState) === 'stopped' ||
+      this.#terminated ||
+      startSelectionJumpSeq !== this.#selectionJumpSeq
+    ) {
+      return;
+    }
     // Don't stay in one with nothing to read: a cover, or unusable narration.
     if (this.#ttsSectionIndex !== opened) await this.#initTTSForSection(opened);
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     const located = (await this.ensureTimeline())?.sentenceAtTime(target);
-    if (!located) return;
+    if (!located || this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     const playing = (this.state as TTSState) === 'playing';
     // Not 'paused', which Play would resume: there is no utterance to resume.
     if (!playing) this.state = 'backward-paused';
@@ -2879,8 +2898,10 @@ export class TTSController extends EventTarget {
   // section navigates there first — the page turns only when the recording
   // moves to a different mapped chapter.
   async #stepAudioChapter(direction: 1 | -1): Promise<void> {
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
     await this.initViewTTS();
     await this.ensureTimeline();
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     const association = this.#pairedAudiobook;
     const current = this.#narrationPosition();
     if (!association || !current) return;
@@ -2900,8 +2921,10 @@ export class TTSController extends EventTarget {
     }
     const isPlaying = this.state === 'playing';
     await this.stop(isPlaying);
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     if (!isPlaying) this.state = direction > 0 ? 'forward-paused' : 'backward-paused';
     if (!(await this.#initTTSForSection(target.sectionIndex))) return;
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     await this.#startSectionAt(target, isPlaying);
   }
 
@@ -4194,7 +4217,11 @@ export class TTSController extends EventTarget {
   async #stepPage(direction: 1 | -1, isPlaying: boolean) {
     const step = ++this.#pageStep;
     const startSelectionJumpSeq = this.#selectionJumpSeq;
-    const startVoiceSwitchSeq = this.#voiceSwitchSeq;
+    const isStepAborted = () =>
+      step !== this.#pageStep ||
+      this.state === 'stopped' ||
+      this.#terminated ||
+      startSelectionJumpSeq !== this.#selectionJumpSeq;
     // Pause, Play, Stop and another step can all come while a page loads: keep
     // the state they act on, and read it again once the page is there.
     if (isPlaying) this.state = 'playing';
@@ -4202,16 +4229,13 @@ export class TTSController extends EventTarget {
     this.#loadingPage = true;
     try {
       while (!ssml) {
-        const moved =
+        const loopVoiceSeq = this.#voiceSwitchSeq;
+        let moved =
           direction > 0 ? await this.#initTTSForNextSection() : await this.#initTTSForPrevSection();
-        if (
-          step !== this.#pageStep ||
-          this.state === 'stopped' ||
-          this.#terminated ||
-          startSelectionJumpSeq !== this.#selectionJumpSeq ||
-          startVoiceSwitchSeq !== this.#voiceSwitchSeq
-        ) {
-          return;
+        if (isStepAborted()) return;
+        if (!moved && loopVoiceSeq !== this.#voiceSwitchSeq && this.#ttsSectionIndex >= 0) {
+          moved = await this.#initTTSForSection(this.#ttsSectionIndex);
+          if (isStepAborted()) return;
         }
         if (!moved && direction > 0) {
           this.#terminate('ended');
@@ -4228,8 +4252,7 @@ export class TTSController extends EventTarget {
         step === this.#pageStep &&
         this.state !== 'stopped' &&
         !this.#terminated &&
-        startSelectionJumpSeq === this.#selectionJumpSeq &&
-        startVoiceSwitchSeq === this.#voiceSwitchSeq
+        startSelectionJumpSeq === this.#selectionJumpSeq
       ) {
         this.state = 'stop-paused';
         this.#syncAudioKeepAlive();
@@ -4239,15 +4262,7 @@ export class TTSController extends EventTarget {
       // A newer step is still loading its page.
       if (step === this.#pageStep) this.#loadingPage = false;
     }
-    if (
-      step !== this.#pageStep ||
-      this.state === 'stopped' ||
-      this.#terminated ||
-      startSelectionJumpSeq !== this.#selectionJumpSeq ||
-      startVoiceSwitchSeq !== this.#voiceSwitchSeq
-    ) {
-      return;
-    }
+    if (isStepAborted()) return;
     const playing = this.state === 'playing';
     // Not 'paused', which Play would resume: there is no utterance to resume.
     if (!playing) this.state = 'forward-paused';
@@ -4698,7 +4713,6 @@ export class TTSController extends EventTarget {
     { seq, deferPersist }: { seq: number; deferPersist: boolean },
   ): Promise<boolean> {
     this.#lastError = null;
-    this.#sectionLoadSeq++;
     this.state = 'setvoice-paused';
     this.#withdrawPreloads();
     this.#clearClientPendingTargets();
@@ -4711,6 +4725,7 @@ export class TTSController extends EventTarget {
     // engine: the current section's TTS instance has to be rebuilt.
     const wantsNarration = voiceId === MEDIA_OVERLAY_VOICE_ID && this.narrationAvailable;
     if (wantsNarration !== this.narrationActive) {
+      this.#sectionLoadSeq++;
       // Edge/native share the iOS playout AVPlayer with Media Overlay. Leaving
       // narration (or returning after Edge aborted it) must drop the cached
       // clock, or speak() resumes a dead session and the reader hears silence.
