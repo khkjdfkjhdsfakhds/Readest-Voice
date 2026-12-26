@@ -1,4 +1,8 @@
 import type { ViewSettings } from '@/types/book';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
+
+/** Subtle faint-gray default chrome text color for reflowable books in Readest Voice. */
+export const VOICE_REFLOWABLE_CHROME_TEXT_COLOR = '#9ca3af';
 
 /** The only shape `ColorInput` emits (`HexColorInput` with `prefixed`). */
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;
@@ -59,13 +63,21 @@ export const isChromeStyled = (viewSettings: ViewSettings): boolean =>
  * Text color for the header/footer info, or `undefined` to leave the themed
  * `text-base-content` class in charge. E-ink renders an arbitrary hue as mud,
  * so it always keeps the themed color.
+ *
+ * In Readest Voice builds, unstyled reflowable books default to a quiet gray
+ * (`#9ca3af`) without setting `headerFooterTextColor`, so fixed-layout PDF/CBZ
+ * keeps `isChromeStyled() === false` and retains its `mix-blend-difference`
+ * visibility protection.
  */
 export const getChromeTextColor = (
   viewSettings: ViewSettings,
   isEink: boolean,
+  isFixedLayout = false,
 ): string | undefined => {
-  if (isEink || !isHexColor(viewSettings.headerFooterTextColor)) return undefined;
-  return viewSettings.headerFooterTextColor;
+  if (isEink) return undefined;
+  if (isHexColor(viewSettings.headerFooterTextColor)) return viewSettings.headerFooterTextColor;
+  if (isVoiceAppLocal() && !isFixedLayout) return VOICE_REFLOWABLE_CHROME_TEXT_COLOR;
+  return undefined;
 };
 
 /**

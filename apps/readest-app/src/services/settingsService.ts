@@ -42,6 +42,28 @@ export interface Context {
   isIOSApp?: boolean;
 }
 
+const getVoiceDefaultViewSettings = (): Partial<ViewSettings> => ({
+  defaultFont: 'Sans-serif',
+  sansSerifFont: 'PingFang SC',
+  defaultCJKFont: 'PingFang SC',
+  overrideFont: true,
+  overrideLayout: false,
+  defaultFontSize: 20,
+  lineHeight: 1.85,
+  paragraphMargin: 0.9,
+  textIndent: 2,
+  maxColumnCount: 2,
+  marginTopPx: 48,
+  marginBottomPx: 48,
+  marginLeftPx: 48,
+  marginRightPx: 48,
+  gapPercent: 8,
+  columnGapPx: 48,
+  ttsPlayerStyle: 'minimal',
+  ttsHighlightGranularity: 'sentence',
+  ttsHighlightOptions: { style: 'highlight', color: '#3b82f6' },
+});
+
 export function getDefaultViewSettings(ctx: Context): ViewSettings {
   return {
     ...DEFAULT_BOOK_LAYOUT,
@@ -50,6 +72,7 @@ export function getDefaultViewSettings(ctx: Context): ViewSettings {
     ...DEFAULT_BOOK_LANGUAGE,
     ...DEFAULT_VIEW_CONFIG,
     ...DEFAULT_TTS_CONFIG,
+    ttsHighlightOptions: { ...DEFAULT_TTS_CONFIG.ttsHighlightOptions },
     ...DEFAULT_SCREEN_CONFIG,
     ...DEFAULT_ANNOTATOR_CONFIG,
     ...DEFAULT_WORD_LENS_CONFIG,
@@ -58,6 +81,7 @@ export function getDefaultViewSettings(ctx: Context): ViewSettings {
     ...(ctx.isMobile ? DEFAULT_MOBILE_VIEW_SETTINGS : {}),
     ...(ctx.isEink ? DEFAULT_EINK_VIEW_SETTINGS : {}),
     ...(isCJKEnv() ? DEFAULT_CJK_VIEW_SETTINGS : {}),
+    ...(isVoiceAppLocal() ? getVoiceDefaultViewSettings() : {}),
     ...{ ...DEFAULT_TRANSLATOR_CONFIG, translateTargetLang: getTargetLang() },
   };
 }
@@ -127,7 +151,10 @@ export function migrateLibraryThenSort(settings: SystemSettings): void {
 
 export async function loadSettings(ctx: Context): Promise<SystemSettings> {
   const voiceSystemDefaults: Partial<SystemSettings> = isVoiceAppLocal()
-    ? { autoCheckUpdates: false }
+    ? { autoCheckUpdates: false, openBookInNewWindow: false }
+    : {};
+  const voiceReadDefaults: Partial<ReadSettings> = isVoiceAppLocal()
+    ? { isSideBarPinned: false }
     : {};
   const defaultSettings: SystemSettings = {
     ...DEFAULT_SYSTEM_SETTINGS,
@@ -139,6 +166,7 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
     globalReadSettings: {
       ...DEFAULT_READSETTINGS,
       ...(ctx.isMobile ? DEFAULT_MOBILE_READSETTINGS : {}),
+      ...voiceReadDefaults,
     },
     globalViewSettings: getDefaultViewSettings(ctx),
   } as SystemSettings;
@@ -172,6 +200,7 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
   settings.globalReadSettings = {
     ...DEFAULT_READSETTINGS,
     ...(ctx.isMobile ? DEFAULT_MOBILE_READSETTINGS : {}),
+    ...voiceReadDefaults,
     ...settings.globalReadSettings,
   };
   migrateHighlightColorPrefs(settings.globalReadSettings);

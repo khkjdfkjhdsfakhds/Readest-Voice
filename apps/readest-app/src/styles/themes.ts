@@ -1,4 +1,5 @@
 import tinycolor from 'tinycolor2';
+import { isVoiceAppLocal } from '../utils/voiceApp';
 
 export type BaseColor = {
   bg: string;
@@ -227,11 +228,20 @@ export const themes: Theme[] = [
     { fg: '#423126', bg: '#fff7f0', primary: '#fe6b64' },
     { fg: '#f6e1d7', bg: '#3c2b25', primary: '#ff9c94' },
   ),
+  theme(
+    'paper',
+    _('Paper'),
+    { fg: '#1d1d1f', bg: '#f8f9fa', primary: '#2563eb' },
+    { fg: '#d1d5db', bg: '#1c1c1e', primary: '#60a5fa' },
+  ),
 ];
 
-// The reader theme until one is picked: Contrast on e-ink devices.
-export const getDefaultThemeColor = () =>
-  typeof window !== 'undefined' && window.__READEST_IS_EINK ? 'contrast' : 'default';
+// The reader theme until one is picked: Contrast on e-ink devices, Paper in
+// Readest Voice builds, Default elsewhere.
+export const getDefaultThemeColor = () => {
+  if (typeof window !== 'undefined' && window.__READEST_IS_EINK) return 'contrast';
+  return isVoiceAppLocal() ? 'paper' : 'default';
+};
 
 const themeBlock = (name: string, palette: Palette, scheme: ColorScheme): string => {
   const declarations = Object.entries(themeVariables(palette, scheme))
