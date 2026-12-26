@@ -1551,6 +1551,19 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         ttsControllerRef.current = null;
       }
 
+      let ttsControllerForStart: TTSController | null = null;
+      const cancelAbandonedInit = () => {
+        const target = ttsControllerForStart;
+        if (!target) return;
+        if (initializingControllerRef.current === target) {
+          initializingControllerRef.current = null;
+        }
+        if (ttsControllerRef.current === target) {
+          ttsControllerRef.current = null;
+        }
+        void ttsSessionManager.stopController(getBookHashFromKey(bookKey), target, 'user');
+      };
+
       try {
         // Gesture-path audio unlocks, BEFORE any network/plugin await: WebKit
         // rejects AudioContext.resume() outside the user-gesture window, and
@@ -1595,15 +1608,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         ttsController.bookKey = bookKey;
         ttsController.pairedAudiobook = bookData.config?.audiobook;
         const { book } = bookData;
-        const cancelAbandonedInit = () => {
-          if (initializingControllerRef.current === ttsController) {
-            initializingControllerRef.current = null;
-          }
-          if (ttsControllerRef.current === ttsController) {
-            ttsControllerRef.current = null;
-          }
-          void ttsSessionManager.stopController(getBookHashFromKey(bookKey), ttsController, 'user');
-        };
+        ttsControllerForStart = ttsController;
         initializingControllerRef.current = ttsController;
         ttsController.loadOverlayRecording = () =>
           loadOverlayRecording(appService, book, view.book, bookData.config?.audiobook);
@@ -1786,20 +1791,13 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           });
         }
       } catch (error) {
-        // A start the user cancelled must not touch the UI or leave a claimed
-        // session in ttsSessionManager.
+        // A start the user cancelled must tear down ONLY its own controller
+        // instance, never touching a newer session's shared ref.
         if (startGenerationRef.current !== generation) {
-          if (ttsControllerRef.current) {
-            const abandoned = ttsControllerRef.current;
-            if (initializingControllerRef.current === abandoned) {
-              initializingControllerRef.current = null;
-            }
-            ttsControllerRef.current = null;
-            void ttsSessionManager.stopController(getBookHashFromKey(bookKey), abandoned, 'user');
-          }
+          cancelAbandonedInit();
           return;
         }
-        if (initializingControllerRef.current) {
+        if (initializingControllerRef.current === ttsController) {
           initializingControllerRef.current = null;
         }
         takePendingSelectionSpeak(generation);

@@ -1072,24 +1072,38 @@ const FoliateViewer: React.FC<{
         heldFreeScrollRef.current = false;
         viewRef.current?.renderer.toggleAttribute('free-scroll', false);
       };
+      const releaseIfForBook = (event?: Event) => {
+        const detailBookKey = (event as CustomEvent<{ bookKey?: string }> | undefined)?.detail
+          ?.bookKey;
+        if (detailBookKey !== bookKey) return false;
+        release();
+        return false;
+      };
       const container = containerRef.current;
       const view = viewRef.current;
-      window.addEventListener('wheel', release, { capture: true, passive: true });
-      window.addEventListener('pointerdown', release, { capture: true, passive: true });
-      window.addEventListener('keydown', release, { capture: true, passive: true });
+      const contentDocs = view?.renderer.getContents().map((c) => c.doc) ?? [];
       container?.addEventListener('pointerdown', release, { capture: true, passive: true });
+      container?.addEventListener('wheel', release, { capture: true, passive: true });
       view?.addEventListener('wheel', release, { passive: true });
-      eventDispatcher.on('iframe-shortcut-keydown', release);
-      eventDispatcher.on('iframe-single-click', release);
+      view?.addEventListener('relocate', release);
+      for (const doc of contentDocs) {
+        doc?.addEventListener('pointerdown', release, { capture: true, passive: true });
+        doc?.addEventListener('wheel', release, { capture: true, passive: true });
+      }
+      eventDispatcher.onSync('iframe-shortcut-keydown', releaseIfForBook);
+      eventDispatcher.onSync('iframe-single-click', releaseIfForBook);
       return () => {
         window.clearTimeout(armTimer);
-        window.removeEventListener('wheel', release, true);
-        window.removeEventListener('pointerdown', release, true);
-        window.removeEventListener('keydown', release, true);
         container?.removeEventListener('pointerdown', release, true);
+        container?.removeEventListener('wheel', release, true);
         view?.removeEventListener('wheel', release);
-        eventDispatcher.off('iframe-shortcut-keydown', release);
-        eventDispatcher.off('iframe-single-click', release);
+        view?.removeEventListener('relocate', release);
+        for (const doc of contentDocs) {
+          doc?.removeEventListener('pointerdown', release, true);
+          doc?.removeEventListener('wheel', release, true);
+        }
+        eventDispatcher.offSync('iframe-shortcut-keydown', releaseIfForBook);
+        eventDispatcher.offSync('iframe-single-click', releaseIfForBook);
       };
     }
 
@@ -1418,8 +1432,12 @@ const FoliateViewer: React.FC<{
         registerSpeedListeners(view.renderer);
         view.renderer.setAttribute('zoom', viewSettings.zoomMode);
         view.renderer.setAttribute('scroll-zoom', viewSettings.scrolledZoomMode);
-        // Read Aloud goes on in a view that replaces the last one.
-        view.renderer.toggleAttribute('free-scroll', !!getViewState(bookKey)?.ttsEnabled);
+        // Read Aloud goes on in a view that replaces the last one. Preserve
+        // Voice free-scroll hold across rebuilds until the next user scroll/turn.
+        view.renderer.toggleAttribute(
+          'free-scroll',
+          !!(getViewState(bookKey)?.ttsEnabled || heldFreeScrollRef.current),
+        );
         view.renderer.setAttribute('spread', rendererLayout.spreadMode);
         // The saved zoom holds its glyph size from the box it was saved in.
         // Handed over after the zoom mode and spread and right before the

@@ -341,7 +341,8 @@ const TTSMiniPlayer = ({
   const timeTextScale = Math.min(textZoom, TIME_TEXT_ZOOM_CAP) / textZoom;
   const timeTextSize = (rem: number) =>
     timeTextScale < 1 ? { fontSize: `${rem * timeTextScale}rem` } : undefined;
-  const isHudProtected = !!hudLockedBookKey || (!!bottomBarTab && !!hoveredBookKey);
+  const isHudProtected =
+    isVoiceBuild && (!!hudLockedBookKey || (!!bottomBarTab && !!hoveredBookKey));
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {

@@ -136,12 +136,16 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
   const highlightColor = settings.globalReadSettings.highlightStyles[highlightStyle];
   const highlightHexColor = getHighlightColorHex(settings, highlightColor);
 
-  const isHudLockedForBook = hudLockedBookKey === bookKey;
+  const isVoiceMode = isVoiceAppLocal();
+  const isHudLockedForBook = isVoiceMode && hudLockedBookKey === bookKey;
   const hasForeignHudLock =
-    (!!hudLockedBookKey && hudLockedBookKey !== bookKey) ||
-    (!!bottomBarTab && !!hoveredBookKey && hoveredBookKey !== bookKey);
+    isVoiceMode &&
+    ((!!hudLockedBookKey && hudLockedBookKey !== bookKey) ||
+      (!!bottomBarTab && !!hoveredBookKey && hoveredBookKey !== bookKey));
   const isHudPinnedOpen =
-    isHudLockedForBook || (hoveredBookKey === bookKey && bottomBarTab !== '') || isDropdownOpen;
+    isHudLockedForBook ||
+    (isVoiceMode && hoveredBookKey === bookKey && bottomBarTab !== '') ||
+    isDropdownOpen;
 
   const handleToggleDropdown = (isOpen: boolean) => {
     setIsDropdownOpen(isOpen);
@@ -228,7 +232,6 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
     appService?.hasTrafficLight && !trafficLightInFullscreen && !isTopLeftPanelVisible && isTopLeft;
   const windowButtonVisible =
     appService?.hasWindowBar && !isTrafficLightVisible && !trafficLightInHeader;
-  const isVoiceMode = isVoiceAppLocal();
 
   return (
     <div

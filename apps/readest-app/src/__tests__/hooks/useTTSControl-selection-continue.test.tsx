@@ -1020,4 +1020,60 @@ describe('useTTSControl selection speak-and-continue', () => {
 
     expect(ttsSessionManager.getActiveSession()).toBeNull();
   });
+
+  it('Round 3 P1-1: late init error from cancelled session A never stops or clears newer active session B', async () => {
+    TTSUtils.setPreferredClient('custom-tts', 'zh-CN');
+    TTSUtils.setPreferredVoice('custom-tts', 'zh-CN', 'local-voxcpm2:sweet');
+
+    let catalogCallCount = 0;
+    let rejectCatalogA!: (err: Error) => void;
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const url = String(rawUrl);
+      if (url.includes('/audio/voices')) {
+        catalogCallCount += 1;
+        if (catalogCallCount === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            rejectCatalogA = reject;
+          });
+        }
+        return Promise.resolve(
+          Response.json({
+            voices: [{ id: 'sweet', name: '清甜少女音', lang: 'zh-CN', gender: 'female' }],
+          }),
+        );
+      }
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    render(<Harness />);
+
+    // Start session A (stalls inside init -> /audio/voices), then stop A and start session B
+    let speakAPromise!: Promise<unknown>;
+    await act(async () => {
+      speakAPromise = eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      await flush(6);
+    });
+    expect(controllerInstances).toHaveLength(1);
+    const controllerA = controllerInstances[0]!;
+
+    await act(async () => {
+      await eventDispatcher.dispatch('tts-stop', { bookKey: 'book-1' });
+      await eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      await flush(25);
+    });
+    expect(controllerInstances).toHaveLength(2);
+    const controllerB = controllerInstances[1]!;
+    expect(ttsSessionManager.getActiveSession()?.controller).toBe(controllerB);
+
+    // Now fail A's stalled init() -> MUST NOT touch or stop B!
+    await act(async () => {
+      rejectCatalogA(new Error('network abort'));
+      await speakAPromise.catch(() => {});
+      await flush(10);
+    });
+
+    expect(ttsSessionManager.getActiveSession()?.controller).toBe(controllerB);
+    expect(controllerB.terminated).toBe(false);
+    expect(controllerA.terminated).toBe(true);
+  });
 });

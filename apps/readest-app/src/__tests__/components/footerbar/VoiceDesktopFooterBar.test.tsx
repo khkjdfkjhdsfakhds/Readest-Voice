@@ -1161,4 +1161,23 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
     );
     expect(footerEl.inert).toBe(false);
   });
+
+  it('Round 3 P2-1: non-Voice HeaderBar and FooterBar do not pin open or block peer panes when bottomBarTab is set', () => {
+    delete window.__READEST_VOICE_APP_LOCAL;
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'false');
+    setupStores();
+    appServiceMock.isMobile = false;
+
+    useReaderStore.setState({
+      hoveredBookKey: BOOK_KEY,
+      bottomBarTab: 'font',
+      hudLockedBookKey: null,
+    });
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const footerEl = container.querySelector('.footer-bar') as HTMLElement;
+    fireEvent.mouseLeave(footerEl);
+    expect(useReaderStore.getState().hoveredBookKey).toBe('');
+  });
 });

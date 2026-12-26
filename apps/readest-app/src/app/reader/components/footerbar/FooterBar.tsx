@@ -209,7 +209,8 @@ const FooterBar: React.FC<FooterBarProps> = ({
     isVoiceMode &&
     ((!!hudLockedBookKey && hudLockedBookKey !== bookKey) ||
       (!!bottomBarTab && !!hoveredBookKey && hoveredBookKey !== bookKey));
-  const isHudPinnedOpen = isHudLockedForBook || (hoveredBookKey === bookKey && bottomBarTab !== '');
+  const isHudPinnedOpen =
+    isHudLockedForBook || (isVoiceMode && hoveredBookKey === bookKey && bottomBarTab !== '');
 
   const handleSetActionTab = useCallback(
     (tab: string) => {

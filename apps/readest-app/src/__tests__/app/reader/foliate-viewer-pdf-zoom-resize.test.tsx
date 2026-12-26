@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import FoliateViewer from '@/app/reader/components/FoliateViewer';
 import { useFoliateEvents } from '@/app/reader/hooks/useFoliateEvents';
+import { eventDispatcher } from '@/utils/event';
 
 const { readerState, bookDataState, themeState, rendererState } = vi.hoisted(() => {
   const rendererState = {
@@ -334,9 +335,18 @@ it('P2-2: in Voice builds, stopping Read Aloud preserves free-scroll until next 
       ),
     ).toBe(false);
 
-    // Wait a tick and dispatch user wheel -> now free-scroll cleanly releases so next user turn snaps!
+    // Other pane's iframe click MUST NOT release pdf-book's free-scroll hold
+    window.dispatchEvent(new WheelEvent('wheel', { deltaY: 20 }));
     await new Promise((r) => setTimeout(r, 20));
-    window.dispatchEvent(new WheelEvent('wheel', { deltaY: 40 }));
+    expect(
+      rendererState.toggleAttribute.mock.calls.some(
+        ([name, val]) => name === 'free-scroll' && val === false,
+      ),
+    ).toBe(false);
+
+    // Matching book's user turn/scroll event cleanly releases free-scroll
+    window.dispatchEvent(new CustomEvent('fake-noop'));
+    eventDispatcher.dispatchSync('iframe-single-click', { bookKey: 'pdf-book', clientX: 500 });
     await waitFor(() =>
       expect(rendererState.toggleAttribute).toHaveBeenCalledWith('free-scroll', false),
     );
