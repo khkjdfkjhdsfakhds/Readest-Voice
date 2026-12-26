@@ -3,6 +3,7 @@ import { useLayoutEffect, useState } from 'react';
 import {
   MdAlarm,
   MdClose,
+  MdKeyboardArrowDown,
   MdKeyboardArrowLeft,
   MdKeyboardArrowRight,
   MdKeyboardArrowUp,
@@ -16,10 +17,12 @@ import {
   MdSkipNext,
   MdSkipPrevious,
 } from 'react-icons/md';
-import { PiPencilSimpleLine } from 'react-icons/pi';
-import { RiForward30Line, RiReplay15Line } from 'react-icons/ri';
+import { PiPencilSimpleLine, PiSpinner } from 'react-icons/pi';
+import { RiForward30Line, RiReplay15Line, RiVoiceAiFill } from 'react-icons/ri';
 import { BookCoverImage } from '@/components/BookCoverImage';
 import { Insets } from '@/types/misc';
+import type { TTSVoicesGroup } from '@/services/tts/types';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
 import { useBookProgress } from '@/store/readerProgressStore';
@@ -35,6 +38,7 @@ import { useCountdownLabel } from './useCountdownLabel';
 import { formatRate } from './SpeedRuler';
 import BufferingRing from './BufferingRing';
 import { getTTSMiniPlayerBottomOffset } from '../../utils/ttsMiniPlayerPosition';
+import { resolveMiniPlayerVoiceDisplay } from '../../utils/ttsVoiceDisplay';
 
 // Playback-settings glyph: a hex nut whose top-right edge is left open so
 // the current speed sits in the gap (podcast-player convention). The number
@@ -113,6 +117,16 @@ type TTSMiniPlayerProps = {
   onSeekRelative: (seconds: number) => void;
   onStop: () => void;
   onExpand: () => void;
+  // Opens TTSPlayerSheet directly to the Voices view (1-click voice pill).
+  onOpenVoices?: () => void;
+  // Explicit three-state reactive voice model from useTTSControl.
+  selectedVoice?: string | null;
+  pendingVoice?: string | null;
+  audibleVoice?: string | null;
+  // Active voice catalog used to resolve human-readable voice display names.
+  voiceGroups?: TTSVoicesGroup[];
+  // Explicit override for showing the voice switcher pill (defaults to isVoiceAppLocal()).
+  showVoicePill?: boolean;
   // Set while the sheet offers Highlight: the minimal row then carries it in
   // place of its settings glyph (#8498).
   onHighlight?: () => void;
@@ -149,6 +163,12 @@ const TTSMiniPlayer = ({
   onSeekRelative,
   onStop,
   onExpand,
+  onOpenVoices,
+  selectedVoice,
+  pendingVoice,
+  audibleVoice,
+  voiceGroups,
+  showVoicePill,
   onHighlight,
   onGetPlaybackInfo,
   onPointerHoverChange,
@@ -227,6 +247,20 @@ const TTSMiniPlayer = ({
       })
     : 16;
   const playerStyle = viewSettings?.ttsPlayerStyle ?? 'full';
+  const showVoiceSwitcher = !audioTransport && (showVoicePill ?? isVoiceAppLocal());
+  const voiceDisplay = showVoiceSwitcher
+    ? resolveMiniPlayerVoiceDisplay({
+        audibleVoice,
+        pendingVoice,
+        selectedVoice,
+        voiceGroups,
+        _,
+      })
+    : null;
+  const handleOpenVoices = () => {
+    if (onOpenVoices) onOpenVoices();
+    else onExpand();
+  };
 
   const { ready, position, total, measuredFraction } = playback;
   const forceHours = total >= 3600;
@@ -334,31 +368,105 @@ const TTSMiniPlayer = ({
           </div>
         )}
         {playerStyle === 'full' ? (
-          <div className='text-base-content flex h-14 items-center gap-1 px-2'>
-            <div
-              role='button'
-              tabIndex={0}
-              onClick={onExpand}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') onExpand();
-              }}
-              aria-label={_('Open Read Aloud player')}
-              className='flex min-w-0 flex-1 cursor-pointer items-center gap-2'
-            >
-              <BookCoverImage book={book} className='h-10 w-10 shrink-0 rounded-lg object-cover'>
-                <div className='eink-bordered bg-base-200 text-base-content/40 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg'>
-                  <MdMenuBook size={iconSize20} />
+          <div
+            className={clsx(
+              'text-base-content flex items-center gap-1 px-2',
+              showVoiceSwitcher ? 'min-h-14 py-1.5' : 'h-14',
+            )}
+          >
+            {showVoiceSwitcher && voiceDisplay ? (
+              <div className='flex min-w-0 flex-1 items-center gap-2'>
+                <button
+                  type='button'
+                  tabIndex={-1}
+                  aria-hidden='true'
+                  onClick={onExpand}
+                  className='shrink-0 cursor-pointer rounded-lg p-0'
+                >
+                  <BookCoverImage
+                    book={book}
+                    className='h-10 w-10 shrink-0 rounded-lg object-cover'
+                  >
+                    <div className='eink-bordered bg-base-200 text-base-content/40 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg'>
+                      <MdMenuBook size={iconSize20} />
+                    </div>
+                  </BookCoverImage>
+                </button>
+                <div className='flex min-w-0 flex-1 flex-col items-start gap-0.5'>
+                  <div
+                    role='button'
+                    tabIndex={0}
+                    onClick={onExpand}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') onExpand();
+                    }}
+                    aria-label={_('Open Read Aloud player')}
+                    className='flex w-full min-w-0 cursor-pointer flex-col text-start'
+                  >
+                    <span className='truncate text-sm leading-tight'>{book?.title ?? ''}</span>
+                    {(sectionLabel || timeLabel) && (
+                      <span className='text-base-content/70 truncate text-xs leading-tight tabular-nums'>
+                        {[sectionLabel, timeLabel].filter(Boolean).join(' · ')}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type='button'
+                    data-testid='tts-mini-voice-pill'
+                    data-voice-state={voiceDisplay.status}
+                    aria-label={voiceDisplay.ariaLabel}
+                    aria-busy={voiceDisplay.status === 'switching'}
+                    title={voiceDisplay.title}
+                    onClick={handleOpenVoices}
+                    className={clsx(
+                      'not-eink:bg-base-200/80 eink-bordered text-base-content/85 hover:text-base-content hover:bg-base-200',
+                      'inline-flex h-5 max-w-full min-w-0 items-center gap-1 rounded-full px-2 text-[11px] font-medium leading-none transition-colors',
+                      'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
+                    )}
+                  >
+                    {voiceDisplay.status === 'switching' ? (
+                      <PiSpinner
+                        data-testid='tts-mini-voice-spinner'
+                        className='h-3 w-3 shrink-0 animate-spin'
+                        aria-hidden='true'
+                      />
+                    ) : (
+                      <RiVoiceAiFill className='h-3 w-3 shrink-0 opacity-75' aria-hidden='true' />
+                    )}
+                    <span className='min-w-0 truncate'>{voiceDisplay.label}</span>
+                    <MdKeyboardArrowDown
+                      className='h-3.5 w-3.5 shrink-0 opacity-60'
+                      aria-hidden='true'
+                    />
+                  </button>
                 </div>
-              </BookCoverImage>
-              <div className='flex min-w-0 flex-col'>
-                <span className='truncate text-sm'>{book?.title ?? ''}</span>
-                {(sectionLabel || timeLabel) && (
-                  <span className='text-base-content/70 truncate text-xs tabular-nums'>
-                    {[sectionLabel, timeLabel].filter(Boolean).join(' · ')}
-                  </span>
-                )}
               </div>
-            </div>
+            ) : (
+              <div
+                role='button'
+                tabIndex={0}
+                onClick={onExpand}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') onExpand();
+                }}
+                aria-label={_('Open Read Aloud player')}
+                className='flex min-w-0 flex-1 cursor-pointer items-center gap-2'
+              >
+                <BookCoverImage book={book} className='h-10 w-10 shrink-0 rounded-lg object-cover'>
+                  <div className='eink-bordered bg-base-200 text-base-content/40 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg'>
+                    <MdMenuBook size={iconSize20} />
+                  </div>
+                </BookCoverImage>
+                <div className='flex min-w-0 flex-col'>
+                  <span className='truncate text-sm'>{book?.title ?? ''}</span>
+                  {(sectionLabel || timeLabel) && (
+                    <span className='text-base-content/70 truncate text-xs tabular-nums'>
+                      {[sectionLabel, timeLabel].filter(Boolean).join(' · ')}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
             {timerLabel && (
               <span className='shrink-0 text-xs tabular-nums opacity-70'>{timerLabel}</span>
             )}
@@ -425,140 +533,183 @@ const TTSMiniPlayer = ({
           // mistaken for each other on a phone (#5310). The row is dir=ltr
           // because the progress line it annotates fills physically
           // left-to-right.
-          <div dir='ltr' className='text-base-content flex h-14 items-center justify-between px-3'>
-            {/* Highlight, one tap while listening, whenever the sheet offers
+          // In Voice builds, a slim top voice-pill bar (h-8) stacks cleanly
+          // above this untouched 56px transport row so play stays dead center.
+          <>
+            {showVoiceSwitcher && voiceDisplay && (
+              <div
+                data-testid='tts-mini-voice-bar'
+                className='border-base-content/10 flex h-8 w-full min-w-0 items-center justify-center border-b px-3'
+              >
+                <button
+                  type='button'
+                  data-testid='tts-mini-voice-pill'
+                  data-voice-state={voiceDisplay.status}
+                  aria-label={voiceDisplay.ariaLabel}
+                  aria-busy={voiceDisplay.status === 'switching'}
+                  title={voiceDisplay.title}
+                  onClick={handleOpenVoices}
+                  className={clsx(
+                    'text-base-content/85 hover:text-base-content hover:bg-base-200/70',
+                    'flex h-6 max-w-full min-w-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors',
+                    'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
+                  )}
+                >
+                  {voiceDisplay.status === 'switching' ? (
+                    <PiSpinner
+                      data-testid='tts-mini-voice-spinner'
+                      className='h-3.5 w-3.5 shrink-0 animate-spin'
+                      aria-hidden='true'
+                    />
+                  ) : (
+                    <RiVoiceAiFill className='h-3.5 w-3.5 shrink-0 opacity-75' aria-hidden='true' />
+                  )}
+                  <span className='min-w-0 truncate'>{voiceDisplay.label}</span>
+                  <MdKeyboardArrowDown className='h-4 w-4 shrink-0 opacity-60' aria-hidden='true' />
+                </button>
+              </div>
+            )}
+            <div
+              dir='ltr'
+              className='text-base-content flex h-14 items-center justify-between px-3'
+            >
+              {/* Highlight, one tap while listening, whenever the sheet offers
                 it (#8498); the speed stays in the sheet, and the time box at
                 the other end still opens it. Otherwise (a paired audiobook)
                 a visible route into the full player: a settings glyph
                 carrying the live speed as a superscript (the sheet is where
                 speed and voice live). The time text expands too, but text
                 alone reads as a label, not an affordance. */}
-            {onHighlight ? (
+              {onHighlight ? (
+                <button
+                  type='button'
+                  aria-label={_('Highlight')}
+                  onClick={onHighlight}
+                  className='text-base-content/70 flex w-14 shrink justify-center rounded-full p-1'
+                >
+                  <PiPencilSimpleLine size={iconSize26} />
+                </button>
+              ) : (
+                <button
+                  type='button'
+                  aria-label={_('Playback settings')}
+                  onClick={onExpand}
+                  className='text-base-content/70 flex w-14 shrink justify-center rounded-full p-1'
+                >
+                  <SpeedSettingsIcon
+                    size={iconSize26}
+                    zoom={textZoom}
+                    label={formatRate(viewSettings?.ttsRate ?? 1.0)}
+                  />
+                </button>
+              )}
               <button
                 type='button'
-                aria-label={_('Highlight')}
-                onClick={onHighlight}
-                className='text-base-content/70 flex w-14 shrink justify-center rounded-full p-1'
+                className={transportClass}
+                style={transportStyle}
+                aria-label={
+                  skipInterval
+                    ? _('Back {{count}} Seconds', { count: skipInterval })
+                    : audioTransport
+                      ? _('Previous Chapter')
+                      : stepsByPage
+                        ? _('Previous Page')
+                        : _('Previous Paragraph')
+                }
+                onClick={() => (skipInterval ? onSeekRelative(-skipInterval) : onBackward(false))}
               >
-                <PiPencilSimpleLine size={iconSize26} />
+                {audioTransport ? (
+                  <MdSkipPrevious size={iconSize26} />
+                ) : skipInterval ? (
+                  <span className='block max-w-10 truncate font-semibold tabular-nums'>
+                    −{skipInterval}
+                  </span>
+                ) : (
+                  <MdKeyboardDoubleArrowLeft size={iconSize26} />
+                )}
               </button>
-            ) : (
               <button
                 type='button'
-                aria-label={_('Playback settings')}
-                onClick={onExpand}
-                className='text-base-content/70 flex w-14 shrink justify-center rounded-full p-1'
+                className={transportClass}
+                style={transportStyle}
+                aria-label={audioTransport ? _('Back 15 Seconds') : _('Previous Sentence')}
+                onClick={() => onBackward(true)}
               >
-                <SpeedSettingsIcon
-                  size={iconSize26}
-                  zoom={textZoom}
-                  label={formatRate(viewSettings?.ttsRate ?? 1.0)}
-                />
+                {audioTransport ? (
+                  <RiReplay15Line size={iconSize26} />
+                ) : (
+                  <MdKeyboardArrowLeft size={iconSize26} />
+                )}
               </button>
-            )}
-            <button
-              type='button'
-              className={transportClass}
-              style={transportStyle}
-              aria-label={
-                skipInterval
-                  ? _('Back {{count}} Seconds', { count: skipInterval })
-                  : audioTransport
-                    ? _('Previous Chapter')
-                    : stepsByPage
-                      ? _('Previous Page')
-                      : _('Previous Paragraph')
-              }
-              onClick={() => (skipInterval ? onSeekRelative(-skipInterval) : onBackward(false))}
-            >
-              {audioTransport ? (
-                <MdSkipPrevious size={iconSize26} />
-              ) : skipInterval ? (
-                <span className='block max-w-10 truncate font-semibold tabular-nums'>
-                  −{skipInterval}
-                </span>
-              ) : (
-                <MdKeyboardDoubleArrowLeft size={iconSize26} />
-              )}
-            </button>
-            <button
-              type='button'
-              className={transportClass}
-              style={transportStyle}
-              aria-label={audioTransport ? _('Back 15 Seconds') : _('Previous Sentence')}
-              onClick={() => onBackward(true)}
-            >
-              {audioTransport ? (
-                <RiReplay15Line size={iconSize26} />
-              ) : (
-                <MdKeyboardArrowLeft size={iconSize26} />
-              )}
-            </button>
-            <button
-              type='button'
-              className={clsx(transportClass, 'relative')}
-              style={transportStyle}
-              aria-label={isPlaying ? _('Pause') : _('Play')}
-              aria-busy={buffering}
-              onClick={onTogglePlay}
-            >
-              {/* Same canvas size for both glyphs, or the row shifts on toggle. */}
-              {isPlaying ? <MdOutlinePause size={iconSize26} /> : <MdPlayArrow size={iconSize26} />}
-              {buffering && <BufferingRing size={iconSize26 + 8} isEink={isEink} />}
-            </button>
-            <button
-              type='button'
-              className={transportClass}
-              style={transportStyle}
-              aria-label={audioTransport ? _('Forward 30 Seconds') : _('Next Sentence')}
-              onClick={() => onForward(true)}
-            >
-              {audioTransport ? (
-                <RiForward30Line size={iconSize26} />
-              ) : (
-                <MdKeyboardArrowRight size={iconSize26} />
-              )}
-            </button>
-            {/* No stop button on purpose (#5310): five transport glyphs already
+              <button
+                type='button'
+                className={clsx(transportClass, 'relative')}
+                style={transportStyle}
+                aria-label={isPlaying ? _('Pause') : _('Play')}
+                aria-busy={buffering}
+                onClick={onTogglePlay}
+              >
+                {/* Same canvas size for both glyphs, or the row shifts on toggle. */}
+                {isPlaying ? (
+                  <MdOutlinePause size={iconSize26} />
+                ) : (
+                  <MdPlayArrow size={iconSize26} />
+                )}
+                {buffering && <BufferingRing size={iconSize26 + 8} isEink={isEink} />}
+              </button>
+              <button
+                type='button'
+                className={transportClass}
+                style={transportStyle}
+                aria-label={audioTransport ? _('Forward 30 Seconds') : _('Next Sentence')}
+                onClick={() => onForward(true)}
+              >
+                {audioTransport ? (
+                  <RiForward30Line size={iconSize26} />
+                ) : (
+                  <MdKeyboardArrowRight size={iconSize26} />
+                )}
+              </button>
+              {/* No stop button on purpose (#5310): five transport glyphs already
                 crowd a phone, and an accidental hit on a sixth ends the
                 session. Stopping lives on the same toolbar TTS button that
                 started it. */}
-            <button
-              type='button'
-              className={transportClass}
-              style={transportStyle}
-              aria-label={
-                skipInterval
-                  ? _('Forward {{count}} Seconds', { count: skipInterval })
-                  : audioTransport
-                    ? _('Next Chapter')
-                    : stepsByPage
-                      ? _('Next Page')
-                      : _('Next Paragraph')
-              }
-              onClick={() => (skipInterval ? onSeekRelative(skipInterval) : onForward(false))}
-            >
-              {audioTransport ? (
-                <MdSkipNext size={iconSize26} />
-              ) : skipInterval ? (
-                <span className='block max-w-10 truncate font-semibold tabular-nums'>
-                  +{skipInterval}
-                </span>
-              ) : (
-                <MdKeyboardDoubleArrowRight size={iconSize26} />
-              )}
-            </button>
-            <div
-              role='button'
-              tabIndex={0}
-              onClick={onExpand}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') onExpand();
-              }}
-              aria-label={_('Open Read Aloud player')}
-              className='flex min-w-14 shrink cursor-pointer flex-col items-center justify-center gap-0.5'
-            >
-              {/* The settings glyph's 3.5rem box as a floor, sized to the label
+              <button
+                type='button'
+                className={transportClass}
+                style={transportStyle}
+                aria-label={
+                  skipInterval
+                    ? _('Forward {{count}} Seconds', { count: skipInterval })
+                    : audioTransport
+                      ? _('Next Chapter')
+                      : stepsByPage
+                        ? _('Next Page')
+                        : _('Next Paragraph')
+                }
+                onClick={() => (skipInterval ? onSeekRelative(skipInterval) : onForward(false))}
+              >
+                {audioTransport ? (
+                  <MdSkipNext size={iconSize26} />
+                ) : skipInterval ? (
+                  <span className='block max-w-10 truncate font-semibold tabular-nums'>
+                    +{skipInterval}
+                  </span>
+                ) : (
+                  <MdKeyboardDoubleArrowRight size={iconSize26} />
+                )}
+              </button>
+              <div
+                role='button'
+                tabIndex={0}
+                onClick={onExpand}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') onExpand();
+                }}
+                aria-label={_('Open Read Aloud player')}
+                className='flex min-w-14 shrink cursor-pointer flex-col items-center justify-center gap-0.5'
+              >
+                {/* The settings glyph's 3.5rem box as a floor, sized to the label
                   above it. The floor holds every label at the default font, so
                   the mirrored pair keeps the play glyph centered; an Android
                   system font scale grows the text but not rem or px (#7972),
@@ -568,43 +719,44 @@ const TTSMiniPlayer = ({
                   the row even with the transport down to its glyphs: the box
                   gives way to its floor and the label truncates, rather than
                   being cut off at the card's edge. */}
-              {/* The one way into the sheet once Highlight took the settings
+                {/* The one way into the sheet once Highlight took the settings
                   glyph, so it never sits blank: a chevron until there is a
                   time to show (#8498). */}
-              {!compactLabel && onHighlight && (
-                <MdKeyboardArrowUp
-                  className='text-base-content/70 shrink-0'
-                  size={iconSize20}
-                  aria-hidden='true'
-                />
-              )}
-              {compactLabel && (
-                // max-w-full is load-bearing: a nowrap span is a flex item in a
-                // column, and without it the cross size resolves to the text's
-                // width and spills over the transport instead of truncating.
-                <span
-                  className='text-base-content max-w-full truncate text-sm font-medium tabular-nums'
-                  style={timeTextSize(0.875)}
-                >
-                  {compactLabel}
-                </span>
-              )}
-              {timerLabel && (
-                // An armed sleep timer stacks on its own line, w-0 so it never
-                // sizes the box (a "149:59" timer is wider than the floor):
-                // only the time may move the glyphs. justify-center overflows
-                // it evenly both sides; the icon's shrink-0 keeps it from
-                // collapsing into the zero width.
-                <span
-                  className='text-base-content/60 flex w-0 shrink-0 items-center justify-center gap-0.5 text-xs tabular-nums'
-                  style={timeTextSize(0.75)}
-                >
-                  <MdAlarm className='shrink-0' size={iconSize14} aria-hidden='true' />
-                  {timerLabel}
-                </span>
-              )}
+                {!compactLabel && onHighlight && (
+                  <MdKeyboardArrowUp
+                    className='text-base-content/70 shrink-0'
+                    size={iconSize20}
+                    aria-hidden='true'
+                  />
+                )}
+                {compactLabel && (
+                  // max-w-full is load-bearing: a nowrap span is a flex item in a
+                  // column, and without it the cross size resolves to the text's
+                  // width and spills over the transport instead of truncating.
+                  <span
+                    className='text-base-content max-w-full truncate text-sm font-medium tabular-nums'
+                    style={timeTextSize(0.875)}
+                  >
+                    {compactLabel}
+                  </span>
+                )}
+                {timerLabel && (
+                  // An armed sleep timer stacks on its own line, w-0 so it never
+                  // sizes the box (a "149:59" timer is wider than the floor):
+                  // only the time may move the glyphs. justify-center overflows
+                  // it evenly both sides; the icon's shrink-0 keeps it from
+                  // collapsing into the zero width.
+                  <span
+                    className='text-base-content/60 flex w-0 shrink-0 items-center justify-center gap-0.5 text-xs tabular-nums'
+                    style={timeTextSize(0.75)}
+                  >
+                    <MdAlarm className='shrink-0' size={iconSize14} aria-hidden='true' />
+                    {timerLabel}
+                  </span>
+                )}
+              </div>
             </div>
-          </div>
+          </>
         )}
       </div>
     </div>

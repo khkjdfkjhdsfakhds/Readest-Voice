@@ -8,7 +8,11 @@ import { useTranslation } from '@/hooks/useTranslation';
 import { useTTSControl } from '@/app/reader/hooks/useTTSControl';
 import { useTTSDownloads } from '@/app/reader/hooks/useTTSDownloads';
 import { Insets } from '@/types/misc';
-import type { TTSPlaybackError } from '@/services/tts/localVoicePrivacy';
+import {
+  subscribeCustomTTSVoicesRefreshed,
+  type TTSPlaybackError,
+} from '@/services/tts/localVoicePrivacy';
+import type { TTSVoicesGroup } from '@/services/tts/types';
 import { eventDispatcher } from '@/utils/event';
 import TTSMiniPlayer from './TTSMiniPlayer';
 import TTSPlayerSheet from './TTSPlayerSheet';
@@ -52,13 +56,20 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
 
   const [showPlayerSheet, setShowPlayerSheet] = useState(false);
   const [sheetInitialView, setSheetInitialView] = useState<'main' | 'voice'>('main');
+  const [voiceGroups, setVoiceGroups] = useState<TTSVoicesGroup[]>([]);
+  const [catalogSyncTick, setCatalogSyncTick] = useState(0);
   const [miniPlayerHovered, setMiniPlayerHovered] = useState(false);
   const [shouldMountBackButton, setShouldMountBackButton] = useState(false);
   const [isBackButtonVisible, setIsBackButtonVisible] = useState(false);
 
+  const handleCloseSheet = () => {
+    setShowPlayerSheet(false);
+    setSheetInitialView('main');
+  };
+
   const tts = useTTSControl({
     bookKey,
-    onRequestHidePanel: () => setShowPlayerSheet(false),
+    onRequestHidePanel: handleCloseSheet,
   });
 
   const downloads = useTTSDownloads(
@@ -106,6 +117,39 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   useEffect(() => {
     if (!miniPlayerMounted) setMiniPlayerHovered(false);
   }, [miniPlayerMounted]);
+
+  useEffect(() => {
+    if (!tts.showIndicator) return;
+    return subscribeCustomTTSVoicesRefreshed(() => {
+      setCatalogSyncTick((tick) => tick + 1);
+    });
+  }, [tts.showIndicator]);
+
+  useEffect(() => {
+    if (!tts.showIndicator || !tts.ttsClientsInited) {
+      setVoiceGroups([]);
+      return;
+    }
+    let cancelled = false;
+    Promise.resolve(tts.handleGetVoices?.(tts.ttsLang))
+      .then((groups) => {
+        if (!cancelled && Array.isArray(groups)) {
+          setVoiceGroups(groups);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tts.showIndicator, tts.ttsClientsInited, tts.ttsLang, catalogSyncTick]);
+
+  const handleRefreshVoices = async (lang: string): Promise<TTSVoicesGroup[]> => {
+    if (typeof tts.handleRefreshVoices !== 'function') return [];
+    const groups = await tts.handleRefreshVoices(lang);
+    if (Array.isArray(groups)) setVoiceGroups(groups);
+    return groups;
+  };
 
   // Paragraph Mode covers the page and follows the voice by itself, with its own
   // pill in this one's place. The page behind it can fall behind.
@@ -225,6 +269,11 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           onSeekRelative={tts.handleSeekRelative}
           onStop={handleStop}
           onExpand={handleExpand}
+          onOpenVoices={handleOpenVoices}
+          selectedVoice={tts.selectedVoice ?? (tts.voiceId || null)}
+          pendingVoice={tts.pendingVoice ?? null}
+          audibleVoice={tts.audibleVoice ?? null}
+          voiceGroups={voiceGroups}
           onHighlight={handleHighlight}
           onGetPlaybackInfo={tts.handleGetPlaybackInfo}
           onPointerHoverChange={setMiniPlayerHovered}
@@ -244,7 +293,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           timeoutOption={tts.timeoutOption}
           timeoutTimestamp={tts.timeoutTimestamp}
           chapterRemainingSec={tts.chapterRemainingSec}
-          onClose={() => setShowPlayerSheet(false)}
+          onClose={handleCloseSheet}
           onTogglePlay={tts.handleTogglePlay}
           onBackward={tts.handleBackward}
           onForward={tts.handleForward}
@@ -254,7 +303,9 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           onGetLyricLoopRange={tts.handleGetLyricLoopRange}
           onSetRate={tts.handleSetRate}
           onGetVoices={tts.handleGetVoices}
-          onRefreshVoices={tts.handleRefreshVoices}
+          onRefreshVoices={
+            typeof tts.handleRefreshVoices === 'function' ? handleRefreshVoices : undefined
+          }
           onSetVoice={tts.handleSetVoice}
           onGetVoiceId={tts.handleGetVoiceId}
           voiceId={tts.voiceId}

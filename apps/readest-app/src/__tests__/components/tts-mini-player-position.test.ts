@@ -1,10 +1,12 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   TTS_MINI_PLAYER_HEIGHT,
+  TTS_MINI_PLAYER_VOICE_BAR_HEIGHT,
   getTTSMiniPlayerBottomOffset,
   getTTSMiniPlayerClearance,
+  getTTSMiniPlayerHeight,
 } from '@/app/reader/utils/ttsMiniPlayerPosition';
 import { DEFAULT_BOOK_LAYOUT, DEFAULT_VIEW_CONFIG } from '@/services/constants';
 import type { ViewSettings } from '@/types/book';
@@ -158,5 +160,53 @@ describe('getTTSMiniPlayerClearance', () => {
     expect(
       getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal', showFooter: false }), 0),
     ).toBe(16 + TTS_MINI_PLAYER_HEIGHT);
+  });
+});
+
+describe('Voice build two-tier minimal height and clearance', () => {
+  const prevVoiceFlag = process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
+
+  afterEach(() => {
+    if (prevVoiceFlag === undefined) {
+      delete process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
+    } else {
+      process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = prevVoiceFlag;
+    }
+  });
+
+  it('keeps upstream 56px height in standard builds and adds the 32px voice bar in Voice builds', () => {
+    delete process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
+    expect(TTS_MINI_PLAYER_HEIGHT).toBe(56);
+    expect(TTS_MINI_PLAYER_VOICE_BAR_HEIGHT).toBe(32);
+    expect(getTTSMiniPlayerHeight(settings({ ttsPlayerStyle: 'minimal' }))).toBe(56);
+    expect(getTTSMiniPlayerHeight(settings({ ttsPlayerStyle: 'full' }))).toBe(56);
+
+    process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
+    expect(getTTSMiniPlayerHeight(settings({ ttsPlayerStyle: 'minimal' }))).toBe(88);
+    expect(getTTSMiniPlayerHeight(settings({ ttsPlayerStyle: 'full' }))).toBe(56);
+  });
+
+  it('reserves extra bottom text clearance for the taller two-tier minimal player in Voice builds', () => {
+    process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
+    expect(getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal' }), 12)).toBe(
+      DEFAULT_BOOK_LAYOUT.marginBottomPx + 88 + 12,
+    );
+    expect(
+      getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal', showFooter: false }), 0),
+    ).toBe(16 + 88);
+    // Full player still auto-hides with the toolbar and reserves no permanent band.
+    expect(getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'full' }), 12)).toBe(0);
+  });
+
+  it('respects explicit voiceBar override option independent of env flag', () => {
+    delete process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
+    expect(
+      getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal' }), 0, { voiceBar: true }),
+    ).toBe(DEFAULT_BOOK_LAYOUT.marginBottomPx + 88);
+
+    process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
+    expect(
+      getTTSMiniPlayerClearance(settings({ ttsPlayerStyle: 'minimal' }), 0, { voiceBar: false }),
+    ).toBe(DEFAULT_BOOK_LAYOUT.marginBottomPx + 56);
   });
 });
