@@ -21,7 +21,7 @@ import { useTouchInterceptor } from '../hooks/useTouchInterceptor';
 import { isTurnTaken } from '../utils/readerTurn';
 import {
   getTTSMiniPlayerBottomOffset,
-  TTS_MINI_PLAYER_HEIGHT,
+  getTTSMiniPlayerHeight,
 } from '../utils/ttsMiniPlayerPosition';
 import { createWheelGestureDetector, getEventTime } from '../utils/wheelGesture';
 
@@ -220,7 +220,7 @@ export default function NextBookCard({
     usesMobileBar: true,
   });
   const bottomOffset = viewState?.ttsEnabled
-    ? barTop + TTS_MINI_PLAYER_HEIGHT + 8
+    ? barTop + getTTSMiniPlayerHeight(settings) + 8
     : isToolbarShown
       ? barTop
       : 16;

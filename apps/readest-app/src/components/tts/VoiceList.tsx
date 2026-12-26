@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { MdCheck, MdFavorite, MdFavoriteBorder, MdPlayArrow, MdStop } from 'react-icons/md';
 import { PiSpinner } from 'react-icons/pi';
 import { BoxedList, SettingLabel } from '@/components/settings/primitives';
@@ -42,6 +42,9 @@ interface VoiceListProps {
   // Only the voices whose name or language contains it, in any case; the
   // gender tab narrows them further.
   query?: string;
+  // When true, restricts the list strictly to favorited voices (without
+  // repeating them in an extra top Favorites section).
+  favoritesOnly?: boolean;
 }
 
 // Every group names its engine, though the type leaves it optional.
@@ -64,23 +67,39 @@ const VoiceList: React.FC<VoiceListProps> = ({
   onUpgrade,
   preview,
   query = '',
+  favoritesOnly = false,
 }) => {
   const _ = useTranslation();
   const [gender, setGender] = useState<GenderFilter>('all');
   const [favorites, setFavorites] = useState(() => TTSUtils.getFavoriteVoices());
   // The Favorites list keeps the voices it opened with: a row coming or going
   // above the heart being tapped would move the rows under the finger. Hearts
-  // still show each change at once, and the list catches up on the next open.
-  const [listed] = useState(favorites);
+  // still show each change at once, and the list catches up on the next open
+  // (or when switching into the dedicated Favorites filter tab).
+  const [listed, setListed] = useState(favorites);
+  useEffect(() => {
+    if (!favoritesOnly) return;
+    const latest = TTSUtils.getFavoriteVoices();
+    setFavorites(latest);
+    setListed(latest);
+  }, [favoritesOnly]);
   // A name a user's own service gave is shown as is; built-in names are UI strings.
   const nameOf = (item: TTSVoice | TTSVoicesGroup) => (item.literalName ? item.name : _(item.name));
-  const hasGenders = groups.some((group) => group.voices.some((voice) => voice.gender));
+  const candidateGroups = favoritesOnly
+    ? groups
+        .map((group) => ({
+          ...group,
+          voices: group.voices.filter((voice) => listed.includes(favoriteKeyOf(group, voice))),
+        }))
+        .filter((group) => group.voices.length > 0)
+    : groups;
+  const hasGenders = candidateGroups.some((group) => group.voices.some((voice) => voice.gender));
   // The retained tab only applies while the shown voices actually include one
   // of that gender: groups without gender metadata, or an engine that only
   // has male voices, must not hide behind a Female tab left over from another
   // engine. Fall back to "all" for matching and the selected-tab state; the
   // choice itself is kept and comes back once such voices are shown again.
-  const hasSelectedGender = groups.some((group) =>
+  const hasSelectedGender = candidateGroups.some((group) =>
     group.voices.some((voice) => voice.gender === gender),
   );
   const effectiveGender = gender === 'all' || hasSelectedGender ? gender : 'all';
@@ -89,16 +108,19 @@ const VoiceList: React.FC<VoiceListProps> = ({
     (effectiveGender === 'all' || voice.gender === effectiveGender) &&
     (!needle ||
       `${nameOf(voice)} ${getVoiceLanguageName(voice.lang)}`.toLowerCase().includes(needle));
-  const shown = groups
+  const shown = candidateGroups
     .map((group) => ({ group, voices: group.voices.filter(matches) }))
     .filter(({ voices }) => voices.length > 0);
   // With one engine picked, the groups are that engine's alone, and so are
-  // its favorites.
-  const favoriteRows = shown.flatMap(({ group, voices }) =>
-    voices
-      .filter((voice) => listed.includes(favoriteKeyOf(group, voice)))
-      .map((voice) => ({ group, voice })),
-  );
+  // its favorites. In dedicated Favorites-tab mode every shown row is already
+  // a favorite, so omit the duplicate top Favorites box.
+  const favoriteRows = favoritesOnly
+    ? []
+    : shown.flatMap(({ group, voices }) =>
+        voices
+          .filter((voice) => listed.includes(favoriteKeyOf(group, voice)))
+          .map((voice) => ({ group, voice })),
+      );
   const narration = shown.filter(({ voices }) => voices.some(isNarration));
   const engines = shown.filter(({ voices }) => !voices.some(isNarration));
 
@@ -260,9 +282,11 @@ const VoiceList: React.FC<VoiceListProps> = ({
       )}
       {shown.length === 0 && (
         <p className='text-base-content/70 px-4 py-6 text-center'>
-          {effectiveGender === 'all' && !needle
-            ? _('No voices available')
-            : _('No voices match this filter')}
+          {favoritesOnly && candidateGroups.length === 0
+            ? _('No favorite voices')
+            : effectiveGender === 'all' && !needle
+              ? _('No voices available')
+              : _('No voices match this filter')}
         </p>
       )}
       {narration.map(renderGroup)}

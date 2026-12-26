@@ -69,6 +69,12 @@ import {
 } from '@/components/settings/primitives';
 import SubPageHeader from '@/components/settings/SubPageHeader';
 import VoiceList, { getVoiceLanguageName } from '@/components/tts/VoiceList';
+import VoiceServiceTabs, {
+  FAVORITES_SECTION_KEY,
+  resolveActiveVoiceSection,
+  voiceGroupSectionKey,
+} from '@/components/tts/VoiceServiceTabs';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { TTSUtils } from '@/services/tts/TTSUtils';
 import { getBookLanguages } from '@/utils/book';
 import { isSameLang, speechLangCode } from '@/utils/lang';
@@ -94,11 +100,6 @@ import {
 import type { UseTTSDownloadsResult } from '@/app/reader/hooks/useTTSDownloads';
 
 type SheetView = 'main' | 'speed' | 'voice' | 'timer' | 'chapters' | 'roles' | 'role';
-
-// One section of the voice list: an engine, or one custom service / system
-// engine within it (those share an engine id). Mirrors the Settings voice
-// library so this picker narrows the very same groups that one does.
-const sectionKey = (group: TTSVoicesGroup) => `${group.engine}/${group.id}`;
 
 // Exported so the audiobook player route (src/app/player/components/PlayerView.tsx)
 // can reuse the same sleep-timer preset list instead of duplicating it.
@@ -179,6 +180,8 @@ type TTSPlayerSheetProps = {
   onGetActiveIndex: () => number;
   onGetLyricPage: (index: number) => Promise<PageInfo | null>;
   onPlayFromLyric: (index: number) => Promise<void>;
+  // Explicit override for per-service + Favorites filter tabs (defaults to isVoiceAppLocal()).
+  showServiceTabs?: boolean;
   downloads: UseTTSDownloadsResult;
   activeSectionIndex: number | null;
   speakerSearch?: SpeakerSearch;
@@ -234,6 +237,7 @@ const TTSPlayerSheet = ({
   onGetActiveIndex,
   onGetLyricPage,
   onPlayFromLyric,
+  showServiceTabs,
   downloads,
   activeSectionIndex,
   speakerSearch,
@@ -418,6 +422,8 @@ const TTSPlayerSheet = ({
     setRate(getViewSettings(bookKey)?.ttsRate ?? 1.0);
     setSelectedVoice(onGetVoiceId());
     setVoiceLanguage('');
+    setVoiceSection('');
+    setVoiceQuery('');
     setRoleId(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, initialView]);
@@ -484,17 +490,18 @@ const TTSPlayerSheet = ({
   // The engine picker narrows the list to one section; the text filter (and
   // VoiceList's gender tabs) narrow it further. Same model as the Settings
   // voice library, so the two pages behave identically.
+  const useServiceTabs = showServiceTabs ?? isVoiceAppLocal();
   const offeredGroups = roleId && !hasRoleVoices ? [] : voiceGroups;
-  const activeSection = offeredGroups.some((group) => sectionKey(group) === voiceSection)
-    ? voiceSection
-    : '';
-  const shownGroups = activeSection
-    ? offeredGroups.filter((group) => sectionKey(group) === activeSection)
-    : offeredGroups;
+  const activeSection = resolveActiveVoiceSection(voiceSection, offeredGroups);
+  const isFavoritesSection = activeSection === FAVORITES_SECTION_KEY;
+  const shownGroups =
+    activeSection && !isFavoritesSection
+      ? offeredGroups.filter((group) => voiceGroupSectionKey(group) === activeSection)
+      : offeredGroups;
   const sections = [
     { value: '', label: _('All') },
     ...offeredGroups.map((group) => ({
-      value: sectionKey(group),
+      value: voiceGroupSectionKey(group),
       label: group.literalName ? group.name : _(group.name),
     })),
   ];
@@ -506,9 +513,13 @@ const TTSPlayerSheet = ({
     setVoiceLanguage(event.target.value === ttsLang ? '' : event.target.value);
   };
 
-  const handleSectionChange = (event: ChangeEvent<HTMLSelectElement>) => {
+  const handleSelectSection = (section: string) => {
     voicePreview.stop();
-    setVoiceSection(event.target.value);
+    setVoiceSection(section);
+  };
+
+  const handleSectionChange = (event: ChangeEvent<HTMLSelectElement>) => {
+    handleSelectSection(event.target.value);
   };
 
   const handleSelectRate = (value: number) => {
@@ -599,6 +610,8 @@ const TTSPlayerSheet = ({
     } else if (view === 'roles') {
       setRoleId(null);
       setView('voice');
+    } else if (view === 'voice' && !role && initialView === 'voice') {
+      onClose();
     } else {
       setView(role ? 'role' : 'main');
     }
@@ -626,7 +639,11 @@ const TTSPlayerSheet = ({
       vs.ttsUseNarration = voice === MEDIA_OVERLAY_VOICE_ID;
     }
     setViewSettings(bookKey, vs);
-    setView('main');
+    if (initialView === 'voice') {
+      onClose();
+    } else {
+      setView('main');
+    }
   };
 
   const handleSelectTimeout = (value: number) => {
@@ -775,6 +792,16 @@ const TTSPlayerSheet = ({
               {role ? roleName : viewTitle}
             </span>
           </div>
+          {view === 'voice' && initialView === 'voice' && !role && (
+            <button
+              type='button'
+              aria-label={_('Close')}
+              onClick={onClose}
+              className='bg-base-300/65 eink:bg-transparent btn btn-ghost btn-circle z-10 ms-auto me-2 hidden h-6 min-h-6 w-6 focus:outline-hidden sm:flex'
+            >
+              <MdClose size={16} />
+            </button>
+          )}
         </div>
       </>
     );
@@ -1199,40 +1226,51 @@ const TTSPlayerSheet = ({
               />
             </BoxedList>
           )}
-          <BoxedList>
-            {role && (
-              <button
-                type='button'
-                aria-pressed={!role.voices[roleLang]}
-                onClick={() => handleSelectRoleVoice()}
-                className='focus-visible:ring-base-content/15 flex min-h-14 w-full items-center justify-between gap-3 pe-4 text-start focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset'
-              >
-                <SettingLabel>{_('Default')}</SettingLabel>
-                {!role.voices[roleLang] && <MdCheck className='h-5 w-5 shrink-0' />}
-              </button>
-            )}
-            {voiceLanguages.length > 0 && (
-              <SettingsRow label={_('Language')}>
-                <SettingsSelect
-                  value={voiceLanguage || ttsLang}
-                  onChange={handleLanguageChange}
-                  ariaLabel={_('Language')}
-                  options={voiceLanguages.map((lang) => ({
-                    value: lang,
-                    label: getVoiceLanguageName(lang),
-                  }))}
-                />
-              </SettingsRow>
-            )}
-            <SettingsRow label={_('Voice Engine')}>
-              <SettingsSelect
-                value={activeSection}
-                onChange={handleSectionChange}
-                ariaLabel={_('Voice Engine')}
-                options={sections}
-              />
-            </SettingsRow>
-          </BoxedList>
+          {(role || voiceLanguages.length > 0 || !useServiceTabs) && (
+            <BoxedList>
+              {role && (
+                <button
+                  type='button'
+                  aria-pressed={!role.voices[roleLang]}
+                  onClick={() => handleSelectRoleVoice()}
+                  className='focus-visible:ring-base-content/15 flex min-h-14 w-full items-center justify-between gap-3 pe-4 text-start focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset'
+                >
+                  <SettingLabel>{_('Default')}</SettingLabel>
+                  {!role.voices[roleLang] && <MdCheck className='h-5 w-5 shrink-0' />}
+                </button>
+              )}
+              {voiceLanguages.length > 0 && (
+                <SettingsRow label={_('Language')}>
+                  <SettingsSelect
+                    value={voiceLanguage || ttsLang}
+                    onChange={handleLanguageChange}
+                    ariaLabel={_('Language')}
+                    options={voiceLanguages.map((lang) => ({
+                      value: lang,
+                      label: getVoiceLanguageName(lang),
+                    }))}
+                  />
+                </SettingsRow>
+              )}
+              {!useServiceTabs && (
+                <SettingsRow label={_('Voice Engine')}>
+                  <SettingsSelect
+                    value={activeSection}
+                    onChange={handleSectionChange}
+                    ariaLabel={_('Voice Engine')}
+                    options={sections}
+                  />
+                </SettingsRow>
+              )}
+            </BoxedList>
+          )}
+          {useServiceTabs && (
+            <VoiceServiceTabs
+              groups={offeredGroups}
+              activeSection={activeSection}
+              onSelectSection={handleSelectSection}
+            />
+          )}
           <div className='eink-bordered bg-base-100 focus-within:ring-base-content/15 eink:focus-within:ring-base-content flex h-9 w-full items-center rounded-lg focus-within:ring-2'>
             <MdSearch className='text-base-content/50 ms-3 h-4 w-4 shrink-0' />
             <input
@@ -1284,6 +1322,7 @@ const TTSPlayerSheet = ({
           <VoiceList
             groups={shownGroups}
             query={voiceQuery}
+            favoritesOnly={isFavoritesSection}
             selected={
               role
                 ? { voiceId: role.voices[roleLang] ?? '' }

@@ -15,7 +15,13 @@ import { TTSUtils } from '@/services/tts/TTSUtils';
 import type { VoiceLibrary } from '@/services/tts/voiceLibrary';
 import { getPagePreviewText } from '@/services/tts/voicePreviewText';
 import { navigateToLogin, navigateToProfile } from '@/utils/nav';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import VoiceList, { getVoiceLanguageName } from '@/components/tts/VoiceList';
+import VoiceServiceTabs, {
+  FAVORITES_SECTION_KEY,
+  resolveActiveVoiceSection,
+  voiceGroupSectionKey,
+} from '@/components/tts/VoiceServiceTabs';
 import { BoxedList, SettingsRow, SettingsSelect } from './primitives';
 import SubPageHeader from './SubPageHeader';
 
@@ -35,10 +41,6 @@ interface TTSVoicesPageProps {
   // voice, or a Readest Voice preview signed out), with the engine on show.
   onLeave: (section: string) => void;
 }
-
-// One section of the list: an engine, or one custom service or system engine
-// within it (those share an engine id).
-const sectionKey = (group: TTSVoicesGroup) => `${group.engine}/${group.id}`;
 
 // Voices for one language, each previewable, one of them chosen as the voice
 // that language is read with. The engine picker narrows the list to one
@@ -95,15 +97,17 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
   };
 
   // The section picked while this language has it, else every engine.
-  const activeSection = groups?.some((group) => sectionKey(group) === section) ? section : '';
+  const useServiceTabs = isVoiceAppLocal();
+  const activeSection = resolveActiveVoiceSection(section, groups);
+  const isFavoritesSection = activeSection === FAVORITES_SECTION_KEY;
   const shownGroups =
-    groups && activeSection
-      ? groups.filter((group) => sectionKey(group) === activeSection)
+    groups && activeSection && !isFavoritesSection
+      ? groups.filter((group) => voiceGroupSectionKey(group) === activeSection)
       : groups;
   const sections = [
     { value: '', label: _('All') },
     ...(groups ?? []).map((group) => ({
-      value: sectionKey(group),
+      value: voiceGroupSectionKey(group),
       label: group.literalName ? group.name : _(group.name),
     })),
   ];
@@ -159,9 +163,13 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
     setDefaultVoice(TTSUtils.getDefaultVoice(event.target.value));
   };
 
-  const handleSectionChange = (event: React.ChangeEvent<HTMLSelectElement>) => {
+  const handleSelectSection = (next: string) => {
     preview.stop();
-    setSection(event.target.value);
+    setSection(next);
+  };
+
+  const handleSectionChange = (event: React.ChangeEvent<HTMLSelectElement>) => {
+    handleSelectSection(event.target.value);
   };
 
   return (
@@ -177,14 +185,16 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
         onBack={onBack}
       />
       <BoxedList>
-        <SettingsRow label={_('Voice Engine')}>
-          <SettingsSelect
-            value={activeSection}
-            onChange={handleSectionChange}
-            ariaLabel={_('Voice Engine')}
-            options={sections}
-          />
-        </SettingsRow>
+        {!useServiceTabs && (
+          <SettingsRow label={_('Voice Engine')}>
+            <SettingsSelect
+              value={activeSection}
+              onChange={handleSectionChange}
+              ariaLabel={_('Voice Engine')}
+              options={sections}
+            />
+          </SettingsRow>
+        )}
         <SettingsRow label={_('Language')}>
           {bookKey ? (
             <span className='text-base-content/70 truncate'>{getVoiceLanguageName(lang)}</span>
@@ -199,6 +209,13 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
         </SettingsRow>
       </BoxedList>
       <div className='flex flex-col gap-4'>
+        {useServiceTabs && groups && (
+          <VoiceServiceTabs
+            groups={groups}
+            activeSection={activeSection}
+            onSelectSection={handleSelectSection}
+          />
+        )}
         <div className='eink-bordered bg-base-100 focus-within:ring-base-content/15 eink:focus-within:ring-base-content flex h-9 w-full items-center rounded-lg focus-within:ring-2'>
           <MdSearch className='text-base-content/50 ms-3 h-4 w-4 shrink-0' />
           <input
@@ -244,6 +261,7 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
             key={activeSection}
             groups={shownGroups}
             query={query}
+            favoritesOnly={isFavoritesSection}
             selected={defaultVoice}
             onSelect={handleSelect}
             onUpgrade={handleUpgrade}

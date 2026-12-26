@@ -1,15 +1,30 @@
 import type { ViewSettings } from '@/types/book';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { footerAtBottom } from './footerBand';
 
-// Card height of the TTS mini player (h-14). See getTTSMiniPlayerClearance for
-// when the reader text reserves a band of this height.
+// Card height of the standard single-row TTS mini player (h-14). See
+// getTTSMiniPlayerClearance for when the reader text reserves a band.
 export const TTS_MINI_PLAYER_HEIGHT = 56;
+
+// Slim top voice-pill bar (h-8) stacked above the 56px transport row in Voice
+// builds' two-tier minimal mini player.
+export const TTS_MINI_PLAYER_VOICE_BAR_HEIGHT = 32;
 
 // 64px mobile nav bar / 52px desktop footer bar, plus an 8px gap.
 const ABOVE_MOBILE_BAR = 72;
 const ABOVE_DESKTOP_BAR = 60;
 const PANEL_GAP = 8;
 const BASE_OFFSET = 16;
+
+export const getTTSMiniPlayerHeight = (
+  viewSettings?: Pick<ViewSettings, 'ttsPlayerStyle'>,
+  { voiceBar = isVoiceAppLocal() }: { voiceBar?: boolean } = {},
+): number => {
+  if (viewSettings?.ttsPlayerStyle === 'minimal' && voiceBar) {
+    return TTS_MINI_PLAYER_HEIGHT + TTS_MINI_PLAYER_VOICE_BAR_HEIGHT;
+  }
+  return TTS_MINI_PLAYER_HEIGHT;
+};
 
 /**
  * Bottom offset (px) of the TTS mini player, excluding the safe-area inset
@@ -62,7 +77,12 @@ export const getTTSMiniPlayerBottomOffset = (
 export const getTTSMiniPlayerClearance = (
   viewSettings: ViewSettings,
   safeAreaBottom: number,
+  options?: { voiceBar?: boolean },
 ): number => {
   if (viewSettings.ttsPlayerStyle !== 'minimal') return 0;
-  return getTTSMiniPlayerBottomOffset(viewSettings) + TTS_MINI_PLAYER_HEIGHT + safeAreaBottom;
+  return (
+    getTTSMiniPlayerBottomOffset(viewSettings) +
+    getTTSMiniPlayerHeight(viewSettings, options) +
+    safeAreaBottom
+  );
 };
