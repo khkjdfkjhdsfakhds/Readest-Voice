@@ -58,6 +58,7 @@ import {
 import { galleryFileName } from '@/utils/image';
 import { copyFiles } from '@/utils/files';
 import { detectViewTransitionGroup, detectViewTransitionsAPI } from '@/utils/viewTransition';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { useLibraryStore } from '@/store/libraryStore';
 
 import { BaseAppService } from './appService';
@@ -660,6 +661,7 @@ export class NativeAppService extends BaseAppService {
   override hasUpdater =
     OS_TYPE !== 'ios' &&
     !process.env['NEXT_PUBLIC_DISABLE_UPDATER'] &&
+    !isVoiceAppLocal() &&
     !window.__READEST_UPDATER_DISABLED;
   // orientation lock is not supported on iPad
   override hasOrientationLock =

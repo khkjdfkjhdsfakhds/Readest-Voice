@@ -8,6 +8,7 @@ import {
   FREE_PLAN_DEVICE_LIMIT,
 } from '@/services/constants';
 import { isWebAppPlatform } from '@/services/environment';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { getDailyUsage } from '@/services/translators/dailyUsage';
 import { getRuntimeConfig } from '@/services/runtimeConfig';
 
@@ -222,10 +223,11 @@ export const isCustomTranslatorAllowed = (token: string | null | undefined): boo
 
 /**
  * Custom TTS services (the user's own OpenAI-compatible speech endpoint) are
- * premium on the same terms as custom translators: requests go straight from
- * the device, so this is a client-side gate.
+ * premium on the same terms as custom translators in standard builds, and
+ * unlocked directly in Readest Voice local builds ({@link isVoiceAppLocal}).
  */
-export const isCustomTTSAllowed = isCustomTranslatorAllowed;
+export const isCustomTTSAllowed = (token: string | null | undefined): boolean =>
+  isVoiceAppLocal() || isCustomTranslatorAllowed(token);
 
 export const STORAGE_QUOTA_GRACE_BYTES = 10 * 1024 * 1024; // 10 MB grace
 
