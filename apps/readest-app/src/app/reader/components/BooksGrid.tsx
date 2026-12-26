@@ -364,6 +364,7 @@ const BookCellInner: React.FC<BookCellProps> = ({
             contentInsets={contentInsets}
             gridInsets={gridInsets}
             columnGap={columnGap}
+            columnCount={columnCount}
             cornerRadii={topCornerRadii}
             hidden={pageOverflowing}
           />

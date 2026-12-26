@@ -1340,7 +1340,7 @@ export interface ThemeCode {
 
 export const getThemeCode = () => {
   let themeMode = 'auto';
-  let themeColor = 'default';
+  let themeColor = getDefaultThemeColor();
   let systemIsDarkMode = false;
   let ambientIsDarkMode = false;
   let customThemes: CustomTheme[] = [];
