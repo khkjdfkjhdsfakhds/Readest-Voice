@@ -7,6 +7,7 @@ import {
   getTTSMiniPlayerBottomOffset,
   getTTSMiniPlayerClearance,
   getTTSMiniPlayerHeight,
+  getTTSPageReservationClearance,
 } from '@/app/reader/utils/ttsMiniPlayerPosition';
 import { DEFAULT_BOOK_LAYOUT, DEFAULT_VIEW_CONFIG } from '@/services/constants';
 import type { ViewSettings } from '@/types/book';
@@ -227,5 +228,47 @@ describe('Voice build two-tier minimal height and clearance', () => {
         paragraphBarOffset: 80,
       }),
     ).toBe(88 + 56 + 12);
+  });
+});
+
+describe('getTTSPageReservationClearance', () => {
+  const prevVoiceFlag = process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
+
+  afterEach(() => {
+    if (prevVoiceFlag === undefined) {
+      delete process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
+    } else {
+      process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = prevVoiceFlag;
+    }
+  });
+
+  it('returns 0 in Voice builds even for minimal player while overlay clearance stays non-zero', () => {
+    process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
+    const vs = settings({ ttsPlayerStyle: 'minimal' });
+    expect(getTTSPageReservationClearance(vs, 12)).toBe(0);
+    expect(getTTSPageReservationClearance(vs, 12, { voiceBar: true, paragraphBarOffset: 80 })).toBe(
+      0,
+    );
+    expect(getTTSMiniPlayerClearance(vs, 12)).toBe(DEFAULT_BOOK_LAYOUT.marginBottomPx + 88 + 12);
+  });
+
+  it('delegates to getTTSMiniPlayerClearance in standard non-Voice builds', () => {
+    delete process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
+    const vs = settings({ ttsPlayerStyle: 'minimal' });
+    expect(getTTSPageReservationClearance(vs, 12)).toBe(
+      DEFAULT_BOOK_LAYOUT.marginBottomPx + TTS_MINI_PLAYER_HEIGHT + 12,
+    );
+    expect(getTTSPageReservationClearance(settings({ ttsPlayerStyle: 'full' }), 12)).toBe(0);
+  });
+
+  it('respects explicit overlayOnly override independent of env flag', () => {
+    delete process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
+    const vs = settings({ ttsPlayerStyle: 'minimal' });
+    expect(getTTSPageReservationClearance(vs, 12, { overlayOnly: true })).toBe(0);
+
+    process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
+    expect(getTTSPageReservationClearance(vs, 12, { overlayOnly: false })).toBe(
+      DEFAULT_BOOK_LAYOUT.marginBottomPx + 88 + 12,
+    );
   });
 });

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { bookDataStoreHooks } from '@/__tests__/helpers/book-data-store-mock';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { TTSVoicesGroup } from '@/services/tts/types';
 
 vi.mock('@/hooks/useTranslation', () => ({
@@ -135,11 +135,16 @@ const makeProps = (overrides: Record<string, unknown> = {}) => ({
 
 describe('TTSMiniPlayer one-click voice switcher pill', () => {
   const prevInnerWidth = window.innerWidth;
+  let resizeCallback: ResizeObserverCallback | undefined;
 
   beforeEach(() => {
+    resizeCallback = undefined;
     vi.stubGlobal(
       'ResizeObserver',
       class {
+        constructor(callback: ResizeObserverCallback) {
+          resizeCallback = callback;
+        }
         observe = vi.fn();
         disconnect = vi.fn();
       },
@@ -421,5 +426,65 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
     viewSettingsOverride = { ttsPlayerStyle: 'full' };
     rerender(<TTSMiniPlayer {...makeProps({ audioTransport: true })} />);
     expect(screen.queryByTestId('tts-mini-voice-pill')).toBeNull();
+  });
+
+  test('Voice build uses frosted-glass styling and sm:max-w-[400px] while standard build preserves upstream card styling', () => {
+    const { rerender } = render(<TTSMiniPlayer {...makeProps()} />);
+    let status = screen.getByRole('status');
+    let card = status.firstElementChild as HTMLElement;
+    expect(status.className).toContain('sm:max-w-md');
+    expect(card.className).toContain('not-eink:bg-base-300');
+
+    window.__READEST_VOICE_APP_LOCAL = true;
+    rerender(<TTSMiniPlayer {...makeProps()} />);
+    status = screen.getByRole('status');
+    card = status.firstElementChild as HTMLElement;
+    expect(status.className).toContain('sm:max-w-[400px]');
+    expect(status.className).not.toContain('sm:max-w-md');
+    expect(card.className).toContain('not-eink:bg-base-100/95');
+    expect(card.className).toContain('not-eink:backdrop-blur-md');
+    expect(card.className).toContain('shadow-xl');
+  });
+
+  test('Voice build stacks dynamically above taller 2-row dock and hides cleanly while a dock popover is open', () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    readerState.hoveredBookKey = 'b1';
+    readerState.bottomBarTab = '';
+
+    const cell = document.createElement('div');
+    cell.id = 'gridcell-b1';
+    const footer = document.createElement('div');
+    footer.className = 'footer-bar';
+    cell.appendChild(footer);
+    document.body.appendChild(cell);
+
+    let dockHeight = 112;
+    cell.getBoundingClientRect = () => ({ bottom: 800, top: 0, height: 800 }) as DOMRect;
+    footer.getBoundingClientRect = () =>
+      ({ top: 800 - dockHeight, bottom: 800, height: dockHeight }) as DOMRect;
+
+    try {
+      const { rerender } = render(<TTSMiniPlayer {...makeProps({ visible: true })} />);
+      let status = screen.getByRole('status');
+      // 112px tall Voice dock + 8px gap = 120px bottom offset, and remains visible.
+      expect(status.style.bottom).toBe('120px');
+      expect(status.className).toContain('opacity-100');
+      expect(status.className).toContain('pointer-events-auto');
+
+      // Dock height change observed via ResizeObserver updates offset dynamically.
+      dockHeight = 128;
+      act(() => resizeCallback?.([], {} as ResizeObserver));
+      expect(screen.getByRole('status').style.bottom).toBe('136px');
+
+      // Opening a dock popover hides mini player cleanly so they never collide.
+      readerState.bottomBarTab = 'font';
+      rerender(<TTSMiniPlayer {...makeProps({ visible: true })} />);
+      status = screen.getByRole('status');
+      expect(status.className).toContain('opacity-0');
+      expect(status.className).toContain('pointer-events-none');
+      expect(status.className).not.toContain('opacity-100');
+    } finally {
+      cell.remove();
+    }
   });
 });

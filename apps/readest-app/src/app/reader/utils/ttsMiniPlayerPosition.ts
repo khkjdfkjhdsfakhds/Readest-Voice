@@ -89,3 +89,24 @@ export const getTTSMiniPlayerClearance = (
     safeAreaBottom
   );
 };
+
+/**
+ * Page-layout clearance (px) reserved in FoliateViewer.applyMarginAndGap().
+ * In Readest Voice builds, TTS UI runs strictly as a zero-reflow overlay so
+ * toggling playback or switching styles never alters page margins or reflows
+ * text; overlay callers still use getTTSMiniPlayerClearance for collision math.
+ */
+export const getTTSPageReservationClearance = (
+  viewSettings: ViewSettings,
+  safeAreaBottom: number,
+  options?: {
+    voiceBar?: boolean;
+    paragraphBarOffset?: number;
+    isFixedLayout?: boolean;
+    overlayOnly?: boolean;
+  },
+): number => {
+  const overlayOnly = options?.overlayOnly ?? isVoiceAppLocal();
+  if (overlayOnly) return 0;
+  return getTTSMiniPlayerClearance(viewSettings, safeAreaBottom, options);
+};

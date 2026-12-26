@@ -203,6 +203,7 @@ const TTSMiniPlayer = ({
   const usesMobileBar = forceMobileLayout || window.innerWidth < 640 || window.innerHeight < 640;
 
   const [panelTopOffset, setPanelTopOffset] = useState(0);
+  const isVoiceBuild = isVoiceAppLocal();
   useLayoutEffect(() => {
     const cell = document.getElementById(`gridcell-${bookKey}`);
     const footer = barVisible ? cell?.querySelector<HTMLElement>('.footer-bar') : null;
@@ -213,25 +214,41 @@ const TTSMiniPlayer = ({
     const panel = bottomBarTab
       ? footer.querySelector<HTMLElement>(`.footerbar-${bottomBarTab}-mobile`)
       : null;
+    const voiceDock = !bottomBarTab
+      ? footer.querySelector<HTMLElement>('[data-voice-footer-dock]')
+      : null;
     const measure = () => {
       // offsetTop ignores both the footer's slide and the panel's CSS translate.
       // A fixed footer uses viewport coordinates; an absolute footer is relative
       // to its offset parent (the book cell, including when a sidebar is pinned).
+      const cellRect = cell.getBoundingClientRect();
+      const footerRect = footer.getBoundingClientRect();
       const parent = footer.offsetParent;
-      const footerTop =
-        footer.offsetTop + (parent ? parent.getBoundingClientRect().top + parent.clientTop : 0);
+      const hasRealOffset = footer.offsetTop > 0 || !!parent;
+      const footerTop = hasRealOffset
+        ? footer.offsetTop + (parent ? parent.getBoundingClientRect().top + parent.clientTop : 0)
+        : footerRect.height > 0 && footerRect.height < cellRect.height
+          ? cellRect.bottom - footerRect.height
+          : footer.offsetTop;
+      const dockHeight = voiceDock?.getBoundingClientRect().height ?? 0;
       const settledTop = panel?.getBoundingClientRect().height
         ? footerTop + footer.clientTop + panel.offsetTop
-        : footerTop;
-      setPanelTopOffset(
-        Math.max(0, Math.round(cell.getBoundingClientRect().bottom - settledTop - safeAreaMargin)),
-      );
+        : dockHeight > 0
+          ? Math.min(
+              footerTop,
+              voiceDock!.offsetTop < 0 || footerRect.height === 0
+                ? cellRect.bottom - dockHeight
+                : footerTop + footer.clientTop + voiceDock!.offsetTop,
+            )
+          : footerTop;
+      setPanelTopOffset(Math.max(0, Math.round(cellRect.bottom - settledTop - safeAreaMargin)));
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(cell);
     observer.observe(footer);
     if (panel) observer.observe(panel);
+    if (voiceDock) observer.observe(voiceDock);
     return () => observer.disconnect();
   }, [barVisible, bottomBarTab, bookKey, safeAreaMargin]);
 
@@ -253,8 +270,10 @@ const TTSMiniPlayer = ({
         isFixedLayout: bookData?.isFixedLayout,
       })
     : 16;
+  const hideForVoicePopover = isVoiceBuild && barVisible && bottomBarTab !== '';
+  const effectiveVisible = visible && !hideForVoicePopover;
   const playerStyle = viewSettings?.ttsPlayerStyle ?? 'full';
-  const showVoiceSwitcher = !audioTransport && (showVoicePill ?? isVoiceAppLocal());
+  const showVoiceSwitcher = !audioTransport && (showVoicePill ?? isVoiceBuild);
   const voiceDisplay = showVoiceSwitcher
     ? resolveMiniPlayerVoiceDisplay({
         audibleVoice,
@@ -319,9 +338,10 @@ const TTSMiniPlayer = ({
         // centers its paragraph and bar there (#4474); center the card on the
         // window too, not on the book cell a pinned sidebar pushes aside.
         viewSettings?.paragraphMode?.enabled ? 'fixed' : 'absolute in-data-under-toolbar:z-0',
-        'z-40 inset-x-4 sm:inset-x-0 sm:mx-auto sm:w-full sm:max-w-md',
+        'z-40 inset-x-4 sm:inset-x-0 sm:mx-auto sm:w-full',
+        isVoiceBuild ? 'sm:max-w-[400px]' : 'sm:max-w-md',
         'transition-[bottom,opacity] duration-300',
-        visible ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0',
+        effectiveVisible ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0',
       )}
       style={{
         bottom: `${bottomOffset}px`,
@@ -353,7 +373,14 @@ const TTSMiniPlayer = ({
       onPointerLeave={() => !appService?.isMobile && onPointerHoverChange?.(false)}
       onTouchStart={() => !appService?.isMobile && setHoveredBookKey('')}
     >
-      <div className='not-eink:bg-base-300 eink-bordered relative overflow-hidden rounded-2xl shadow-lg'>
+      <div
+        className={clsx(
+          'eink-bordered relative overflow-hidden rounded-2xl',
+          isVoiceBuild
+            ? 'not-eink:bg-base-100/95 not-eink:backdrop-blur-md not-eink:border-base-content/10 not-eink:border shadow-xl'
+            : 'not-eink:bg-base-300 shadow-lg',
+        )}
+      >
         {hasTimeline && (
           // E-ink has no legible grey tints: delineate the track with a crisp
           // 1px hairline, drop the buffer fill, and paint progress solid.

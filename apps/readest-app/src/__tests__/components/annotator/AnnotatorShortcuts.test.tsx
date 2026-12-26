@@ -6,9 +6,14 @@ import { eventDispatcher } from '@/utils/event';
 
 const h = vi.hoisted(() => ({
   actions: null as null | Record<string, () => boolean>,
+  popupButtons: [] as Array<{ tooltipText: string; onClick: () => void; disabled?: boolean }>,
+  isTextSelected: { current: false },
+  setSelection: null as null | ((sel: unknown) => void),
   config: { booknotes: [] as unknown[], viewSettings: {} },
   viewSettings: {
     annotationToolbarItems: [] as string[],
+    enableAnnotationQuickActions: false,
+    annotationQuickAction: '' as string,
     noteExportConfig: {},
     copyToNotebook: false,
     copyWithCitation: false,
@@ -172,30 +177,33 @@ vi.mock('@/app/reader/hooks/useRendererInputListeners', () => ({
 }));
 
 vi.mock('@/app/reader/hooks/useTextSelector', () => ({
-  useTextSelector: () => ({
-    isTextSelected: { current: false },
-    isInstantAnnotating: { current: false },
-    handleScroll: vi.fn(),
-    handleTouchStart: vi.fn(),
-    handleTouchMove: vi.fn(),
-    handleTouchEnd: vi.fn(),
-    handleMouseDown: vi.fn(),
-    handlePointerDown: vi.fn(),
-    handlePointerMove: vi.fn(),
-    handleNativeTouchMove: vi.fn(),
-    handlePointerCancel: vi.fn(),
-    handlePointerUp: vi.fn(),
-    handleDoubleClick: vi.fn(),
-    handleSelectionchange: vi.fn(),
-    handleShowPopup: vi.fn(),
-    handleUpToPopup: vi.fn(),
-    handleContextmenu: vi.fn(),
-    dragSelectionTo: vi.fn(),
-    suppressNativeSelectionHandles: vi.fn(),
-    noteAutoTurnPoint: { current: null },
-    cancelAutoTurn: vi.fn(),
-    onAutoTurn: vi.fn(),
-  }),
+  useTextSelector: (_bookKey: string, _insets: unknown, setSelection: (sel: unknown) => void) => {
+    h.setSelection = setSelection;
+    return {
+      isTextSelected: h.isTextSelected,
+      isInstantAnnotating: { current: false },
+      handleScroll: vi.fn(),
+      handleTouchStart: vi.fn(),
+      handleTouchMove: vi.fn(),
+      handleTouchEnd: vi.fn(),
+      handleMouseDown: vi.fn(),
+      handlePointerDown: vi.fn(),
+      handlePointerMove: vi.fn(),
+      handleNativeTouchMove: vi.fn(),
+      handlePointerCancel: vi.fn(),
+      handlePointerUp: vi.fn(),
+      handleDoubleClick: vi.fn(),
+      handleSelectionchange: vi.fn(),
+      handleShowPopup: vi.fn(),
+      handleUpToPopup: vi.fn(),
+      handleContextmenu: vi.fn(),
+      dragSelectionTo: vi.fn(),
+      suppressNativeSelectionHandles: vi.fn(),
+      noteAutoTurnPoint: { current: null },
+      cancelAutoTurn: vi.fn(),
+      onAutoTurn: vi.fn(),
+    };
+  },
 }));
 
 vi.mock('@/utils/clipboard', () => ({ writeTextToClipboard: h.writeTextToClipboard }));
@@ -206,7 +214,16 @@ vi.mock('@/services/transformService', () => ({
 
 vi.mock('@/app/reader/components/annotator/AnnotationRangeEditor', () => ({ default: () => null }));
 vi.mock('@/app/reader/components/annotator/SelectionRangeEditor', () => ({ default: () => null }));
-vi.mock('@/app/reader/components/annotator/AnnotationPopup', () => ({ default: () => null }));
+vi.mock('@/app/reader/components/annotator/AnnotationPopup', () => ({
+  default: ({
+    buttons,
+  }: {
+    buttons?: Array<{ tooltipText: string; onClick: () => void; disabled?: boolean }>;
+  }) => {
+    h.popupButtons = buttons ?? [];
+    return null;
+  },
+}));
 vi.mock('@/app/reader/components/annotator/DictionaryPopup', () => ({ default: () => null }));
 vi.mock('@/app/reader/components/annotator/DictionarySheet', () => ({ default: () => null }));
 vi.mock('@/app/reader/components/annotator/TranslatorPopup', () => ({ default: () => null }));
@@ -266,9 +283,15 @@ const selectMainViewText = async (text = 'the river rounded a steep shoulder of 
 
 describe('Annotator popup shortcuts', () => {
   beforeEach(() => {
+    delete window.__READEST_VOICE_APP_LOCAL;
     h.actions = null;
+    h.popupButtons = [];
+    h.isTextSelected.current = false;
     h.view = null;
     h.config.booknotes = [];
+    h.viewSettings.annotationToolbarItems = [];
+    h.viewSettings.enableAnnotationQuickActions = false;
+    h.viewSettings.annotationQuickAction = '';
     h.viewSettings.copyToNotebook = false;
     h.viewSettings.copyWithCitation = false;
     h.isFixedLayout = false;
@@ -278,6 +301,7 @@ describe('Annotator popup shortcuts', () => {
   });
 
   afterEach(() => {
+    delete window.__READEST_VOICE_APP_LOCAL;
     cleanup();
   });
 
@@ -337,6 +361,109 @@ describe('Annotator popup shortcuts', () => {
     expect(handled).toBe(true);
     expect(speaks).toHaveLength(1);
     expect(speaks[0]!.oneTime).toBe(true);
+    expect((speaks[0] as { fromSelection?: boolean }).fromSelection).toBe(true);
+  });
+
+  test('Voice build dispatches fromSelection: true and oneTime: false across all 3 selection speak entry points', async () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    h.viewSettings.annotationToolbarItems = ['tts'];
+
+    const grid = document.createElement('div');
+    grid.id = 'gridcell-book-1';
+    grid.getBoundingClientRect = () =>
+      ({ top: 0, left: 0, right: 800, bottom: 800, width: 800, height: 800 }) as DOMRect;
+    document.body.append(grid);
+    const origGetClientRects = Range.prototype.getClientRects;
+    Range.prototype.getClientRects = () =>
+      [
+        { top: 100, left: 100, right: 200, bottom: 120, width: 100, height: 20 },
+      ] as unknown as DOMRectList;
+
+    const makeRange = (text: string) => {
+      const p = document.createElement('p');
+      p.textContent = text;
+      document.body.append(p);
+      const r = document.createRange();
+      r.selectNodeContents(p);
+      return r;
+    };
+
+    const speaks: Array<{ oneTime?: boolean; fromSelection?: boolean; index?: number }> = [];
+    const capture = (event: CustomEvent) => {
+      speaks.push(event.detail);
+    };
+    eventDispatcher.on('tts-speak', capture);
+
+    try {
+      render(
+        <Annotator bookKey='book-1' contentInsets={{ top: 0, right: 0, bottom: 0, left: 0 }} />,
+      );
+
+      h.view = {
+        renderer: {
+          getContents: () => [{ doc: document, index: 0 }],
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        getCFI: () => 'epubcfi(/6/2!/4/2)',
+        getProgressOf: () => ({ tocItem: { href: 'ch9.xhtml' }, pageItem: { label: '152' } }),
+        deselect: vi.fn(),
+      };
+
+      // 1. Shortcut entry point (onReadAloudSelection)
+      await act(async () => {
+        h.setSelection?.({
+          key: 'book-1',
+          text: 'First selected passage',
+          range: makeRange('First selected passage'),
+          index: 0,
+        });
+      });
+      await act(async () => {
+        expect(h.actions?.['onReadAloudSelection']?.()).toBe(true);
+      });
+
+      // 2. Popup toolbar button entry point ('tts' button)
+      await act(async () => {
+        h.setSelection?.({
+          key: 'book-1',
+          text: 'Second selected passage',
+          range: makeRange('Second selected passage'),
+          index: 0,
+        });
+      });
+      const ttsButton = h.popupButtons.find((b) => b.tooltipText === 'Speak');
+      expect(ttsButton).toBeDefined();
+      await act(async () => {
+        ttsButton!.onClick();
+      });
+
+      // 3. Quick action entry point (annotationQuickAction === 'tts')
+      h.viewSettings.enableAnnotationQuickActions = true;
+      h.viewSettings.annotationQuickAction = 'tts';
+      h.isTextSelected.current = true;
+      await act(async () => {
+        h.setSelection?.({
+          key: 'book-1',
+          text: 'Third selected passage',
+          range: makeRange('Third selected passage'),
+          index: 0,
+        });
+      });
+
+      expect(speaks).toHaveLength(3);
+      for (const detail of speaks) {
+        expect(detail.fromSelection).toBe(true);
+        expect(detail.oneTime).toBe(false);
+        expect(detail.index).toBe(0);
+      }
+    } finally {
+      eventDispatcher.off('tts-speak', capture);
+      Range.prototype.getClientRects = origGetClientRects;
+      grid.remove();
+    }
   });
 
   // #7926: with Copy with Citation on, Copy puts the book, chapter and the

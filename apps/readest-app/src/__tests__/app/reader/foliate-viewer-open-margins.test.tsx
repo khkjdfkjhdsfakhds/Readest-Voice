@@ -2,23 +2,61 @@ import { cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import FoliateViewer from '@/app/reader/components/FoliateViewer';
+import * as chapterScreens from '@/utils/chapterScreens';
 
-const { readerState, openGate, bookDataState, attrs, viewSettings } = vi.hoisted(() => {
-  const viewSettings = {
+const {
+  readerState,
+  openGate,
+  bookDataState,
+  attrs,
+  attrLog,
+  rendererCaps,
+  viewSettings,
+  viewState,
+} = vi.hoisted(() => {
+  const viewSettings: {
+    writingMode: string;
+    showHeader: boolean;
+    vertical: boolean;
+    compactMarginTopPx: number;
+    compactMarginBottomPx: number;
+    marginBottomPx: number;
+    gapPercent: number;
+    ttsPlayerStyle: string;
+    showFooter: boolean;
+    [key: string]: unknown;
+  } = {
     writingMode: 'auto',
     showHeader: true,
     vertical: false,
     compactMarginTopPx: 16,
     compactMarginBottomPx: 16,
+    marginBottomPx: 32,
+    gapPercent: 5,
+    ttsPlayerStyle: 'minimal',
+    showFooter: false,
+  };
+  const viewState = {
+    ttsEnabled: false,
+    ttsAudioTransport: false,
   };
   return {
     attrs: new Map<string, string>(),
+    attrLog: {
+      setCalls: [] as Array<[string, string]>,
+      removeCalls: [] as string[],
+    },
+    rendererCaps: {
+      hasGetAttribute: true,
+    },
     bookDataState: { bookData: null as unknown },
     openGate: { pending: null as Promise<void> | null, started: false },
     viewSettings,
+    viewState,
     readerState: {
       setProgress: vi.fn(),
-      getViewState: () => ({}),
+      viewStates: { 'test-book': viewState },
+      getViewState: () => viewState,
       getViewSettings: () => viewSettings,
       setView: () => {},
       setViewInited: () => {},
@@ -65,12 +103,21 @@ vi.mock('@/types/view', () => ({
       // Records the attributes the reader writes; everything else is a no-op.
       renderer: new Proxy(
         {
-          setAttribute: (name: string, value: unknown) => attrs.set(name, String(value)),
+          setAttribute: (name: string, value: unknown) => {
+            attrLog.setCalls.push([name, String(value)]);
+            attrs.set(name, String(value));
+          },
           getAttribute: (name: string) => attrs.get(name) ?? null,
-          removeAttribute: (name: string) => attrs.delete(name),
+          removeAttribute: (name: string) => {
+            attrLog.removeCalls.push(name);
+            attrs.delete(name);
+          },
         },
         {
-          get: (target, key) => (key in target ? target[key as keyof typeof target] : anyCall),
+          get: (target, key) => {
+            if (key === 'getAttribute' && !rendererCaps.hasGetAttribute) return undefined;
+            return key in target ? target[key as keyof typeof target] : anyCall;
+          },
         },
       ),
     });
@@ -84,8 +131,9 @@ vi.mock('@/services/transformService', () => ({}));
 vi.mock('@/app/reader/utils/wordlensSection', () => ({}));
 vi.mock('@/app/reader/hooks/useFoliateEvents', () => ({ useFoliateEvents: vi.fn() }));
 vi.mock('@/app/reader/hooks/useBrightnessGesture', () => ({ useBrightnessGesture: () => ({}) }));
+const isWipeAhead = vi.hoisted(() => () => false);
 vi.mock('@/app/reader/hooks/useAutoScroll', () => ({
-  useAutoScroll: () => ({ isWipeAhead: () => false }),
+  useAutoScroll: () => ({ isWipeAhead }),
 }));
 vi.mock('@/app/reader/hooks/useAutoScrollSpeedGesture', () => ({
   useAutoScrollSpeedGesture: () => ({}),
@@ -126,10 +174,24 @@ vi.mock('@/app/reader/components/ImageViewer', () => ({ default: () => null }));
 vi.mock('@/app/reader/components/TableViewer', () => ({ default: () => null }));
 
 afterEach(() => {
+  delete window.__READEST_VOICE_APP_LOCAL;
+  rendererCaps.hasGetAttribute = true;
+  attrLog.setCalls = [];
+  attrLog.removeCalls = [];
+  viewState.ttsEnabled = false;
+  viewState.ttsAudioTransport = false;
   viewSettings.vertical = false;
   viewSettings.showHeader = true;
   viewSettings.compactMarginTopPx = 16;
   viewSettings.compactMarginBottomPx = 16;
+  viewSettings.marginBottomPx = 32;
+  viewSettings.gapPercent = 5;
+  viewSettings.ttsPlayerStyle = 'minimal';
+  viewSettings.showFooter = false;
+  delete viewSettings['showProgressInfo'];
+  delete viewSettings['ttsLocation'];
+  delete viewSettings['ttsVoice'];
+  vi.restoreAllMocks();
   cleanup();
 });
 
@@ -211,4 +273,88 @@ it('keeps horizontal mode edge-to-edge when header is hidden (#5565)', async () 
   render(<FoliateViewer {...props(75, 59)} />);
   await waitFor(() => expect(attrs.has('margin-top')).toBe(true));
   expect(attrs.get('margin-top')).toBe('16px');
+});
+
+it('Voice build triggers zero attribute writes and zero chapter screen invalidations when toggling TTS', async () => {
+  window.__READEST_VOICE_APP_LOCAL = true;
+  attrs.clear();
+  attrLog.setCalls = [];
+  attrLog.removeCalls = [];
+  openGate.pending = Promise.resolve();
+  openGate.started = false;
+  viewSettings.vertical = false;
+  viewSettings.showHeader = false;
+  viewSettings.showFooter = false;
+  viewSettings.ttsPlayerStyle = 'minimal';
+
+  const clearSpy = vi.spyOn(chapterScreens, 'clearChapterScreens');
+  const { rerender } = render(<FoliateViewer {...props(75, 59)} />);
+  await waitFor(() => expect(attrs.has('margin-bottom')).toBe(true));
+  const initialBottom = attrs.get('margin-bottom');
+  expect(initialBottom).toBe('16px');
+
+  attrLog.setCalls = [];
+  attrLog.removeCalls = [];
+  clearSpy.mockClear();
+
+  // Start TTS, flip audioTransport, update Voice ttsLocation/ttsVoice, then stop TTS.
+  viewState.ttsEnabled = true;
+  viewState.ttsAudioTransport = true;
+  viewSettings['ttsLocation'] = 'epubcfi(/6/2!/4/2)';
+  viewSettings['ttsVoice'] = 'local-voxcpm2:sweet';
+  rerender(<FoliateViewer {...props(75, 59)} />);
+
+  viewState.ttsEnabled = false;
+  viewState.ttsAudioTransport = false;
+  rerender(<FoliateViewer {...props(75, 59)} />);
+
+  expect(attrs.get('margin-bottom')).toBe(initialBottom);
+  expect(attrLog.setCalls).toEqual([]);
+  expect(attrLog.removeCalls).toEqual([]);
+  expect(clearSpy).not.toHaveBeenCalled();
+});
+
+it('non-Voice build still reserves margin-bottom for minimal TTS player when ttsEnabled toggles on', async () => {
+  delete window.__READEST_VOICE_APP_LOCAL;
+  attrs.clear();
+  openGate.pending = Promise.resolve();
+  openGate.started = false;
+  viewSettings.vertical = false;
+  viewSettings.showHeader = false;
+  viewSettings.showFooter = false;
+  viewSettings.ttsPlayerStyle = 'minimal';
+
+  const { rerender } = render(<FoliateViewer {...props(75, 59)} />);
+  await waitFor(() => expect(attrs.has('margin-bottom')).toBe(true));
+  expect(attrs.get('margin-bottom')).toBe('16px');
+
+  viewState.ttsEnabled = true;
+  rerender(<FoliateViewer {...props(75, 59)} />);
+  await waitFor(() => expect(attrs.get('margin-bottom')).toBe('88px'));
+});
+
+it('skips redundant setAttribute/removeAttribute writes when layout attributes are unchanged, even without getAttribute', async () => {
+  rendererCaps.hasGetAttribute = false;
+  attrs.clear();
+  attrLog.setCalls = [];
+  attrLog.removeCalls = [];
+  openGate.pending = Promise.resolve();
+  openGate.started = false;
+  viewSettings.vertical = false;
+  viewSettings.showHeader = false;
+  viewSettings.showFooter = false;
+
+  const { rerender } = render(<FoliateViewer {...props(75, 59)} />);
+  await waitFor(() => expect(attrs.has('margin-top')).toBe(true));
+  expect(attrLog.setCalls.length).toBeGreaterThan(0);
+
+  attrLog.setCalls = [];
+  attrLog.removeCalls = [];
+
+  // Trigger the margin effect with a dep that resolves to identical margin/gap values.
+  viewSettings['showProgressInfo'] = true;
+  rerender(<FoliateViewer {...props(75, 59)} />);
+
+  expect(attrLog.setCalls).toEqual([]);
+  expect(attrLog.removeCalls).toEqual([]);
 });

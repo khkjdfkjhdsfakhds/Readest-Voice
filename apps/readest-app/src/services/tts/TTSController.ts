@@ -1744,7 +1744,8 @@ export class TTSController extends EventTarget {
 
   async initViewTTS(index?: number) {
     if (this.#ttsSectionIndex === -1) {
-      const fromSectionIndex = (index || this.#getPrimaryContent()?.index) ?? 0;
+      const fromSectionIndex =
+        typeof index === 'number' && index >= 0 ? index : (this.#getPrimaryContent()?.index ?? 0);
       await this.#initTTSForSection(fromSectionIndex);
     }
   }
@@ -1789,8 +1790,10 @@ export class TTSController extends EventTarget {
     range: Range | null,
     sectionIndex?: number,
     play = true,
-  ): Promise<'ok' | 'cancelled' | 'no-text'> {
+  ): Promise<'ok' | 'cancelled' | 'no-text' | 'init-failed'> {
     const seq = ++this.#jumpSeq;
+    this.#lastError = null;
+    if (play) this.#syncSilentAudio();
     await this.#stopInternal(false, false, true);
     if (seq !== this.#jumpSeq || this.#terminated) return 'cancelled';
 
@@ -1813,10 +1816,17 @@ export class TTSController extends EventTarget {
         this.#ttsSectionIndex !== targetSection ||
         this.#ttsTextSectionIndex !== targetSection
       ) {
-        return 'cancelled';
+        this.state = 'stop-paused';
+        this.#syncAudioKeepAlive();
+        return 'init-failed';
       }
     }
-    const ssml = range ? this.startFromRange(range, targetSection) : this.#getTts()?.start();
+    let ssml: string | undefined;
+    try {
+      ssml = range ? this.startFromRange(range, targetSection) : this.#getTts()?.start();
+    } catch {
+      ssml = undefined;
+    }
     if (!ssml) {
       this.state = 'stop-paused';
       this.#syncAudioKeepAlive();
