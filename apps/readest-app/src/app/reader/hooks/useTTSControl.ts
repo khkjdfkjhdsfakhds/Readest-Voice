@@ -136,7 +136,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const initializingControllerRef = useRef<TTSController | null>(null);
   const isStartingTTSRef = useRef(false);
   const pendingSelectionSpeakRef = useRef<{
-    range: Range;
+    range: Range | null;
     index: number | null;
     generation: number;
   } | null>(null);
@@ -237,14 +237,14 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     [_],
   );
 
-  const syncSelectionJumpLocation = (targetIndex: number, targetRange: Range) => {
+  const syncSelectionJumpLocation = (targetIndex: number, targetRange: Range | null) => {
     const view = getView(bookKey);
     const viewSettings = getViewSettings(bookKey);
     if (!view || !viewSettings) return;
     followingTTSLocationRef.current = true;
     setShowBackToCurrentTTSLocation(false);
     const section = view.renderer.getContents().find((x) => x.index === targetIndex);
-    if (!section) return;
+    if (!section || !targetRange) return;
     try {
       const ttsLocation = view.getCFI(section.index ?? 0, targetRange);
       viewSettings.ttsLocation = ttsLocation;
@@ -254,7 +254,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
 
   const executeSelectionJump = async (
     controller: TTSController,
-    range: Range,
+    range: Range | null,
     targetIndex: number,
     play = true,
     shouldApplyOutcome: () => boolean = () => ttsControllerRef.current === controller,
@@ -1977,6 +1977,18 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     followingTTSLocationRef.current = true;
     setShowBackToCurrentTTSLocation(false);
     const targetRange = progress.range ? startInNextText(progress.range) : null;
+    const isInitializing =
+      isStartingTTSRef.current ||
+      (!!ttsController && initializingControllerRef.current === ttsController);
+    if (isInitializing) {
+      pendingSelectionSpeakRef.current = {
+        range: targetRange ? targetRange.cloneRange() : null,
+        index: progress.index,
+        generation: startGenerationRef.current,
+      };
+      setTtsError(null);
+      return;
+    }
     if (ttsController && typeof ttsController.jumpToRange === 'function') {
       setTtsError(null);
       setIsPlaying(true);

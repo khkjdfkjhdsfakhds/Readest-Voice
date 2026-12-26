@@ -1229,4 +1229,83 @@ describe('Three-state voice model (selectedVoice / pendingVoice / audibleVoice) 
     expect(view.tts?.doc).toBe(docFresh1);
     await controller.shutdown();
   });
+
+  it('Round 5 P1: stale adjacent-chunk goTo resolving after jumpToRange cannot reload old chunk section', async () => {
+    const { TTSController } = await import('@/services/tts/TTSController');
+
+    fetchMock.mockImplementation((rawUrl: string) => {
+      const catalog = voiceCatalogResponse(String(rawUrl));
+      if (catalog) return Promise.resolve(catalog);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    const doc0Chunk = parseDoc('<p id="p0">第一块。</p><p data-foliate-chunk="1"></p>', 'zh-CN');
+    const doc1 = parseDoc('<p id="p1">新选区章节。</p>', 'zh-CN');
+
+    let resolveGoTo!: () => void;
+    let currentIndex = 0;
+    const sec0CreateSpy = vi.fn(async () => doc0Chunk);
+
+    const view = {
+      book: {
+        sections: [
+          { id: 'sec-0', createDocument: sec0CreateSpy },
+          { id: 'sec-1', createDocument: vi.fn(async () => doc1) },
+        ],
+      },
+      renderer: {
+        getContents: () => [
+          {
+            doc: currentIndex === 0 ? doc0Chunk : doc1,
+            index: currentIndex,
+            overlayer: { add: vi.fn(), remove: vi.fn() },
+          },
+        ],
+        primaryIndex: 0,
+        goTo: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              resolveGoTo = resolve;
+            }),
+        ),
+      },
+      language: { isCJK: true, canonical: 'zh-CN' },
+      getCFI: vi.fn((_index: number, range: Range) => range?.toString() ?? 'cfi'),
+      resolveCFI: vi.fn(() => ({ anchor: () => null })),
+      tts: null,
+    } as unknown as FoliateView;
+
+    const controller = new TTSController(null, view, true);
+    controller.setCustomTTSServices(makePresets);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.setLang('zh-CN');
+    await controller.setVoice('local-qwen3:Serena', 'zh-CN');
+
+    // Consume chunk 0 so forward() enters #initTTSForAdjacentChunk(1) and awaits renderer.goTo()
+    view.tts?.start();
+    view.tts?.next();
+    sec0CreateSpy.mockClear();
+    const forwardPromise = controller.forward(false, false);
+    await flush(5);
+    expect(resolveGoTo).toBeTypeOf('function');
+
+    // Jump to section 1 while adjacent-chunk goTo is still suspended
+    currentIndex = 1;
+    const selRange = doc1.createRange();
+    selRange.selectNodeContents(doc1.getElementById('p1')!.firstChild!);
+    await controller.jumpToRange(selRange, 1, false);
+    expect(controller.getSectionIndex()).toBe(1);
+    expect(view.tts?.doc).toBe(doc1);
+
+    // Late adjacent-chunk goTo resolves; must bail out and leave section 1 untouched
+    resolveGoTo();
+    await forwardPromise;
+    await flush(10);
+
+    expect(controller.getSectionIndex()).toBe(1);
+    expect(view.tts?.doc).toBe(doc1);
+    expect(sec0CreateSpy).not.toHaveBeenCalled();
+    await controller.shutdown();
+  });
 });

@@ -1180,4 +1180,87 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
     fireEvent.mouseLeave(footerEl);
     expect(useReaderStore.getState().hoveredBookKey).toBe('');
   });
+
+  it('Round 5 P2-3: global paginated layout switch clears peer pane webtoonMode and resets scroll-gap', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    setupStores({
+      viewSettingsOverrides: {
+        isGlobal: true,
+        scrolled: false,
+        webtoonMode: false,
+        maxColumnCount: 2,
+      },
+    });
+    const book2Key = 'book2-0';
+    const book2Id = 'book2';
+    const view2 = createMockView();
+    const vs2 = createViewSettings({
+      isGlobal: true,
+      scrolled: true,
+      webtoonMode: true,
+      maxColumnCount: 2,
+    });
+    useBookDataStore.setState((prev) => ({
+      booksData: {
+        ...prev.booksData,
+        [book2Id]: {
+          id: book2Id,
+          book: {
+            hash: book2Id,
+            title: '书 2',
+            format: 'EPUB',
+            createdAt: 0,
+            updatedAt: 0,
+          } as never,
+          file: null,
+          config: {
+            bookHash: book2Id,
+            progress: [1, 10],
+            location: 'cfi-1',
+            updatedAt: 0,
+            viewSettings: { ...vs2 },
+          },
+          bookDoc: { sections: [{ size: 500 }], metadata: { title: '书 2' } } as never,
+          isFixedLayout: false,
+        },
+      },
+    }));
+    useReaderStore.setState((prev) => ({
+      bookKeys: [BOOK_KEY, book2Key],
+      bottomBarTab: 'pageTurn',
+      viewStates: {
+        ...prev.viewStates,
+        [book2Key]: {
+          key: book2Key,
+          view: view2 as never,
+          viewerKey: 'viewer-2',
+          isPrimary: true,
+          loading: false,
+          inited: true,
+          error: null,
+          ribbonVisible: false,
+          ttsEnabled: false,
+          autoScrollEnabled: false,
+          drawingEnabled: false,
+          syncing: false,
+          gridInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+          previewMode: false,
+          viewSettings: vs2,
+        },
+      },
+    }));
+
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const pageTurnPopover = within(
+      container.querySelector('[data-voice-footer-popover="pageTurn"]') as HTMLElement,
+    );
+    fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Single Column' }));
+
+    expect(useReaderStore.getState().getViewSettings(book2Key)?.webtoonMode).toBe(false);
+    expect(useReaderStore.getState().getViewSettings(book2Key)?.scrolled).toBe(false);
+    expect(view2.renderer.setAttribute).toHaveBeenCalledWith('flow', 'paginated');
+    expect(view2.renderer.setAttribute).toHaveBeenCalledWith('scroll-gap', expect.any(String));
+  });
 });

@@ -2931,7 +2931,15 @@ export class TTSController extends EventTarget {
     const anchor = this.#adjacentChunkAnchor(direction);
     if (!anchor) return false;
     const index = this.#ttsSectionIndex;
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
     await this.view.renderer.goTo({ index, anchor });
+    if (
+      this.#terminated ||
+      startSelectionJumpSeq !== this.#selectionJumpSeq ||
+      this.#ttsSectionIndex !== index
+    ) {
+      return false;
+    }
     return await this.#initTTSForSection(index);
   }
 
@@ -2972,7 +2980,11 @@ export class TTSController extends EventTarget {
   }
 
   async #loadNextSection(): Promise<boolean> {
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
     if (await this.#initTTSForAdjacentChunk(1)) return true;
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) {
+      return false;
+    }
     const nextIndex = this.#ttsSectionIndex + 1;
     const sections = this.view.book.sections;
 
@@ -2995,7 +3007,11 @@ export class TTSController extends EventTarget {
   }
 
   async #loadPrevSection(): Promise<boolean> {
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
     if (await this.#initTTSForAdjacentChunk(-1)) return true;
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) {
+      return false;
+    }
     const prevIndex = this.#ttsSectionIndex - 1;
 
     if (prevIndex < 0) {
@@ -4208,7 +4224,13 @@ export class TTSController extends EventTarget {
     } catch (e) {
       // Nothing will be read: wait where reading was, as pause() does for an
       // engine that cannot pause, so the player shows Play and Play reads on.
-      if (step === this.#pageStep && this.state !== 'stopped') {
+      if (
+        step === this.#pageStep &&
+        this.state !== 'stopped' &&
+        !this.#terminated &&
+        startSelectionJumpSeq === this.#selectionJumpSeq &&
+        startVoiceSwitchSeq === this.#voiceSwitchSeq
+      ) {
         this.state = 'stop-paused';
         this.#syncAudioKeepAlive();
       }

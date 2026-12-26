@@ -504,40 +504,48 @@ const PageTurnPopoverContent: React.FC<{
       ? 'edge'
       : 'wide';
 
+  const getTargetPaneKeys = () => {
+    const isSettingsGlobal = viewSettings?.isGlobal ?? true;
+    return isSettingsGlobal
+      ? bookKeys.includes(bookKey)
+        ? bookKeys
+        : [...bookKeys, bookKey]
+      : [bookKey];
+  };
+
   const syncTargetPanes = (
     syncPane: (
       targetView: NonNullable<ReturnType<typeof getView>>,
       freshSettings: ViewSettings,
       targetIsFixedLayout: boolean,
+      targetKey: string,
     ) => void,
   ) => {
-    const isSettingsGlobal = viewSettings?.isGlobal ?? true;
-    const targetKeys = isSettingsGlobal
-      ? bookKeys.includes(bookKey)
-        ? bookKeys
-        : [...bookKeys, bookKey]
-      : [bookKey];
-    for (const targetKey of targetKeys) {
+    for (const targetKey of getTargetPaneKeys()) {
       const targetView = getView(targetKey);
       const freshSettings = getViewSettings(targetKey);
       if (!targetView || !freshSettings) continue;
       const targetIsFixedLayout = !!getBookData(targetKey)?.isFixedLayout;
-      syncPane(targetView, freshSettings, targetIsFixedLayout);
+      syncPane(targetView, freshSettings, targetIsFixedLayout, targetKey);
     }
   };
 
   const handleLayoutChange = (mode: 'two' | 'single' | 'scroll') => {
     const nextScrolled = mode === 'scroll';
+    const targetKeys = getTargetPaneKeys();
+    const webtoonByKey = new Map(
+      targetKeys.map((key) => [key, !!getViewSettings(key)?.webtoonMode]),
+    );
+    const anyTargetWebtoon = Array.from(webtoonByKey.values()).some(Boolean);
     const patch: Partial<ViewSettings> = nextScrolled
       ? { scrolled: true, scrolledDirection: 'vertical' }
       : {
           scrolled: false,
           maxColumnCount: mode === 'single' ? 1 : 2,
-          ...(viewSettings?.webtoonMode ? { webtoonMode: false } : {}),
+          ...(anyTargetWebtoon ? { webtoonMode: false } : {}),
         };
-    const wasWebtoon = !!viewSettings?.webtoonMode;
     const savePromise = saveViewSettingsPatch(envConfig, bookKey, patch, false, false);
-    syncTargetPanes((targetView, freshSettings, targetIsFixedLayout) => {
+    syncTargetPanes((targetView, freshSettings, targetIsFixedLayout, targetKey) => {
       targetView.renderer.setAttribute('flow', nextScrolled ? 'scrolled' : 'paginated');
       if (nextScrolled) {
         targetView.renderer.setAttribute('scroll-direction', 'vertical');
@@ -545,7 +553,7 @@ const PageTurnPopoverContent: React.FC<{
         if (!targetIsFixedLayout) {
           targetView.renderer.setAttribute('max-column-count', `${freshSettings.maxColumnCount}`);
         }
-        if (wasWebtoon) {
+        if (webtoonByKey.get(targetKey)) {
           targetView.renderer.setAttribute('scroll-gap', getScrollGapAttr(false));
         }
       }

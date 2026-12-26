@@ -308,8 +308,10 @@ import { ttsSessionManager } from '@/services/tts/TTSSessionManager';
 import { TTSUtils } from '@/services/tts/TTSUtils';
 import { eventDispatcher } from '@/utils/event';
 
+let latestReadFromCurrentPage: (() => Promise<void>) | null = null;
 const Harness = () => {
-  useTTSControl({ bookKey: 'book-1' });
+  const { handleReadFromCurrentPage } = useTTSControl({ bookKey: 'book-1' });
+  latestReadFromCurrentPage = handleReadFromCurrentPage;
   return null;
 };
 
@@ -1055,6 +1057,7 @@ describe('useTTSControl selection speak-and-continue', () => {
     });
     expect(controllerInstances).toHaveLength(1);
     const controllerA = controllerInstances[0]!;
+    const shutdownASpy = vi.spyOn(controllerA, 'shutdown');
 
     await act(async () => {
       await eventDispatcher.dispatch('tts-stop', { bookKey: 'book-1' });
@@ -1063,6 +1066,7 @@ describe('useTTSControl selection speak-and-continue', () => {
     });
     expect(controllerInstances).toHaveLength(2);
     const controllerB = controllerInstances[1]!;
+    const shutdownBSpy = vi.spyOn(controllerB, 'shutdown');
     expect(ttsSessionManager.getActiveSession()?.controller).toBe(controllerB);
 
     // Now fail A's stalled init() -> MUST NOT touch or stop B!
@@ -1074,6 +1078,64 @@ describe('useTTSControl selection speak-and-continue', () => {
 
     expect(ttsSessionManager.getActiveSession()?.controller).toBe(controllerB);
     expect(controllerB.terminated).toBe(false);
-    expect(controllerA.terminated).toBe(true);
+    expect(shutdownBSpy).not.toHaveBeenCalled();
+    expect(shutdownASpy).toHaveBeenCalled();
+    expect(controllerA.state).toBe('stopped');
+    expect(controllerA.getSectionIndex()).toBeNull();
+  });
+
+  it('Round 5 P2-2: clicking Read from Current Page during init queues position and overrides initial start range', async () => {
+    TTSUtils.setPreferredClient('custom-tts', 'zh-CN');
+    TTSUtils.setPreferredVoice('custom-tts', 'zh-CN', 'local-voxcpm2:sweet');
+
+    let resolveCatalog!: (res: Response) => void;
+    const spokenTexts: string[] = [];
+    fetchMock.mockImplementation((rawUrl: string, init?: RequestInit) => {
+      const url = String(rawUrl);
+      if (url.includes('/audio/voices')) {
+        return new Promise<Response>((resolve) => {
+          resolveCatalog = resolve;
+        });
+      }
+      if (url.includes('/audio/speech') && init?.body) {
+        try {
+          const body = JSON.parse(String(init.body)) as { input?: string };
+          if (body.input) spokenTexts.push(body.input);
+        } catch {}
+      }
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    mockProgress.index = 0;
+    mockProgress.range = rangeOfText(sectionDocs[0]!, '第一句开始');
+
+    render(<Harness />);
+
+    // Start TTS while progress is on p1; stalls inside init -> /audio/voices
+    let speakPromise!: Promise<unknown>;
+    await act(async () => {
+      speakPromise = eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      await flush(8);
+    });
+    expect(resolveCatalog).toBeTypeOf('function');
+
+    // User moves to p2 and clicks "Read from Current Page" while still initializing
+    mockProgress.range = rangeOfText(sectionDocs[0]!, '第二段继续朗读');
+    await act(async () => {
+      await latestReadFromCurrentPage?.();
+    });
+
+    await act(async () => {
+      resolveCatalog(
+        Response.json({
+          voices: [{ id: 'sweet', name: '清甜少女音', lang: 'zh-CN', gender: 'female' }],
+        }),
+      );
+      await speakPromise;
+      await flush(25);
+    });
+
+    expect(spokenTexts.some((t) => t.includes('第二段继续朗读'))).toBe(true);
+    expect(spokenTexts.some((t) => t.includes('第一句开始'))).toBe(false);
   });
 });

@@ -2511,6 +2511,50 @@ describe('TTSController', () => {
           expect(controller.state).toBe('stopped');
         });
 
+        test('Round 5 P2-1: stale page load error after jumpToRange does not force active session to stop-paused', async () => {
+          const { parseSSMLMarks } = await import('@/utils/ssml');
+          const origParse = vi.mocked(parseSSMLMarks).getMockImplementation()!;
+          vi.mocked(parseSSMLMarks).mockImplementation((ssml, lang) => ({
+            ...origParse(ssml, lang),
+            plainText: ssml.replace(/<[^>]+>/g, '').trim(),
+          }));
+          try {
+            const speakMock = vi.fn(async function* (
+              _ssml: string,
+              signal: AbortSignal,
+              preload?: boolean,
+            ): AsyncGenerator<TTSMessageEvent> {
+              if (preload) return;
+              yield { code: 'boundary', message: 'chunk', mark: '0' };
+              await new Promise((resolve) => signal.addEventListener('abort', resolve));
+            });
+            controller.ttsClient.speak = speakMock;
+            load = async (index) => {
+              if (index === 2) {
+                await wait(40);
+                throw new Error('no page');
+              }
+              await wait(1);
+            };
+            controller.state = 'playing';
+            const step = controller.forward();
+            const stepFailure = step.catch((e: Error) => e.message);
+            await wait(1);
+            const jumpStatus = await controller.jumpToRange(null, 3, true);
+            expect(jumpStatus).toBe('ok');
+            await wait(20);
+            expect(speakMock).toHaveBeenCalled();
+            expect(controller.state).toBe('playing');
+            expect(await stepFailure).toBe('no page');
+            await wait(5);
+            expect(controller.getSectionIndex()).toBe(3);
+            expect(controller.state).toBe('playing');
+            await controller.stop();
+          } finally {
+            vi.mocked(parseSSMLMarks).mockImplementation(origParse);
+          }
+        });
+
         test('a page that never loads does not hold up the next step for good', async () => {
           vi.useFakeTimers();
           try {
