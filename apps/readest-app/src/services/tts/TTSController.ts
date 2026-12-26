@@ -37,6 +37,7 @@ import {
   TTSMark,
   TTSRoles,
   TTSVoice,
+  TTSVoiceState,
 } from './types';
 import { createTTSNodeFilter } from './nodeFilter';
 import { expandRangeOverRuby } from '@/utils/ruby';
@@ -49,10 +50,7 @@ import { BufferedTTSClient } from './BufferedTTSClient';
 import { createBookTTSCacheStore } from './providers/bookCacheStore';
 import { CachingProvider, type SectionMark } from './providers/cache';
 import { ReadestVoiceProvider } from './providers/readest';
-import {
-  CUSTOM_TTS_PROVIDER_ID,
-  OpenAICompatibleSpeechProvider,
-} from './providers/openaiCompatible';
+import { OpenAICompatibleSpeechProvider } from './providers/openaiCompatible';
 import {
   isLocalOnlyServiceId,
   parseCustomVoiceId,
@@ -369,6 +367,10 @@ export class TTSController extends EventTarget {
   // Signal for queued background preloads: a windowed provider keeps them
   // until it aborts, so a voice change or stop must withdraw them.
   #preloadAbort = new AbortController();
+  // Distinct sentence mark names of the paragraph currently being spoken and
+  // the index of the audible mark within it, for unified loopback lookahead.
+  #currentParagraphMarkNames: string[] = [];
+  #currentParagraphAudibleIndex = -1;
   #ttsDoc: Document | null = null;
   // Bumped whenever a different document is read: the lyric sheet's identity,
   // since a section read in chunks changes document but not section index.
@@ -466,6 +468,32 @@ export class TTSController extends EventTarget {
   #lockedLocalOnlyServiceId: string | null = null;
   #lastError: TTSPlaybackError | null = null;
 
+  // Explicit three-state voice model (selectedVoice / pendingVoice / audibleVoice)
+  // and monotonic latest-wins voice switch coordinator state.
+  #selectedVoice: string | null = null;
+  #pendingVoice: string | null = null;
+  #audibleVoice: string | null = null;
+  #pausedAudibleVoice: string | null = null;
+  #voiceSwitchSeq = 0;
+  #activeSwitchInFlight = false;
+  #activeSwitchShouldResume = false;
+  #stoppingForVoiceSwitch = false;
+  #pendingSwitch: {
+    seq: number;
+    voiceId: string;
+    lang: string;
+    clientName: string;
+    isNarration: boolean;
+    localOnlyServiceId: string | null;
+  } | null = null;
+  #failedSwitch: {
+    voiceId: string;
+    lang: string;
+    clientName: string;
+    isNarration: boolean;
+    localOnlyServiceId: string | null;
+  } | null = null;
+
   options: TTSHighlightOptions = { style: 'highlight', color: 'gray' };
 
   readonly #cacheStore: ReturnType<typeof createBookTTSCacheStore>;
@@ -551,13 +579,149 @@ export class TTSController extends EventTarget {
     return this.#lastError;
   }
 
+  get selectedVoice(): string | null {
+    return this.#selectedVoice;
+  }
+
+  get pendingVoice(): string | null {
+    return this.#pendingVoice;
+  }
+
+  get audibleVoice(): string | null {
+    return this.#audibleVoice;
+  }
+
+  getVoiceState(): TTSVoiceState {
+    return {
+      selectedVoice: this.#selectedVoice,
+      pendingVoice: this.#pendingVoice,
+      audibleVoice: this.#audibleVoice,
+    };
+  }
+
+  #updateVoiceState(patch: Partial<TTSVoiceState>): void {
+    const nextSelected =
+      patch.selectedVoice !== undefined ? patch.selectedVoice : this.#selectedVoice;
+    const nextPending = patch.pendingVoice !== undefined ? patch.pendingVoice : this.#pendingVoice;
+    const nextAudible = patch.audibleVoice !== undefined ? patch.audibleVoice : this.#audibleVoice;
+    if (
+      nextSelected === this.#selectedVoice &&
+      nextPending === this.#pendingVoice &&
+      nextAudible === this.#audibleVoice
+    ) {
+      return;
+    }
+    this.#selectedVoice = nextSelected;
+    this.#pendingVoice = nextPending;
+    this.#audibleVoice = nextAudible;
+    this.dispatchEvent(
+      new CustomEvent<TTSVoiceState>('tts-voice-state-change', {
+        detail: this.getVoiceState(),
+      }),
+    );
+  }
+
+  #clearClientPendingTargets(): void {
+    this.ttsCustomClient.setPendingTargetVoice?.(null);
+    this.ttsEdgeClient.setPendingTargetVoice?.(null);
+    this.ttsReadestClient.setPendingTargetVoice?.(null);
+  }
+
+  #hydrateSelectedVoice(lang?: string): void {
+    if (this.#pendingSwitch) return;
+    if (this.narrationActive) {
+      this.#updateVoiceState({ selectedVoice: MEDIA_OVERLAY_VOICE_ID });
+      return;
+    }
+    const targetLang = lang || this.ttsLang;
+    const preferred =
+      (targetLang ? TTSUtils.getPreferredVoice(this.ttsClient.name, targetLang) : null) ??
+      TTSUtils.getPreferredVoice(this.ttsClient.name, MULTILINGUAL_LANG) ??
+      (this.ttsClient.getVoiceId() || null);
+    if (preferred) {
+      this.#updateVoiceState({ selectedVoice: preferred });
+    }
+  }
+
+  #persistVoicePreference(
+    clientName: string,
+    voiceId: string,
+    lang: string,
+    isNarration: boolean,
+    localOnlyServiceId: string | null,
+  ): void {
+    if (isNarration) {
+      TTSUtils.setPreferredVoice(clientName, lang, voiceId);
+      return;
+    }
+    if (localOnlyServiceId) {
+      TTSUtils.markLocalOnlyCustomService?.(localOnlyServiceId);
+    }
+    // Remembered for the book's language too, so it reads that language next time.
+    TTSUtils.setPreferredClient(clientName, this.ttsLang);
+    TTSUtils.setPreferredVoice(clientName, lang, voiceId);
+    // A multilingual voice reads any language, but a voice picked earlier for
+    // the book's language comes first: replace that one too (#7430).
+    if (lang === MULTILINGUAL_LANG) {
+      TTSUtils.setPreferredVoice(clientName, this.ttsLang, voiceId);
+    }
+  }
+
+  #takePendingSwitch(seq: number) {
+    const pending = this.#pendingSwitch;
+    if (!pending || pending.seq !== seq) return null;
+    this.#pendingSwitch = null;
+    return pending;
+  }
+
+  #commitPendingSwitch(
+    chunkAudibleVoice: string | null,
+    chunkReadingVoice: string | null,
+  ): boolean {
+    const pending = this.#pendingSwitch;
+    if (!pending || pending.seq !== this.#voiceSwitchSeq) return false;
+    this.#pendingSwitch = null;
+    this.#failedSwitch = null;
+    this.#persistVoicePreference(
+      pending.clientName,
+      pending.voiceId,
+      pending.lang,
+      pending.isNarration,
+      pending.localOnlyServiceId,
+    );
+    this.#clearClientPendingTargets();
+    void this.ttsClient.setVoice(pending.voiceId);
+    const committedVoice = pending.voiceId || chunkReadingVoice || chunkAudibleVoice || null;
+    if (committedVoice) this.#sectionTimeline?.setVoice(committedVoice);
+    this.#updateVoiceState({
+      selectedVoice: committedVoice,
+      pendingVoice: null,
+      audibleVoice: chunkAudibleVoice,
+    });
+    this.dispatchEvent(
+      new CustomEvent('tts-voice-committed', {
+        detail: { voiceId: committedVoice, lang: pending.lang },
+      }),
+    );
+    return true;
+  }
+
+  #markPendingSwitchFailed(): void {
+    if (this.#pendingSwitch) {
+      const { voiceId, lang, clientName, isNarration, localOnlyServiceId } = this.#pendingSwitch;
+      this.#failedSwitch = { voiceId, lang, clientName, isNarration, localOnlyServiceId };
+      this.#pendingSwitch = null;
+    }
+    this.#updateVoiceState({ pendingVoice: null, audibleVoice: null });
+  }
+
   clearLastError(): void {
     this.#lastError = null;
   }
 
   #applyLocalOnlyLock(serviceId: string | null): void {
     this.#lockedLocalOnlyServiceId = serviceId;
-    this.ttsCustomClient.setLockedServiceId(serviceId);
+    this.ttsCustomClient.setLockedServiceId?.(serviceId);
   }
 
   #isKnownLocalOnlyService(serviceId: string | null | undefined): boolean {
@@ -576,11 +740,12 @@ export class TTSController extends EventTarget {
       preferredClientOverride !== undefined
         ? preferredClientOverride
         : TTSUtils.getPreferredClient(lang);
-    if (preferredClient !== CUSTOM_TTS_PROVIDER_ID) return null;
+    const customEngineId = this.ttsCustomClient.name || 'custom-tts';
+    if (preferredClient !== customEngineId) return null;
     const explicit = TTSUtils.getPreferredCustomService?.(lang);
     if (explicit) return this.#isKnownLocalOnlyService(explicit) ? explicit : null;
-    const voiceFromLang = lang ? TTSUtils.getPreferredVoice(CUSTOM_TTS_PROVIDER_ID, lang) : null;
-    const voiceFromMul = TTSUtils.getPreferredVoice(CUSTOM_TTS_PROVIDER_ID, MULTILINGUAL_LANG);
+    const voiceFromLang = lang ? TTSUtils.getPreferredVoice(customEngineId, lang) : null;
+    const voiceFromMul = TTSUtils.getPreferredVoice(customEngineId, MULTILINGUAL_LANG);
     const parsed = parseCustomVoiceId(voiceFromLang ?? voiceFromMul);
     if (parsed && this.#isKnownLocalOnlyService(parsed.serviceId)) {
       return parsed.serviceId;
@@ -588,9 +753,10 @@ export class TTSController extends EventTarget {
     return null;
   }
 
-  #toLocalPlaybackError(err: unknown, message?: string): TTSPlaybackError | null {
-    if (err instanceof TTSVoiceFatalError && (err.localOnly || this.isLocalOnlyLocked)) {
-      return { ...err.toPlaybackError(), localOnly: true };
+  #toPlaybackError(err: unknown, message?: string): TTSPlaybackError | null {
+    if (err instanceof TTSVoiceFatalError) {
+      const localOnly = err.localOnly || this.isLocalOnlyLocked;
+      return { ...err.toPlaybackError(), localOnly };
     }
     if (!this.isLocalOnlyLocked) return null;
     return {
@@ -601,9 +767,15 @@ export class TTSController extends EventTarget {
     };
   }
 
-  async #pauseWithLocalError(playbackError: TTSPlaybackError): Promise<void> {
+  async #pauseWithPlaybackError(playbackError: TTSPlaybackError): Promise<void> {
     this.#lastError = playbackError;
-    await this.stop();
+    this.#markPendingSwitchFailed();
+    this.#stoppingForVoiceSwitch = true;
+    try {
+      await this.stop();
+    } finally {
+      this.#stoppingForVoiceSwitch = false;
+    }
     this.state = 'stop-paused';
     this.#syncAudioKeepAlive();
     this.dispatchEvent(new CustomEvent('tts-error', { detail: playbackError }));
@@ -939,6 +1111,7 @@ export class TTSController extends EventTarget {
         this.ttsClient = this.ttsMediaOverlayClient;
       }
     }
+    this.#hydrateSelectedVoice();
   }
 
   get narrationAvailable(): boolean {
@@ -2559,8 +2732,8 @@ export class TTSController extends EventTarget {
     const iter = await this.ttsClient.speak(ssml, signal, true);
     for await (const ev of iter) {
       if (ev.code === 'error') {
-        const localError = this.#toLocalPlaybackError(ev.error, ev.message);
-        if (localError) return localError;
+        const playbackError = this.#toPlaybackError(ev.error, ev.message);
+        if (playbackError) return playbackError;
       }
     }
     return null;
@@ -2573,8 +2746,23 @@ export class TTSController extends EventTarget {
     // is slower than an online voice: keep about three minutes of upcoming
     // paragraphs requested, however short they are, so the buffer never drains.
     const capabilities = this.ttsClient.getCapabilities();
-    const byDuration = !!capabilities.windowedPrefetch;
-    const maxCount = byDuration ? PRELOAD_MAX_PARAGRAPHS : count;
+    const maxLookahead = this.ttsClient.getMaxLookaheadSentences?.() ?? null;
+    const remainingInCurrent =
+      this.#currentParagraphMarkNames.length > 0 && this.#currentParagraphAudibleIndex >= 0
+        ? Math.max(
+            0,
+            this.#currentParagraphMarkNames.length - 1 - this.#currentParagraphAudibleIndex,
+          )
+        : 0;
+    const sentenceBudget =
+      maxLookahead !== null
+        ? Math.min(count, Math.max(0, maxLookahead - remainingInCurrent))
+        : null;
+    if (sentenceBudget !== null && sentenceBudget <= 0) return;
+
+    const byDuration = !!capabilities.windowedPrefetch && sentenceBudget === null;
+    const maxCount =
+      sentenceBudget !== null ? sentenceBudget : byDuration ? PRELOAD_MAX_PARAGRAPHS : count;
     const voiceId = this.ttsClient.getVoiceId();
     let seconds = 0;
 
@@ -2585,8 +2773,11 @@ export class TTSController extends EventTarget {
     // and accidental page turns.
     const estimate = (ssml: string) =>
       estimateSentenceSeconds(ssml.replace(/<[^>]*>/g, ' '), this.ttsLang || 'en', voiceId);
+    const countDistinctMarks = (ssml: string) =>
+      new Set(this.#parseMarks(ssml).marks.map((m) => m.name)).size;
     const section = this.#ttsSectionIndex;
     const rawSsmls: { ssml: string; section: number }[] = [];
+    let rawSentences = 0;
     let sectionEnded = false;
     const reading = tts.getLastRange();
     for (let i = 0; i < maxCount; i++) {
@@ -2596,6 +2787,11 @@ export class TTSController extends EventTarget {
         break;
       }
       rawSsmls.push({ ssml, section });
+      if (sentenceBudget !== null) {
+        rawSentences += countDistinctMarks(ssml);
+        if (rawSentences >= sentenceBudget) break;
+        continue;
+      }
       if (!byDuration) continue;
       seconds += estimate(ssml);
       if (seconds >= PRELOAD_AHEAD_SEC) break;
@@ -2617,7 +2813,9 @@ export class TTSController extends EventTarget {
     // moving on finds its opening already synthesized. In a chunked section
     // that is the next chunk, long before the chapter ends.
     const budgetLeft = () =>
-      rawSsmls.length < maxCount && (!byDuration || seconds < PRELOAD_AHEAD_SEC);
+      sentenceBudget !== null
+        ? rawSentences < sentenceBudget
+        : rawSsmls.length < maxCount && (!byDuration || seconds < PRELOAD_AHEAD_SEC);
     if ((byDuration || capabilities.preloadsAudio) && sectionEnded && budgetLeft()) {
       if (!this.#nextOpening || this.#nextOpening.after !== this.#ttsDoc) {
         const chunkAnchor = this.#adjacentChunkAnchor(1);
@@ -2637,14 +2835,35 @@ export class TTSController extends EventTarget {
       for (const ssml of await opening.ssmls) {
         if (!budgetLeft()) break;
         rawSsmls.push({ ssml, section: opening.next });
-        seconds += estimate(ssml);
+        if (sentenceBudget !== null) {
+          rawSentences += countDistinctMarks(ssml);
+        } else {
+          seconds += estimate(ssml);
+        }
       }
     }
 
     const ssmls: string[] = [];
+    let remainingBudget = sentenceBudget;
     for (const raw of rawSsmls) {
+      if (remainingBudget !== null && remainingBudget <= 0) break;
       const ssml = await this.#preprocessSSML(raw.ssml, false, raw.section);
       if (!ssml) break;
+      if (remainingBudget !== null) {
+        const distinctNames: string[] = [];
+        for (const m of this.#parseMarks(ssml).marks) {
+          if (distinctNames.at(-1) !== m.name && !distinctNames.includes(m.name)) {
+            distinctNames.push(m.name);
+          }
+        }
+        if (distinctNames.length === 0) continue;
+        if (distinctNames.length > remainingBudget) {
+          ssmls.push(truncateSSMLAfterMark(ssml, distinctNames[remainingBudget - 1]!));
+          remainingBudget = 0;
+          break;
+        }
+        remainingBudget -= distinctNames.length;
+      }
       ssmls.push(ssml);
     }
     // In reading order, one after another: a windowed provider queues preloads
@@ -2916,6 +3135,13 @@ export class TTSController extends EventTarget {
         }
 
         const { plainText, marks } = this.#parseMarks(ssml);
+        const distinctMarkNames: string[] = [];
+        for (const m of marks) {
+          if (distinctMarkNames.at(-1) !== m.name && !distinctMarkNames.includes(m.name)) {
+            distinctMarkNames.push(m.name);
+          }
+        }
+        const maxLookahead = this.ttsClient.getMaxLookaheadSentences?.() ?? null;
         // A step mode speaks one sentence per utterance, so the engine stops
         // exactly where the sentence does.
         const stepped = !oneTime && this.#stepsBySentence();
@@ -2924,13 +3150,20 @@ export class TTSController extends EventTarget {
             resolve();
             return await this.forward(false, true);
           } else {
+            this.#currentParagraphMarkNames = stepped ? [distinctMarkNames[0]!] : distinctMarkNames;
+            this.#currentParagraphAudibleIndex = 0;
             this.dispatchSpeakMark(marks[0], true);
           }
-          const preloadLocalError = await this.preloadSSML(ssml, signal);
-          if (preloadLocalError) {
-            resolve();
-            await this.#pauseWithLocalError(preloadLocalError);
-            return;
+          // Loopback endpoints skip blocking pre-playback preloadSSML so
+          // sentence 0 starts playing immediately and the scheduler enforces
+          // the unified <= 2 sentence lookahead cap.
+          if (maxLookahead === null) {
+            const preloadPlaybackError = await this.preloadSSML(ssml, signal);
+            if (preloadPlaybackError) {
+              resolve();
+              await this.#pauseWithPlaybackError(preloadPlaybackError);
+              return;
+            }
           }
         }
         if (signal.aborted) return;
@@ -2954,8 +3187,24 @@ export class TTSController extends EventTarget {
         let sentenceRange: Range | undefined;
         let stepAfter: { range?: Range; advance: boolean; endedPaused?: boolean } | null = null;
         let preloadedNext = false;
+        let maxTriggeredNextBudget = 0;
         const preloadNext = () => {
-          if (preloadedNext || oneTime || signal.aborted) return;
+          if (oneTime || signal.aborted) return;
+          if (maxLookahead !== null) {
+            const remainingInCurrent = Math.max(
+              0,
+              this.#currentParagraphMarkNames.length -
+                1 -
+                Math.max(0, this.#currentParagraphAudibleIndex),
+            );
+            const budget = Math.max(0, maxLookahead - remainingInCurrent);
+            if (budget > maxTriggeredNextBudget) {
+              maxTriggeredNextBudget = budget;
+              void this.preloadNextSSML(budget);
+            }
+            return;
+          }
+          if (preloadedNext) return;
           preloadedNext = true;
           void this.preloadNextSSML();
         };
@@ -2963,7 +3212,14 @@ export class TTSController extends EventTarget {
         // waits on the network; the next paragraphs should not).
         const preloadTimer = setTimeout(preloadNext, PRELOAD_NEXT_AFTER_MS);
         signal.addEventListener('abort', () => clearTimeout(preloadTimer), { once: true });
-        for await (const { code, mark, message, error } of iter) {
+        for await (const {
+          code,
+          mark,
+          message,
+          error,
+          voiceId: chunkVoiceId,
+          readingVoiceId: chunkReadingVoiceId,
+        } of iter) {
           // Anything the iterator yields means the client is done waiting:
           // 'boundary' is the first audible chunk, 'end'/'error' resolve the
           // wait the other way.
@@ -2981,6 +3237,28 @@ export class TTSController extends EventTarget {
           }
           if (code === 'boundary') {
             this.#lastError = null;
+            if (mark !== undefined) {
+              const markIdx = this.#currentParagraphMarkNames.indexOf(mark);
+              if (markIdx >= 0) this.#currentParagraphAudibleIndex = markIdx;
+            }
+            const audible =
+              chunkVoiceId ||
+              this.ttsClient.getAudibleVoiceId?.() ||
+              this.ttsClient.getVoiceId() ||
+              null;
+            const reading = chunkReadingVoiceId || this.ttsClient.getVoiceId() || null;
+            if ((this.state as TTSState) !== 'playing') {
+              // Chunk arrived after the user paused: hold for resume rather
+              // than reporting audible voice while silent.
+              this.#pausedAudibleVoice = audible;
+              this.#updateVoiceState({ pendingVoice: null, audibleVoice: null });
+            } else if (!this.#commitPendingSwitch(audible, reading)) {
+              this.#updateVoiceState({
+                audibleVoice: audible,
+                pendingVoice: null,
+                ...(this.#selectedVoice ? {} : reading ? { selectedVoice: reading } : {}),
+              });
+            }
           }
           // A system voice plays out a sentence paused near its end.
           const endedPaused = code === 'end' && (this.state as TTSState) === 'paused';
@@ -3049,12 +3327,13 @@ export class TTSController extends EventTarget {
           !signal.aborted &&
           this.state === 'playing'
         ) {
-          const localError = this.#toLocalPlaybackError(lastErrorObj, lastErrorMessage);
-          if (localError) {
-            // Strict local-only privacy lock: pause on the exact current sentence
-            // without terminating the session or falling back to cloud engines.
+          const playbackError = this.#toPlaybackError(lastErrorObj, lastErrorMessage);
+          if (playbackError) {
+            // Structured fatal error (strict local-only privacy lock or
+            // non-retryable cloud timeout/unknown voice): pause on the exact
+            // current sentence without terminating or falling back to cloud.
             resolve();
-            await this.#pauseWithLocalError(localError);
+            await this.#pauseWithPlaybackError(playbackError);
             return;
           }
           if (!oneTime) {
@@ -3306,6 +3585,12 @@ export class TTSController extends EventTarget {
 
   async start() {
     this.#lastError = null;
+    if (this.#failedSwitch && !this.#pendingSwitch) {
+      const retry = this.#failedSwitch;
+      const seq = ++this.#voiceSwitchSeq;
+      this.#pendingSwitch = { seq, ...retry };
+      this.#updateVoiceState({ pendingVoice: retry.voiceId || null, audibleVoice: null });
+    }
     this.#syncSilentAudio();
     // A page step reads its page once it is there: Play only says to play it.
     if (this.#loadingPage) {
@@ -3331,6 +3616,12 @@ export class TTSController extends EventTarget {
   }
 
   async pause() {
+    this.#activeSwitchShouldResume = false;
+    if (this.#pendingSwitch) {
+      this.#pendingSwitch = null;
+    }
+    this.#pausedAudibleVoice = this.#audibleVoice;
+    this.#updateVoiceState({ pendingVoice: null, audibleVoice: null });
     this.state = 'paused';
     this.#syncAudioKeepAlive();
     if (!(await this.ttsClient.pause().catch((e) => this.error(e)))) {
@@ -3358,6 +3649,11 @@ export class TTSController extends EventTarget {
     this.state = 'playing';
     this.#syncAudioKeepAlive();
     await this.ttsClient.resume().catch((e) => this.error(e));
+    const resumedVoice = this.ttsClient.getAudibleVoiceId?.() ?? this.#pausedAudibleVoice;
+    this.#pausedAudibleVoice = null;
+    if (resumedVoice) {
+      this.#updateVoiceState({ audibleVoice: resumedVoice });
+    }
   }
 
   #withdrawPreloads() {
@@ -3368,7 +3664,21 @@ export class TTSController extends EventTarget {
   async stop(handover = false) {
     this.#awaitingAudioSince = null;
     // A handover (the next paragraph starting) keeps them: they are its audio.
-    if (!handover) this.#withdrawPreloads();
+    if (!handover) {
+      this.#withdrawPreloads();
+      this.#currentParagraphMarkNames = [];
+      this.#currentParagraphAudibleIndex = -1;
+      this.#pausedAudibleVoice = null;
+      if (!this.#stoppingForVoiceSwitch) {
+        this.#voiceSwitchSeq++;
+        this.#activeSwitchInFlight = false;
+        this.#activeSwitchShouldResume = false;
+        this.#pendingSwitch = null;
+        this.#updateVoiceState({ pendingVoice: null, audibleVoice: null });
+      } else {
+        this.#updateVoiceState({ audibleVoice: null });
+      }
+    }
     if (this.#currentSpeakAbortController) {
       this.#currentSpeakAbortController.abort();
     }
@@ -3531,6 +3841,7 @@ export class TTSController extends EventTarget {
       this.#applyLocalOnlyLock(lockedForLang);
       if (!this.narrationActive) this.ttsClient = this.ttsCustomClient;
       this.setPrimaryLang(lang);
+      this.#hydrateSelectedVoice(lang);
       return;
     }
     const languageClient = this.#availableClients.find((client) => client.name === preferred);
@@ -3554,6 +3865,7 @@ export class TTSController extends EventTarget {
       this.ttsClient = this.ttsEdgeClient.initialized ? this.ttsEdgeClient : this.ttsWebClient;
     }
     this.setPrimaryLang(lang);
+    this.#hydrateSelectedVoice(lang);
   }
 
   async setPrimaryLang(lang: string) {
@@ -3634,10 +3946,115 @@ export class TTSController extends EventTarget {
     return voicesGroups;
   }
 
+  /**
+   * Monotonic latest-wins voice switch coordinator.
+   *
+   * - Rapid consecutive clicks immediately stop old audio and abort prior
+   *   synthesis/preload requests via AbortSignal.
+   * - While playing (or when `resume: true`), preference persistence is
+   *   deferred until the winning voice becomes audible on the playback clock,
+   *   so stale/cancelled or failed switches never corrupt saved preferences.
+   * - While paused (and `!resume`), playback stays paused with 0 synthesis
+   *   calls and only the final settled voice persists.
+   */
+  async switchVoice(
+    voiceId: string,
+    lang: string,
+    options?: { resume?: boolean },
+  ): Promise<boolean> {
+    const seq = ++this.#voiceSwitchSeq;
+    const willResume = this.#activeSwitchInFlight
+      ? this.#activeSwitchShouldResume || this.state === 'playing' || !!options?.resume
+      : this.state === 'playing' || !!options?.resume;
+    this.#activeSwitchInFlight = true;
+    this.#activeSwitchShouldResume = willResume;
+    this.#lastError = null;
+    this.#pendingSwitch = null;
+    this.#failedSwitch = null;
+
+    this.#updateVoiceState({ pendingVoice: voiceId || null, audibleVoice: null });
+
+    if (willResume) {
+      // Must run synchronously inside the tap before any await (iOS Safari).
+      this.unblockSilentAudio();
+    }
+
+    this.#stoppingForVoiceSwitch = true;
+    try {
+      await this.stop(false);
+    } finally {
+      this.#stoppingForVoiceSwitch = false;
+    }
+    if (seq !== this.#voiceSwitchSeq || this.#terminated) {
+      return false;
+    }
+
+    const applied = await this.#applyVoiceTarget(voiceId, lang, {
+      seq,
+      deferPersist: willResume,
+    });
+    if (!applied || seq !== this.#voiceSwitchSeq || this.#terminated) {
+      return false;
+    }
+
+    const resumeNow = willResume && this.#activeSwitchShouldResume;
+    this.#activeSwitchInFlight = false;
+    this.#activeSwitchShouldResume = false;
+
+    if (!resumeNow) {
+      // User paused mid-switch: settle paused selection now without starting playback.
+      const pending = this.#takePendingSwitch(seq);
+      if (pending) {
+        this.#persistVoicePreference(
+          pending.clientName,
+          pending.voiceId,
+          pending.lang,
+          pending.isNarration,
+          pending.localOnlyServiceId,
+        );
+        this.#clearClientPendingTargets();
+        await this.ttsClient.setVoice(pending.voiceId);
+        this.#sectionTimeline?.setVoice(this.ttsClient.getVoiceId());
+        this.#updateVoiceState({
+          selectedVoice: pending.voiceId || this.ttsClient.getVoiceId() || null,
+          pendingVoice: null,
+          audibleVoice: null,
+        });
+        this.dispatchEvent(
+          new CustomEvent('tts-voice-committed', {
+            detail: { voiceId: pending.voiceId, lang: pending.lang },
+          }),
+        );
+      } else {
+        this.dispatchEvent(
+          new CustomEvent('tts-voice-committed', {
+            detail: { voiceId: voiceId || this.ttsClient.getVoiceId() || null, lang },
+          }),
+        );
+      }
+      return true;
+    }
+
+    await this.start();
+    return seq === this.#voiceSwitchSeq;
+  }
+
   async setVoice(voiceId: string, lang: string) {
+    const seq = ++this.#voiceSwitchSeq;
+    this.#pendingSwitch = null;
+    this.#failedSwitch = null;
+    await this.#applyVoiceTarget(voiceId, lang, { seq, deferPersist: false });
+  }
+
+  async #applyVoiceTarget(
+    voiceId: string,
+    lang: string,
+    { seq, deferPersist }: { seq: number; deferPersist: boolean },
+  ): Promise<boolean> {
     this.#lastError = null;
     this.state = 'setvoice-paused';
     this.#withdrawPreloads();
+    this.#clearClientPendingTargets();
 
     // Switching into or out of narration changes the mark source, not just the
     // engine: the current section's TTS instance has to be rebuilt.
@@ -3649,8 +4066,10 @@ export class TTSController extends EventTarget {
       this.ttsMediaOverlayClient.invalidatePlayback();
       this.#useNarration = wantsNarration;
       if (wantsNarration) await this.ttsMediaOverlayClient.init();
+      if (seq !== this.#voiceSwitchSeq) return false;
       this.ttsClient = wantsNarration ? this.ttsMediaOverlayClient : this.ttsWebClient;
       await this.#rebuildTextSource();
+      if (seq !== this.#voiceSwitchSeq) return false;
       // Re-dispatch after swapping ttsClient so the media session refreshes
       // skip intervals (e.g. switching into/out of a paired audiobook while paused).
       this.dispatchEvent(new CustomEvent('tts-state-change', { detail: { state: this.state } }));
@@ -3658,9 +4077,26 @@ export class TTSController extends EventTarget {
     if (wantsNarration) {
       this.#applyLocalOnlyLock(null);
       await this.ttsMediaOverlayClient.setRate(this.ttsRate);
-      TTSUtils.setPreferredVoice(this.ttsMediaOverlayClient.name, lang, voiceId);
-      this.#sectionTimeline?.setVoice(this.ttsMediaOverlayClient.getVoiceId());
-      return;
+      if (seq !== this.#voiceSwitchSeq) return false;
+      if (deferPersist) {
+        this.#pendingSwitch = {
+          seq,
+          voiceId,
+          lang,
+          clientName: this.ttsMediaOverlayClient.name,
+          isNarration: true,
+          localOnlyServiceId: null,
+        };
+      } else {
+        this.#persistVoicePreference(this.ttsMediaOverlayClient.name, voiceId, lang, true, null);
+        this.#sectionTimeline?.setVoice(this.ttsMediaOverlayClient.getVoiceId());
+        this.#updateVoiceState({
+          selectedVoice: MEDIA_OVERLAY_VOICE_ID,
+          pendingVoice: null,
+          audibleVoice: null,
+        });
+      }
+      return true;
     }
 
     const parsedCustom = parseCustomVoiceId(voiceId);
@@ -3685,9 +4121,10 @@ export class TTSController extends EventTarget {
     const useNativeTTS = !!this.ttsNativeVoices.find(
       (voice) => (voiceId === '' || voice.id === voiceId) && !voice.disabled,
     );
+    let localOnlyServiceId: string | null = null;
     if (useCustomTTS) {
       if (targetIsLocalOnly && parsedCustom) {
-        TTSUtils.markLocalOnlyCustomService?.(parsedCustom.serviceId);
+        localOnlyServiceId = parsedCustom.serviceId;
         this.#applyLocalOnlyLock(parsedCustom.serviceId);
       } else {
         this.#applyLocalOnlyLock(null);
@@ -3714,18 +4151,40 @@ export class TTSController extends EventTarget {
       this.ttsClient = this.ttsWebClient;
       await this.ttsClient.setRate(this.ttsRate);
     }
-    // Remembered for the book's language too, so it reads that language next time.
-    TTSUtils.setPreferredClient(this.ttsClient.name, this.ttsLang);
-    TTSUtils.setPreferredVoice(this.ttsClient.name, lang, voiceId);
-    // A multilingual voice reads any language, but a voice picked earlier for
-    // the book's language comes first: replace that one too (#7430).
-    if (lang === MULTILINGUAL_LANG) {
-      TTSUtils.setPreferredVoice(this.ttsClient.name, this.ttsLang, voiceId);
+    if (seq !== this.#voiceSwitchSeq) return false;
+
+    if (deferPersist) {
+      this.#pendingSwitch = {
+        seq,
+        voiceId,
+        lang,
+        clientName: this.ttsClient.name,
+        isNarration: false,
+        localOnlyServiceId,
+      };
+      if (
+        this.ttsClient instanceof BufferedTTSClient &&
+        typeof this.ttsClient.setPendingTargetVoice === 'function'
+      ) {
+        this.ttsClient.setPendingTargetVoice({ voiceId, lang });
+      } else {
+        await this.ttsClient.setVoice(voiceId);
+      }
+      return seq === this.#voiceSwitchSeq;
     }
+
+    this.#persistVoicePreference(this.ttsClient.name, voiceId, lang, false, localOnlyServiceId);
     await this.ttsClient.setVoice(voiceId);
+    if (seq !== this.#voiceSwitchSeq) return false;
     // A different voice speaks at a different pace: re-estimate the timeline
     // under the new voice (measured durations are keyed per voice already).
     this.#sectionTimeline?.setVoice(this.ttsClient.getVoiceId());
+    this.#updateVoiceState({
+      selectedVoice: voiceId || this.ttsClient.getVoiceId() || null,
+      pendingVoice: null,
+      audibleVoice: null,
+    });
+    return true;
   }
 
   getVoiceId() {
@@ -4161,15 +4620,17 @@ export class TTSController extends EventTarget {
     if (e instanceof Error && (e.name === 'AbortError' || e.message === 'Aborted')) {
       return;
     }
-    const localError = this.#toLocalPlaybackError(e);
-    if (localError) {
-      this.#lastError = localError;
+    const playbackError = this.#toPlaybackError(e);
+    if (playbackError) {
+      this.#lastError = playbackError;
+      this.#markPendingSwitchFailed();
       this.state = 'stop-paused';
       this.#syncAudioKeepAlive();
-      this.dispatchEvent(new CustomEvent('tts-error', { detail: localError }));
+      this.dispatchEvent(new CustomEvent('tts-error', { detail: playbackError }));
       return;
     }
     console.error(e);
+    this.#markPendingSwitchFailed();
     this.#terminate('error');
     this.state = 'stopped';
   }

@@ -73,6 +73,19 @@ export interface TTSCharacter {
   assigned?: Record<string, string>;
 }
 
+/**
+ * Explicit three-state voice model exposed by the TTS layer so UI surfaces
+ * never guess between user intent, in-flight transitions, and actual playback.
+ */
+export interface TTSVoiceState {
+  /** Committed/saved user voice intent (null before resolved or selected). */
+  selectedVoice: string | null;
+  /** Target voice currently switching/loading; cleared once audible, cancelled, or failed. */
+  pendingVoice: string | null;
+  /** Actual voice of the currently playing audio, updated strictly on the playback clock. */
+  audibleVoice: string | null;
+}
+
 /** A book's characters, each read in a voice of their own when `enabled`. */
 export interface TTSRoles {
   enabled: boolean;

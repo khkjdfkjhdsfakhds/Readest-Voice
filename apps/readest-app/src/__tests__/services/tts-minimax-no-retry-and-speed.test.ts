@@ -1,0 +1,301 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { TTSClient, TTSMessageEvent } from '@/services/tts/TTSClient';
+import type { CustomTTSService } from '@/types/customTTS';
+import type { FoliateView } from '@/types/view';
+import { FakeAudioContext } from './tts-fake-audio';
+
+const { fetchMock, stretchCalls, cacheStoreEnabled } = vi.hoisted(() => ({
+  fetchMock: vi.fn(),
+  stretchCalls: [] as number[],
+  cacheStoreEnabled: { value: true },
+}));
+
+vi.mock('@/services/ai/utils/httpFetch', () => ({ getAIFetch: () => fetchMock }));
+vi.mock('@/utils/access', () => ({
+  getSignedInToken: () => 'token',
+  isCustomTTSAllowed: () => true,
+}));
+vi.mock('@/services/tts/timeStretchWorker', () => ({
+  timeStretchInWorker: vi.fn(async (samples: Float32Array, _sampleRate: number, rate: number) => {
+    stretchCalls.push(rate);
+    const outLen = Math.max(1, Math.round(samples.length / rate));
+    return new Float32Array(outLen);
+  }),
+}));
+
+const stubEngine = (name: string): TTSClient => ({
+  name,
+  initialized: false,
+  init: vi.fn().mockResolvedValue(false),
+  shutdown: vi.fn().mockResolvedValue(undefined),
+  speak: vi.fn(async function* (): AsyncGenerator<TTSMessageEvent> {}),
+  pause: vi.fn().mockResolvedValue(true),
+  resume: vi.fn().mockResolvedValue(true),
+  stop: vi.fn().mockResolvedValue(undefined),
+  setPrimaryLang: vi.fn(),
+  setRate: vi.fn().mockResolvedValue(undefined),
+  setPitch: vi.fn().mockResolvedValue(undefined),
+  setVoice: vi.fn().mockResolvedValue(undefined),
+  getAllVoices: vi.fn().mockResolvedValue([]),
+  getVoices: vi.fn().mockResolvedValue([]),
+  getGranularities: vi.fn().mockReturnValue(['sentence']),
+  getCapabilities: vi.fn().mockReturnValue({
+    wordBoundaries: false,
+    mediaClock: false,
+    gapControl: false,
+    liveRateChange: false,
+  }),
+  getVoiceId: vi.fn().mockReturnValue(''),
+  getSpeakingLang: vi.fn().mockReturnValue('zh-CN'),
+});
+
+vi.mock('@/services/tts/WebSpeechClient', () => ({
+  WebSpeechClient: vi.fn().mockImplementation(function (this: Record<string, unknown>) {
+    Object.assign(this, stubEngine('web-speech'));
+  }),
+}));
+vi.mock('@/services/tts/EdgeTTSClient', () => ({
+  DEFAULT_SENTENCE_GAP_SEC: 0.15,
+  EdgeTTSClient: vi.fn().mockImplementation(function (this: Record<string, unknown>) {
+    Object.assign(this, stubEngine('edge-tts'));
+  }),
+}));
+vi.mock('@/services/tts/NativeTTSClient', () => ({ NativeTTSClient: vi.fn() }));
+vi.mock('@/services/tts/providers/readest', () => ({
+  ReadestVoiceProvider: vi.fn().mockImplementation(function (this: Record<string, unknown>) {
+    Object.assign(this, {
+      id: 'readest-tts',
+      label: 'Readest Voice',
+      init: async () => false,
+      getAllVoices: async () => [],
+      synthesize: vi.fn(),
+    });
+  }),
+}));
+vi.mock('@/services/tts/providers/bookCacheStore', () => ({
+  createBookTTSCacheStore: () => {
+    if (!cacheStoreEnabled.value) return null;
+    const map = new Map<string, { audio: ArrayBuffer; boundaries: unknown[] }>();
+    return {
+      canStoreDownloads: async () => true,
+      get: async (k: string) => map.get(k) ?? null,
+      put: async (k: string, entry: { audio: ArrayBuffer; boundaries: unknown[] }) => {
+        map.set(k, entry);
+      },
+      cachedKeys: async (keys: string[]) => new Set(keys.filter((k) => map.has(k))),
+      registerSectionMarks: async () => {},
+      recordMarkKey: async () => {},
+      recordMarkKeys: async () => {},
+      compact: async () => {},
+      close: async () => {},
+    };
+  },
+}));
+vi.mock('foliate-js/overlayer.js', () => ({ Overlayer: { highlight: 'highlightFn' } }));
+
+import { getVoiceLocalTTSPresets, type TTSPlaybackError } from '@/services/tts/localVoicePrivacy';
+import { TTSController } from '@/services/tts/TTSController';
+
+const flush = async (times = 10) => {
+  for (let i = 0; i < times; i++) await new Promise((r) => setTimeout(r, 0));
+};
+
+const makeView = (ssml: string) => {
+  const fakeTts = {
+    start: vi.fn(() => ssml),
+    resume: vi.fn(() => ssml),
+    next: vi.fn(() => undefined),
+    prev: vi.fn(() => undefined),
+    setMark: vi.fn(() => null),
+    getLastRange: vi.fn(() => null),
+  };
+  return {
+    renderer: { primaryIndex: 0, getContents: vi.fn().mockReturnValue([]) },
+    book: { sections: [] },
+    language: { isCJK: true },
+    tts: fakeTts,
+  } as unknown as FoliateView;
+};
+
+const setupMinimaxVoices = () => {
+  fetchMock.mockImplementation(async (rawUrl: string) => {
+    const url = String(rawUrl);
+    if (url.includes('/engines/minimax-turbo/v1/audio/voices')) {
+      return Response.json({
+        voices: [{ id: 'female-shaonv', name: '少女音', lang: 'zh-CN', gender: 'female' }],
+      });
+    }
+    if (url.includes('/engines/minimax-hd/v1/audio/voices')) {
+      return Response.json({
+        voices: [{ id: 'female-yujie', name: '御姐音', lang: 'zh-CN', gender: 'female' }],
+      });
+    }
+    return new Response(new ArrayBuffer(24000), {
+      status: 200,
+      headers: { 'Content-Type': 'audio/mpeg' },
+    });
+  });
+};
+
+const speechCalls = () =>
+  fetchMock.mock.calls.filter(([rawUrl]) => String(rawUrl).includes('/audio/speech'));
+
+describe('Zero blind client-side retries on MiniMax timeouts & zero-call speed adjustments', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.clearAllMocks();
+    stretchCalls.length = 0;
+    cacheStoreEnabled.value = true;
+    FakeAudioContext.instances = [];
+    vi.stubGlobal('AudioContext', FakeAudioContext);
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['cloud-minimax-turbo:female-shaonv', '/engines/minimax-turbo/v1/audio/speech'],
+    ['cloud-minimax-hd:female-yujie', '/engines/minimax-hd/v1/audio/speech'],
+  ])('HTTP 504 minimax_upstream_timeout on %s triggers exact 1 upstream call (no retry, no sentence skip)', async (voiceId, expectedPath) => {
+    setupMinimaxVoices();
+    const ssml =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+      '<mark name="0"/>第一句超时测试。' +
+      '<mark name="1"/>第二句绝不能继续发送请求。</speak>';
+    const controller = new TTSController(null, makeView(ssml), true);
+    controller.setCustomTTSServices(() => getVoiceLocalTTSPresets());
+    await controller.init();
+    await controller.setLang('zh-CN');
+    await controller.setVoice(voiceId, 'zh-CN');
+
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 'minimax_upstream_timeout',
+            message: 'MiniMax upstream request timed out',
+          },
+        }),
+        { status: 504, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const errors: TTSPlaybackError[] = [];
+    controller.addEventListener('tts-error', (ev) => {
+      errors.push((ev as CustomEvent<TTSPlaybackError>).detail);
+    });
+
+    await controller.speak(ssml);
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+
+    const calls = speechCalls();
+    expect(calls).toHaveLength(1);
+    expect(String(calls[0]![0])).toContain(expectedPath);
+    expect(errors[0]).toMatchObject({
+      code: 'upstream_timeout',
+      status: 504,
+      localOnly: false,
+    });
+    expect(controller.state).toBe('stop-paused');
+    expect(controller.terminated).toBe(false);
+  });
+
+  it('network timeout / ambiguous fetch rejection on MiniMax triggers exact 1 upstream call', async () => {
+    setupMinimaxVoices();
+    const ssml =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+      '<mark name="0"/>网络超时单次调用测试。</speak>';
+    const controller = new TTSController(null, makeView(ssml), true);
+    controller.setCustomTTSServices(() => getVoiceLocalTTSPresets());
+    await controller.init();
+    await controller.setLang('zh-CN');
+    await controller.setVoice('cloud-minimax-turbo:female-shaonv', 'zh-CN');
+
+    fetchMock.mockClear();
+    fetchMock.mockRejectedValue(new DOMException('The operation timed out.', 'TimeoutError'));
+
+    const errors: TTSPlaybackError[] = [];
+    controller.addEventListener('tts-error', (ev) => {
+      errors.push((ev as CustomEvent<TTSPlaybackError>).detail);
+    });
+
+    await controller.speak(ssml);
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+
+    expect(speechCalls()).toHaveLength(1);
+    expect(controller.state).toBe('stop-paused');
+  });
+
+  it('HTTP 502 / 500 / 429 on MiniMax triggers exact 1 upstream call without blind client retry', async () => {
+    for (const status of [500, 502, 429]) {
+      localStorage.clear();
+      setupMinimaxVoices();
+      const ssml =
+        '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+        `<mark name="0"/>MiniMax 状态码 ${status} 不重试。</speak>`;
+      const controller = new TTSController(null, makeView(ssml), true);
+      controller.setCustomTTSServices(() => getVoiceLocalTTSPresets());
+      await controller.init();
+      await controller.setLang('zh-CN');
+      await controller.setVoice('cloud-minimax-turbo:female-shaonv', 'zh-CN');
+
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValue(new Response('upstream failure', { status }));
+
+      const errors: TTSPlaybackError[] = [];
+      controller.addEventListener('tts-error', (ev) => {
+        errors.push((ev as CustomEvent<TTSPlaybackError>).detail);
+      });
+
+      await controller.speak(ssml);
+      await vi.waitFor(() => expect(errors).toHaveLength(1));
+      expect(speechCalls(), `status ${status} must only call once`).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    ['with persistent cache store', true],
+    ['without persistent cache store', false],
+  ])('speed adjustments (0.5x -> 1.5x -> 2.0x -> 3.0x) apply client-side with 0 extra synthesis calls (%s)', async (_label, withCache) => {
+    cacheStoreEnabled.value = withCache;
+    const service: CustomTTSService = getVoiceLocalTTSPresets().find(
+      (s) => s.id === 'cloud-minimax-turbo',
+    )!;
+    setupMinimaxVoices();
+    const ssml =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">' +
+      '<mark name="0"/>调整倍速不应该重新合成音频。</speak>';
+    const controller = new TTSController(null, makeView(ssml), true);
+    controller.setCustomTTSServices(() => [service]);
+    await controller.init();
+    await controller.setLang('zh-CN');
+    await controller.setVoice('cloud-minimax-turbo:female-shaonv', 'zh-CN');
+
+    fetchMock.mockClear();
+    await controller.speak(ssml);
+    await flush();
+
+    // Synthesized exactly once at rate 1.0.
+    expect(speechCalls()).toHaveLength(1);
+    expect(JSON.parse(speechCalls()[0]![1].body)).not.toHaveProperty('speed');
+
+    // Now adjust playback speed across 0.5x, 1.5x, 2.0x, 3.0x via stop -> setRate -> start.
+    for (const rate of [0.5, 1.5, 2.0, 3.0]) {
+      await controller.stop();
+      await controller.setRate(rate);
+      await controller.start();
+      await flush();
+    }
+
+    // Still EXACTLY 1 synthesis call total — 0 extra synthesis calls!
+    expect(speechCalls()).toHaveLength(1);
+    expect(stretchCalls).toEqual([0.5, 1.5, 2.0, 3.0]);
+    await controller.stop();
+  });
+});

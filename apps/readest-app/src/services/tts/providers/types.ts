@@ -87,6 +87,13 @@ export interface SpeechProvider {
     offline: boolean;
     localOnly: boolean;
   };
+  // Maximum synthesis attempts for a voice before giving up. Non-idempotent
+  // billed cloud engines (MiniMax) and strict local-only engines return 1 so
+  // client-side retry loops never double-bill or stall.
+  getMaxSynthesisAttempts?(voiceId: string): number | null;
+  // Unified upcoming sentence lookahead cap ahead of the audible cursor
+  // (e.g. 2 sentences for loopback local-hub endpoints; null for unbounded).
+  getMaxLookaheadSentences?(voiceId?: string): number | null;
   // `options.background`: a cache fill for a background prefetch; nobody is
   // listening for it yet, so a windowed provider keeps it at preload priority.
   synthesize(
