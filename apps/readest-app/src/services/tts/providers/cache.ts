@@ -102,12 +102,26 @@ export const computeTTSCacheKey = (providerId: string, req: SpeechSynthesisReque
 // paragraph boundary. A few minutes of speech is a few MB.
 const RECENT_BYTES = 16 * 1024 * 1024;
 
+const createAbortError = () => new DOMException('Aborted', 'AbortError');
+
+interface InflightEntry {
+  req: SpeechSynthesisRequest;
+  promise: Promise<SpeechSynthesisResult>;
+  // Decoupled abort controller for non-windowed providers so one caller
+  // aborting never kills an active sibling caller and post-completion aborts
+  // never fire on finished requests. Null for windowed prefetch passthrough.
+  controller: AbortController | null;
+  innerSignal: AbortSignal;
+  waiters: Set<symbol>;
+  aborted: boolean;
+}
+
 export class CachingProvider implements SpeechProvider {
   readonly #inner: SpeechProvider;
   readonly #store: TTSCacheStore;
   // Dedups whole get-or-synthesize flows: the playback scheduler and the
   // preloader routinely race the same sentence.
-  readonly #inflight = new Map<string, Promise<SpeechSynthesisResult>>();
+  readonly #inflight = new Map<string, InflightEntry>();
   readonly #recent = new Map<string, SpeechSynthesisResult>();
   // The request behind each in-flight key, for #onImported.
   readonly #inflightReqs = new Map<string, SpeechSynthesisRequest>();
@@ -192,6 +206,14 @@ export class CachingProvider implements SpeechProvider {
     );
   }
 
+  getMaxSynthesisAttempts(voiceId: string): number | null {
+    return this.#inner.getMaxSynthesisAttempts?.(voiceId) ?? null;
+  }
+
+  getMaxLookaheadSentences(voiceId?: string): number | null {
+    return this.#inner.getMaxLookaheadSentences?.(voiceId) ?? null;
+  }
+
   pickDefaultVoice(voices: TTSVoice[]): string | undefined {
     return this.#inner.pickDefaultVoice?.(voices);
   }
@@ -239,9 +261,10 @@ export class CachingProvider implements SpeechProvider {
       .catch(() => new Set<string>()); // Unreadable store: treat as uncached.
     for (const req of reqs) {
       const key = this.#key(req);
-      // Already being filled: still forwarded, so the provider can raise a
-      // preload's priority once its paragraph starts.
-      if (this.#inflight.has(key)) {
+      // Already being filled by a live non-aborted request: still forwarded, so
+      // the provider can raise a preload's priority once its paragraph starts.
+      const active = this.#inflight.get(key);
+      if (active && !active.aborted && !active.innerSignal.aborted && active.waiters.size > 0) {
         uncached.push(req);
         continue;
       }
@@ -276,30 +299,110 @@ export class CachingProvider implements SpeechProvider {
     if (uncached.length > 0) forward(uncached, toFill);
   }
 
+  #evictInflight(key: string, entry: InflightEntry): void {
+    if (this.#inflight.get(key) === entry) {
+      this.#inflight.delete(key);
+      this.#inflightReqs.delete(key);
+    }
+  }
+
   async synthesize(
     req: SpeechSynthesisRequest,
     signal: AbortSignal,
     options?: PrefetchOptions,
   ): Promise<SpeechSynthesisResult> {
+    if (signal.aborted) {
+      throw createAbortError();
+    }
     if (this.#inner.cacheable === false) {
       return this.#inner.synthesize(req, signal, options);
     }
     const key = this.#key(req);
-    const pending = this.#inflight.get(key);
-    if (pending) {
-      // Joiners get their own buffer: decodeAudioData detaches its input.
-      return pending.then((result) => ({ ...result, audio: result.audio.slice(0) }));
+    const existing = this.#inflight.get(key);
+    let entry: InflightEntry;
+    if (
+      existing &&
+      !existing.aborted &&
+      !existing.innerSignal.aborted &&
+      existing.waiters.size > 0
+    ) {
+      entry = existing;
+    } else {
+      if (existing) this.#evictInflight(key, existing);
+      const controller = this.#inner.prefetch ? null : new AbortController();
+      const innerSignal = controller ? controller.signal : signal;
+      const promise = this.#getOrSynthesize(key, req, innerSignal, options);
+      entry = {
+        req,
+        promise,
+        controller,
+        innerSignal,
+        waiters: new Set(),
+        aborted: false,
+      };
+      this.#inflight.set(key, entry);
+      this.#inflightReqs.set(key, req);
+      // Use a two-argument .then so cleanup never creates an unhandled derived rejection.
+      const evict = () => this.#evictInflight(key, entry);
+      void promise.then(evict, evict);
     }
-    const promise = this.#getOrSynthesize(key, req, signal, options);
-    this.#inflight.set(key, promise);
-    this.#inflightReqs.set(key, req);
-    try {
-      return await promise;
-    } finally {
-      // Always cleared — a failed slot must not poison the retry path.
-      this.#inflight.delete(key);
-      this.#inflightReqs.delete(key);
-    }
+
+    const waiter = Symbol('tts-cache-waiter');
+    entry.waiters.add(waiter);
+
+    return await new Promise<SpeechSynthesisResult>((resolve, reject) => {
+      let settled = false;
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        entry.waiters.delete(waiter);
+        if (
+          entry.waiters.size === 0 ||
+          (entry.controller === null && entry.innerSignal === signal)
+        ) {
+          entry.aborted = true;
+          this.#evictInflight(key, entry);
+          entry.controller?.abort();
+        }
+        reject(createAbortError());
+      };
+
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      entry.promise.then(
+        (result) => {
+          signal.removeEventListener('abort', onAbort);
+          entry.waiters.delete(waiter);
+          if (settled) return;
+          settled = true;
+          // Joiners and callers each get their own buffer: decodeAudioData
+          // detaches its input.
+          resolve({ ...result, audio: result.audio.slice(0) });
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          entry.waiters.delete(waiter);
+          if (settled) return;
+          settled = true;
+          // Windowed inner provider shared Caller 1's signal; if Caller 1
+          // aborted while this caller is still live, restart cleanly.
+          if (
+            entry.controller === null &&
+            !signal.aborted &&
+            (entry.aborted || entry.innerSignal.aborted)
+          ) {
+            this.synthesize(req, signal, options).then(resolve, reject);
+            return;
+          }
+          reject(err);
+        },
+      );
+    });
   }
 
   async #getOrSynthesize(
@@ -322,6 +425,7 @@ export class CachingProvider implements SpeechProvider {
     // The provider fills a request with what it knows of: asked for before the
     // sentences after it are, this one would go out alone.
     if (!options?.background) await this.#lastDue;
+    if (signal.aborted) throw createAbortError();
     const result = await this.#inner.synthesize(req, signal, options);
     this.#remember(key, result);
     try {

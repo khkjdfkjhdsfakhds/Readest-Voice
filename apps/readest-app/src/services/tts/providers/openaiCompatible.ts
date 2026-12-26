@@ -15,6 +15,8 @@ import {
   isLocalOnlyCustomService,
   isLocalOnlyServiceId,
   isLocalTTSHubService,
+  isLoopbackUrl,
+  isMiniMaxCustomService,
   notifyCustomTTSVoicesRefreshed,
   parseCustomVoiceId,
   subscribeCustomTTSVoicesRefreshed,
@@ -31,6 +33,7 @@ import {
 } from './types';
 
 export const CUSTOM_TTS_PROVIDER_ID = 'custom-tts';
+export const LOOPBACK_MAX_LOOKAHEAD_SENTENCES = 2;
 
 export const OPENAI_TTS_VOICES = [
   'alloy',
@@ -606,6 +609,39 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     };
   }
 
+  getMaxSynthesisAttempts(voiceId: string): number | null {
+    const resolved = this.#resolve(voiceId);
+    if (!resolved) return null;
+    if (isMiniMaxCustomService(resolved.service) || isLocalOnlyCustomService(resolved.service)) {
+      return 1;
+    }
+    return null;
+  }
+
+  getMaxLookaheadSentences(voiceId?: string): number | null {
+    const services = this.getServices();
+    if (voiceId) {
+      const parsed = parseCustomVoiceId(voiceId);
+      const serviceId = parsed?.serviceId ?? voiceId.replace(/:$/, '');
+      const service = services.find((s) => s.id === serviceId);
+      if (service) {
+        return isLoopbackUrl(service.baseUrl) ? LOOPBACK_MAX_LOOKAHEAD_SENTENCES : null;
+      }
+      return null;
+    }
+    const preferredServiceId = TTSUtils.getPreferredCustomService?.();
+    if (preferredServiceId) {
+      const preferred = services.find((s) => s.id === preferredServiceId);
+      if (preferred) {
+        return isLoopbackUrl(preferred.baseUrl) ? LOOPBACK_MAX_LOOKAHEAD_SENTENCES : null;
+      }
+    }
+    if (services.length > 0 && services.every((s) => isLoopbackUrl(s.baseUrl))) {
+      return LOOPBACK_MAX_LOOKAHEAD_SENTENCES;
+    }
+    return null;
+  }
+
   async synthesize(
     req: SpeechSynthesisRequest,
     signal: AbortSignal,
@@ -625,6 +661,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     if (signal.aborted) throw abortError();
     const { service, voice } = resolved;
     const isLocalOnly = isLocalOnlyCustomService(service);
+    const isMiniMax = isMiniMaxCustomService(service);
     const isMiMo = isMiMoService(service);
     const isFish = isFishService(service);
     const isElevenLabs = isElevenLabsService(service);
@@ -690,6 +727,13 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
             { serviceId: service.id, voiceId: req.voice, localOnly: true, cause: err },
           );
         }
+        if (isMiniMax) {
+          throw new TTSVoiceFatalError(
+            'upstream_timeout',
+            `${service.name}: upstream request failed or timed out`,
+            { serviceId: service.id, voiceId: req.voice, localOnly: false, cause: err },
+          );
+        }
         throw err;
       }
       if (!res.ok) {
@@ -706,6 +750,18 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
         const message = `${service.name}: HTTP ${res.status}${detail ? ` ${detail}` : ''}`;
         if (res.status === 404 && errorCode === 'unknown_voice') {
           throw new TTSVoiceFatalError('unknown_voice', message, {
+            serviceId: service.id,
+            voiceId: req.voice,
+            status: res.status,
+            localOnly: isLocalOnly,
+          });
+        }
+        if (
+          res.status === 504 ||
+          errorCode === 'minimax_upstream_timeout' ||
+          (isMiniMax && res.status === 408)
+        ) {
+          throw new TTSVoiceFatalError('upstream_timeout', message, {
             serviceId: service.id,
             voiceId: req.voice,
             status: res.status,
@@ -729,6 +785,14 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
             voiceId: req.voice,
             status: res.status,
             localOnly: true,
+          });
+        }
+        if (isMiniMax && (res.status >= 500 || TRANSIENT_STATUSES.has(res.status))) {
+          throw new TTSVoiceFatalError('service_error', message, {
+            serviceId: service.id,
+            voiceId: req.voice,
+            status: res.status,
+            localOnly: false,
           });
         }
         if (res.status < 500 && !TRANSIENT_STATUSES.has(res.status)) {

@@ -8,6 +8,10 @@ export interface TTSMessageEvent {
   message?: string;
   mark?: string;
   error?: unknown;
+  /** Actual voice of the chunk becoming audible (emitted on 'boundary'). */
+  voiceId?: string;
+  /** Session reading voice for the chunk (distinct from character role voices). */
+  readingVoiceId?: string;
 }
 
 // What the active engine can actually do, so the controller and UI degrade
@@ -77,7 +81,11 @@ export interface TTSClient {
   // persistent cache.
   getSectionDurations?(section: number, roleVoices: string[]): Promise<Map<number, number>>;
   getVoiceId(): string;
+  getAudibleVoiceId?(): string | null;
   getSpeakingLang(): string;
+  // Unified upcoming sentence lookahead cap ahead of the audible cursor
+  // (e.g. 2 for loopback local endpoints; null/undefined for default).
+  getMaxLookaheadSentences?(): number | null;
   // Playback position within the currently audible sentence, in trimmed media
   // seconds at rate 1.0, clamped to [0, sentenceDuration]. Only meaningful
   // when capabilities.mediaClock is true; the section timeline treats absence

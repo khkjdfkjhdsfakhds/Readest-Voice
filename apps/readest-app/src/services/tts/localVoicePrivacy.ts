@@ -33,6 +33,7 @@ export type TTSFatalErrorCode =
   | 'local_service_unavailable'
   | 'local_language_mismatch'
   | 'local_privacy_blocked'
+  | 'upstream_timeout'
   | 'service_error';
 
 export interface TTSPlaybackError {
@@ -176,6 +177,34 @@ export const isLocalTTSHubService = (
   } catch {
     return false;
   }
+};
+
+/**
+ * Whether `service` targets a MiniMax cloud endpoint (either via our local
+ * hub's `/engines/minimax-*` bridge or directly via MiniMax's API host).
+ * Ambiguous timeouts / 5xx failures on MiniMax must NEVER be blindly retried
+ * client-side to prevent double-billing.
+ */
+export const isMiniMaxCustomService = (
+  service: Pick<CustomTTSService, 'id' | 'baseUrl'> | null | undefined,
+): boolean => {
+  if (!service) return false;
+  if (service.id === CLOUD_MINIMAX_TURBO_SERVICE_ID || service.id === CLOUD_MINIMAX_HD_SERVICE_ID) {
+    return true;
+  }
+  try {
+    const parsed = new URL(service.baseUrl);
+    if (/(^|\.)(minimax\.io|minimaxi\.com)$/i.test(parsed.hostname)) return true;
+    if (
+      isLoopbackHost(parsed.hostname) &&
+      /\/engines\/minimax-[^/]+(?:\/|$)/i.test(parsed.pathname)
+    ) {
+      return true;
+    }
+  } catch {
+    // Invalid URL.
+  }
+  return false;
 };
 
 /**
