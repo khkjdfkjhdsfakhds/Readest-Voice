@@ -748,6 +748,16 @@ export interface SystemSettings {
   translationPrompts?: TranslationPrompt[];
   /** User OpenAI-compatible speech services; synced as `custom_tts`. */
   customTTSServices?: CustomTTSService[];
+  /**
+   * Canonical custom TTS preset IDs already seeded once on this Voice build
+   * install, so user deletions never resurrect across restarts or windows.
+   */
+  seededCustomTTSPresetIds?: string[];
+  /**
+   * Per-service deletion timestamps (`serviceId -> deletedAt`) used to merge
+   * custom TTS deletions safely across concurrent multi-window settings saves.
+   */
+  customTTSDeletedIds?: Record<string, number>;
   /** Saved sites for the "From Web Browser" import (#5775). Device-local. */
   webSources?: WebSource[];
   /** Additional image-search engines for the cover editor. Device-local. */

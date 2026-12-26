@@ -1,4 +1,5 @@
 export * from './types';
+export * from './localVoicePrivacy';
 export * from './TTSClient';
 export * from './WebSpeechClient';
 export * from './EdgeTTSClient';

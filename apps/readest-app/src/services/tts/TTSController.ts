@@ -49,7 +49,16 @@ import { BufferedTTSClient } from './BufferedTTSClient';
 import { createBookTTSCacheStore } from './providers/bookCacheStore';
 import { CachingProvider, type SectionMark } from './providers/cache';
 import { ReadestVoiceProvider } from './providers/readest';
-import { OpenAICompatibleSpeechProvider } from './providers/openaiCompatible';
+import {
+  CUSTOM_TTS_PROVIDER_ID,
+  OpenAICompatibleSpeechProvider,
+} from './providers/openaiCompatible';
+import {
+  isLocalOnlyServiceId,
+  parseCustomVoiceId,
+  type TTSPlaybackError,
+  TTSVoiceFatalError,
+} from './localVoicePrivacy';
 import type { CustomTTSService } from '@/types/customTTS';
 import { getSignedInToken, isCustomTTSAllowed } from '@/utils/access';
 import { SectionTimeline, TimelineSentence } from './SectionTimeline';
@@ -453,6 +462,9 @@ export class TTSController extends EventTarget {
   ttsTargetLang: string = '';
   // The clients whose init succeeded, in priority order.
   #availableClients: TTSClient[] = [];
+  // Active local-only service ID when strict fail-closed privacy lock is engaged.
+  #lockedLocalOnlyServiceId: string | null = null;
+  #lastError: TTSPlaybackError | null = null;
 
   options: TTSHighlightOptions = { style: 'highlight', color: 'gray' };
 
@@ -525,6 +537,76 @@ export class TTSController extends EventTarget {
   // unrecoverable error). Rate/voice/navigation restarts never set this.
   get terminated(): boolean {
     return this.#terminated;
+  }
+
+  get lockedLocalOnlyServiceId(): string | null {
+    return this.#lockedLocalOnlyServiceId;
+  }
+
+  get isLocalOnlyLocked(): boolean {
+    return this.#lockedLocalOnlyServiceId !== null;
+  }
+
+  get lastError(): TTSPlaybackError | null {
+    return this.#lastError;
+  }
+
+  clearLastError(): void {
+    this.#lastError = null;
+  }
+
+  #applyLocalOnlyLock(serviceId: string | null): void {
+    this.#lockedLocalOnlyServiceId = serviceId;
+    this.ttsCustomClient.setLockedServiceId(serviceId);
+  }
+
+  #isKnownLocalOnlyService(serviceId: string | null | undefined): boolean {
+    if (!serviceId) return false;
+    return (
+      isLocalOnlyServiceId(serviceId, this.#customTTSServices()) ||
+      !!TTSUtils.isRememberedLocalOnlyService?.(serviceId)
+    );
+  }
+
+  #resolveLockedLocalService(
+    lang?: string,
+    preferredClientOverride?: string | null,
+  ): string | null {
+    const preferredClient =
+      preferredClientOverride !== undefined
+        ? preferredClientOverride
+        : TTSUtils.getPreferredClient(lang);
+    if (preferredClient !== CUSTOM_TTS_PROVIDER_ID) return null;
+    const explicit = TTSUtils.getPreferredCustomService?.(lang);
+    if (explicit) return this.#isKnownLocalOnlyService(explicit) ? explicit : null;
+    const voiceFromLang = lang ? TTSUtils.getPreferredVoice(CUSTOM_TTS_PROVIDER_ID, lang) : null;
+    const voiceFromMul = TTSUtils.getPreferredVoice(CUSTOM_TTS_PROVIDER_ID, MULTILINGUAL_LANG);
+    const parsed = parseCustomVoiceId(voiceFromLang ?? voiceFromMul);
+    if (parsed && this.#isKnownLocalOnlyService(parsed.serviceId)) {
+      return parsed.serviceId;
+    }
+    return null;
+  }
+
+  #toLocalPlaybackError(err: unknown, message?: string): TTSPlaybackError | null {
+    if (err instanceof TTSVoiceFatalError && (err.localOnly || this.isLocalOnlyLocked)) {
+      return { ...err.toPlaybackError(), localOnly: true };
+    }
+    if (!this.isLocalOnlyLocked) return null;
+    return {
+      code: 'local_hub_unreachable',
+      message: message || (err instanceof Error ? err.message : String(err ?? 'Local TTS error')),
+      serviceId: this.#lockedLocalOnlyServiceId ?? undefined,
+      localOnly: true,
+    };
+  }
+
+  async #pauseWithLocalError(playbackError: TTSPlaybackError): Promise<void> {
+    this.#lastError = playbackError;
+    await this.stop();
+    this.state = 'stop-paused';
+    this.#syncAudioKeepAlive();
+    this.dispatchEvent(new CustomEvent('tts-error', { detail: playbackError }));
   }
 
   // The live text instance: prefer the view's mirror (the public surface
@@ -818,7 +900,16 @@ export class TTSController extends EventTarget {
     }
     this.ttsClient = availableClients[0] || this.ttsWebClient;
     const preferredClientName = TTSUtils.getPreferredClient();
-    if (preferredClientName) {
+    const lockedLocalService = this.#resolveLockedLocalService(
+      this.ttsLang || undefined,
+      preferredClientName,
+    );
+    this.#applyLocalOnlyLock(lockedLocalService);
+    if (lockedLocalService) {
+      // Strict fail-closed privacy lock: stay on the custom client even if
+      // the local hub is offline or the service was disabled/removed.
+      this.ttsClient = this.ttsCustomClient;
+    } else if (preferredClientName) {
       const preferredClient = availableClients.find(
         (client) => client.name === preferredClientName,
       );
@@ -1590,6 +1681,7 @@ export class TTSController extends EventTarget {
   // Downloads synthesize with the engine the reader listens with: Readest
   // Voice or a custom service when one is active, Edge otherwise.
   #downloadClient(): BufferedTTSClient {
+    if (this.isLocalOnlyLocked) return this.ttsCustomClient;
     if (this.ttsClient === this.ttsReadestClient) return this.ttsReadestClient;
     if (this.ttsClient === this.ttsCustomClient) return this.ttsCustomClient;
     return this.ttsEdgeClient;
@@ -1601,6 +1693,32 @@ export class TTSController extends EventTarget {
     const preferred = TTSUtils.getPreferredClient(lang);
     const storage = this.#cacheStore?.canStoreDownloads();
     this.ttsLang = lang;
+    const lockedLocalService =
+      this.#lockedLocalOnlyServiceId ?? this.#resolveLockedLocalService(lang, preferred);
+    if (lockedLocalService) {
+      this.#applyLocalOnlyLock(lockedLocalService);
+      const [available] = await Promise.all([
+        storage,
+        withinEngineTimeout(this.ttsCustomClient.init(), false),
+      ]);
+      if (!available) {
+        throw new TTSVoiceFatalError('local_service_unavailable', 'Audio downloads unavailable', {
+          serviceId: lockedLocalService,
+          localOnly: true,
+        });
+      }
+      this.ttsCustomClient.setPrimaryLang(lang);
+      const voice = await this.ttsCustomClient.selectDownloadVoice(this.ttsTargetLang || lang);
+      if (!voice) {
+        throw new TTSVoiceFatalError(
+          'local_hub_unreachable',
+          `Local TTS service "${lockedLocalService}" is unavailable for downloads`,
+          { serviceId: lockedLocalService, localOnly: true },
+        );
+      }
+      this.ttsClient = this.ttsCustomClient;
+      return { provider: this.ttsCustomClient.providerLabel, voice };
+    }
     for (const client of [this.ttsReadestClient, this.ttsCustomClient, this.ttsEdgeClient]) {
       if (client !== this.ttsEdgeClient && client.name !== preferred) continue;
       const [available, initialized] = await Promise.all([
@@ -2433,10 +2551,19 @@ export class TTSController extends EventTarget {
     }
   }
 
-  async preloadSSML(ssml: string | undefined, signal: AbortSignal) {
-    if (!ssml) return;
+  async preloadSSML(
+    ssml: string | undefined,
+    signal: AbortSignal,
+  ): Promise<TTSPlaybackError | null> {
+    if (!ssml) return null;
     const iter = await this.ttsClient.speak(ssml, signal, true);
-    for await (const _ of iter);
+    for await (const ev of iter) {
+      if (ev.code === 'error') {
+        const localError = this.#toLocalPlaybackError(ev.error, ev.message);
+        if (localError) return localError;
+      }
+    }
+    return null;
   }
 
   async preloadNextSSML(count: number = 4) {
@@ -2524,7 +2651,8 @@ export class TTSController extends EventTarget {
     // as they arrive, so the paragraph read next must reach it first.
     const { signal } = this.#preloadAbort;
     for (const ssml of ssmls) {
-      await this.preloadSSML(ssml, signal);
+      const fatal = await this.preloadSSML(ssml, signal);
+      if (fatal) break;
     }
   }
 
@@ -2798,7 +2926,12 @@ export class TTSController extends EventTarget {
           } else {
             this.dispatchSpeakMark(marks[0], true);
           }
-          await this.preloadSSML(ssml, signal);
+          const preloadLocalError = await this.preloadSSML(ssml, signal);
+          if (preloadLocalError) {
+            resolve();
+            await this.#pauseWithLocalError(preloadLocalError);
+            return;
+          }
         }
         if (signal.aborted) return;
         // Paused while the utterance loaded: the engine had nothing to pause
@@ -2812,6 +2945,8 @@ export class TTSController extends EventTarget {
           signal,
         );
         let lastCode;
+        let lastErrorMessage: string | undefined;
+        let lastErrorObj: unknown;
         // A step mode switched on mid-paragraph still has to stop where the
         // sentence now sounding ends: on its 'end' (engines that speak mark by
         // mark), or else at the next sentence's boundary.
@@ -2828,7 +2963,7 @@ export class TTSController extends EventTarget {
         // waits on the network; the next paragraphs should not).
         const preloadTimer = setTimeout(preloadNext, PRELOAD_NEXT_AFTER_MS);
         signal.addEventListener('abort', () => clearTimeout(preloadTimer), { once: true });
-        for await (const { code, mark } of iter) {
+        for await (const { code, mark, message, error } of iter) {
           // Anything the iterator yields means the client is done waiting:
           // 'boundary' is the first audible chunk, 'end'/'error' resolve the
           // wait the other way.
@@ -2838,6 +2973,15 @@ export class TTSController extends EventTarget {
             return;
           }
           lastCode = code;
+          if (code === 'error') {
+            lastErrorMessage = message;
+            lastErrorObj = error;
+            clearTimeout(preloadTimer);
+            continue;
+          }
+          if (code === 'boundary') {
+            this.#lastError = null;
+          }
           // A system voice plays out a sentence paused near its end.
           const endedPaused = code === 'end' && (this.state as TTSState) === 'paused';
           if (oneTime || (this.state !== 'playing' && !endedPaused)) continue;
@@ -2903,17 +3047,26 @@ export class TTSController extends EventTarget {
           lastCode === 'error' &&
           !canSkipOnError &&
           !signal.aborted &&
-          this.state === 'playing' &&
-          !oneTime
+          this.state === 'playing'
         ) {
-          // A buffered client (Edge/Web) reported a synthesis error that
-          // survived its retries: offline with this sentence uncached, or a
-          // persistent service failure, with no online fallback available.
-          // Stop cleanly rather than skip to the end of the book or leave the
-          // controls wedged in 'playing'.
-          resolve();
-          this.#terminate('error');
-          await this.stop();
+          const localError = this.#toLocalPlaybackError(lastErrorObj, lastErrorMessage);
+          if (localError) {
+            // Strict local-only privacy lock: pause on the exact current sentence
+            // without terminating the session or falling back to cloud engines.
+            resolve();
+            await this.#pauseWithLocalError(localError);
+            return;
+          }
+          if (!oneTime) {
+            // A buffered client (Edge/Web) reported a synthesis error that
+            // survived its retries: offline with this sentence uncached, or a
+            // persistent service failure, with no online fallback available.
+            // Stop cleanly rather than skip to the end of the book or leave the
+            // controls wedged in 'playing'.
+            resolve();
+            this.#terminate('error');
+            await this.stop();
+          }
         }
         resolve();
       } catch (e) {
@@ -3152,6 +3305,7 @@ export class TTSController extends EventTarget {
   }
 
   async start() {
+    this.#lastError = null;
     this.#syncSilentAudio();
     // A page step reads its page once it is there: Play only says to play it.
     if (this.#loadingPage) {
@@ -3367,6 +3521,18 @@ export class TTSController extends EventTarget {
     // The engine chosen for this language (its default voice) wins over the
     // global one; the book's own narration wins over both.
     const preferred = TTSUtils.getPreferredClientForLang(lang);
+    // Once a local-only offline service is locked for this session (or selected
+    // for this language), never switch to Edge, Web Speech, Readest, or MiniMax
+    // on a language change or empty offline voice list.
+    const lockedForLang =
+      this.#lockedLocalOnlyServiceId ??
+      this.#resolveLockedLocalService(lang, preferred ?? TTSUtils.getPreferredClient());
+    if (lockedForLang) {
+      this.#applyLocalOnlyLock(lockedForLang);
+      if (!this.narrationActive) this.ttsClient = this.ttsCustomClient;
+      this.setPrimaryLang(lang);
+      return;
+    }
     const languageClient = this.#availableClients.find((client) => client.name === preferred);
     if (languageClient && !this.narrationActive) this.ttsClient = languageClient;
     // Readest Voice is a remembered choice, never a default: for a book in a
@@ -3411,7 +3577,19 @@ export class TTSController extends EventTarget {
     }
   }
 
-  async getVoices(lang: string) {
+  async refreshVoices(force = true): Promise<TTSVoice[]> {
+    if (!this.ttsCustomClient.initialized) {
+      await withinEngineTimeout(this.ttsCustomClient.init(), false);
+    }
+    if (this.ttsCustomClient.initialized) {
+      this.ttsCustomVoices = await this.ttsCustomClient.refreshVoices(force);
+    } else {
+      this.ttsCustomVoices = [];
+    }
+    return this.ttsCustomVoices;
+  }
+
+  async getVoices(lang: string, options?: { forceRefresh?: boolean }) {
     const ttsWebVoices = await this.ttsWebClient.getVoices(lang);
     const ttsEdgeVoices = await this.ttsEdgeClient.getVoices(lang);
     const ttsNativeVoices = (await this.ttsNativeClient?.getVoices(lang)) ?? [];
@@ -3432,9 +3610,14 @@ export class TTSController extends EventTarget {
       ? await this.ttsMediaOverlayClient.getVoices(lang)
       : [];
     // Services the user set up themselves come next, hidden when unavailable.
-    // A service whose list failed to load as Read Aloud started is asked again.
+    // A service whose list failed to load as Read Aloud started is asked again;
+    // explicit forceRefresh re-queries local hubs with `?refresh=1`.
     if (this.ttsCustomClient.initialized) {
-      this.ttsCustomVoices = await this.ttsCustomClient.refreshVoices();
+      this.ttsCustomVoices = await this.ttsCustomClient.refreshVoices(
+        options?.forceRefresh ?? false,
+      );
+    } else if (options?.forceRefresh) {
+      await this.refreshVoices(true);
     }
     const ttsCustomVoices = this.ttsCustomClient.initialized
       ? (await this.ttsCustomClient.getVoices(lang)).filter((group) => group.voices.length > 0)
@@ -3452,6 +3635,7 @@ export class TTSController extends EventTarget {
   }
 
   async setVoice(voiceId: string, lang: string) {
+    this.#lastError = null;
     this.state = 'setvoice-paused';
     this.#withdrawPreloads();
 
@@ -3472,19 +3656,25 @@ export class TTSController extends EventTarget {
       this.dispatchEvent(new CustomEvent('tts-state-change', { detail: { state: this.state } }));
     }
     if (wantsNarration) {
+      this.#applyLocalOnlyLock(null);
       await this.ttsMediaOverlayClient.setRate(this.ttsRate);
       TTSUtils.setPreferredVoice(this.ttsMediaOverlayClient.name, lang, voiceId);
       this.#sectionTimeline?.setVoice(this.ttsMediaOverlayClient.getVoiceId());
       return;
     }
 
+    const parsedCustom = parseCustomVoiceId(voiceId);
+    const targetIsLocalOnly =
+      !!parsedCustom && this.#isKnownLocalOnlyService(parsedCustom.serviceId);
+
     // Never for the engine-default voice (''): Edge and native treat it as
     // "any enabled voice", and matching it here would move a paying reader who
     // never chose Readest Voice onto it.
     const useCustomTTS =
       voiceId !== '' &&
-      this.ttsCustomClient.initialized &&
-      this.ttsCustomVoices.some((voice) => voice.id === voiceId);
+      (targetIsLocalOnly ||
+        (this.ttsCustomClient.initialized &&
+          this.ttsCustomVoices.some((voice) => voice.id === voiceId)));
     const useReadestTTS =
       voiceId !== '' &&
       this.ttsReadestClient.initialized &&
@@ -3496,21 +3686,31 @@ export class TTSController extends EventTarget {
       (voice) => (voiceId === '' || voice.id === voiceId) && !voice.disabled,
     );
     if (useCustomTTS) {
+      if (targetIsLocalOnly && parsedCustom) {
+        TTSUtils.markLocalOnlyCustomService?.(parsedCustom.serviceId);
+        this.#applyLocalOnlyLock(parsedCustom.serviceId);
+      } else {
+        this.#applyLocalOnlyLock(null);
+      }
       this.ttsClient = this.ttsCustomClient;
       await this.ttsClient.setRate(this.ttsRate);
     } else if (useReadestTTS) {
+      this.#applyLocalOnlyLock(null);
       this.ttsClient = this.ttsReadestClient;
       await this.ttsClient.setRate(this.ttsRate);
     } else if (useEdgeTTS) {
+      this.#applyLocalOnlyLock(null);
       this.ttsClient = this.ttsEdgeClient;
       await this.ttsClient.setRate(this.ttsRate);
     } else if (useNativeTTS) {
       if (!this.ttsNativeClient) {
         throw new Error('Native TTS client is not available');
       }
+      this.#applyLocalOnlyLock(null);
       this.ttsClient = this.ttsNativeClient;
       await this.ttsClient.setRate(this.ttsRate);
     } else {
+      this.#applyLocalOnlyLock(null);
       this.ttsClient = this.ttsWebClient;
       await this.ttsClient.setRate(this.ttsRate);
     }
@@ -3959,6 +4159,14 @@ export class TTSController extends EventTarget {
     // `state === 'playing'` check then falls through to a no-op, and #speak's
     // auto-forward gate skips advancing to the next paragraph.
     if (e instanceof Error && (e.name === 'AbortError' || e.message === 'Aborted')) {
+      return;
+    }
+    const localError = this.#toLocalPlaybackError(e);
+    if (localError) {
+      this.#lastError = localError;
+      this.state = 'stop-paused';
+      this.#syncAudioKeepAlive();
+      this.dispatchEvent(new CustomEvent('tts-error', { detail: localError }));
       return;
     }
     console.error(e);

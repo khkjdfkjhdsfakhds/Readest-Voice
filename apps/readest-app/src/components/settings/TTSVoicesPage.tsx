@@ -1,16 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { MdClose, MdSearch } from 'react-icons/md';
+import { MdClose, MdRefresh, MdSearch } from 'react-icons/md';
 import { PiSpinner } from 'react-icons/pi';
 import { useAuth } from '@/context/AuthContext';
 import { useAppRouter } from '@/hooks/useAppRouter';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useVoicePreview } from '@/hooks/useVoicePreview';
 import { getBookProgress } from '@/store/readerProgressStore';
+import { getEnabledCustomTTSServices } from '@/store/customTTSStore';
+import { isLocalOnlyVoiceId, resolveVoicePreviewText } from '@/services/tts/localVoicePrivacy';
+import { CUSTOM_TTS_PROVIDER_ID } from '@/services/tts/providers/openaiCompatible';
+import { asTTSController, ttsSessionManager } from '@/services/tts/TTSSessionManager';
 import type { TTSVoice, TTSVoicesGroup } from '@/services/tts/types';
-import { MULTILINGUAL_LANG } from '@/services/tts/types';
 import { TTSUtils } from '@/services/tts/TTSUtils';
 import type { VoiceLibrary } from '@/services/tts/voiceLibrary';
-import { getPagePreviewText, getSampleText } from '@/services/tts/voicePreviewText';
+import { getPagePreviewText } from '@/services/tts/voicePreviewText';
 import { navigateToLogin, navigateToProfile } from '@/utils/nav';
 import VoiceList, { getVoiceLanguageName } from '@/components/tts/VoiceList';
 import { BoxedList, SettingsRow, SettingsSelect } from './primitives';
@@ -56,7 +59,16 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
   const [groups, setGroups] = useState<TTSVoicesGroup[] | null>(null);
   const [section, setSection] = useState(initialSection);
   const [query, setQuery] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshTick, setRefreshTick] = useState(0);
   const [defaultVoice, setDefaultVoice] = useState(() => TTSUtils.getDefaultVoice(initialLang));
+
+  useEffect(() => {
+    if (!library?.subscribe) return;
+    return library.subscribe(() => {
+      setRefreshTick((tick) => tick + 1);
+    });
+  }, [library]);
 
   useEffect(() => {
     if (!library) return;
@@ -66,7 +78,21 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
     return () => {
       current = false;
     };
-  }, [library, lang]);
+  }, [library, lang, refreshTick]);
+
+  const handleRefreshVoices = async () => {
+    if (!library?.refreshVoices || refreshing) return;
+    preview.stop();
+    setRefreshing(true);
+    try {
+      await library.refreshVoices(true);
+      const updated = await library.getVoices(lang);
+      setGroups(updated);
+      onDefaultChange();
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   // The section picked while this language has it, else every engine.
   const activeSection = groups?.some((group) => sectionKey(group) === section) ? section : '';
@@ -83,14 +109,25 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
   ];
 
   // With a book open, the page being read, else a sample in the voice's
-  // language; a multilingual voice reads the chosen language's.
+  // language; while a local-only privacy-locked service is active/default,
+  // cloud previews default to the built-in safe sample sentence.
   const preview = useVoicePreview(
-    (voice: TTSVoice) => {
-      const voiceLang = voice.lang === MULTILINGUAL_LANG ? lang : voice.lang;
+    (voice: TTSVoice, group: TTSVoicesGroup) => {
+      const customServices = getEnabledCustomTTSServices();
+      const activeController = asTTSController(ttsSessionManager.getActiveSession()?.controller);
+      const localPrivacyLocked =
+        (defaultVoice?.engine === CUSTOM_TTS_PROVIDER_ID &&
+          isLocalOnlyVoiceId(defaultVoice.voiceId, customServices)) ||
+        !!activeController?.isLocalOnlyLocked;
       const pageText = bookKey ? getPagePreviewText(getBookProgress(bookKey)?.range, lang) : null;
-      return pageText
-        ? { text: pageText, lang }
-        : { text: getSampleText(voiceLang), lang: voiceLang };
+      return resolveVoicePreviewText({
+        engine: group.engine,
+        voice,
+        bookLang: lang,
+        pageText,
+        localPrivacyLocked,
+        customServices,
+      });
     },
     () => onLeave(activeSection),
   );
@@ -184,6 +221,20 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
               aria-label={_('Clear')}
             >
               <MdClose className='text-base-content/60 h-4 w-4' />
+            </button>
+          )}
+          {library?.refreshVoices && (
+            <button
+              type='button'
+              onClick={() => void handleRefreshVoices()}
+              disabled={refreshing}
+              className='btn btn-ghost h-8 min-h-8 w-8 shrink-0 p-0'
+              title={_('Refresh Voices')}
+              aria-label={_('Refresh Voices')}
+            >
+              <MdRefresh
+                className={`text-base-content/70 h-4 w-4${refreshing ? ' animate-spin' : ''}`}
+              />
             </button>
           )}
         </div>

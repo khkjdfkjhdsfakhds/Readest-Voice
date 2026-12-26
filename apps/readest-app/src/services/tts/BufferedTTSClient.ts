@@ -28,6 +28,7 @@ import {
   SpeechSynthesisRequest,
   SpeechSynthesisResult,
 } from './providers/types';
+import { TTSVoiceFatalError } from './localVoicePrivacy';
 import { TTSAudioBuffer, WebAudioPlayer, WebAudioPlayerEvent } from './WebAudioPlayer';
 
 // The generic buffered TTS client: one SpeechProvider synthesizes compressed
@@ -81,7 +82,7 @@ type SpeakQueueEvent =
   | { kind: 'chunk-start'; index: number }
   | { kind: 'chunk-skip'; markName: string }
   | { kind: 'session-end' }
-  | { kind: 'error'; message: string };
+  | { kind: 'error'; message: string; error?: unknown };
 
 class AsyncQueue<T> {
   #items: T[] = [];
@@ -111,6 +112,7 @@ export class BufferedTTSClient implements TTSClient {
   #primaryLang = 'en';
   #speakingLang = '';
   #currentVoiceId = '';
+  #lockedServiceId: string | null = null;
   #downloadVoice?: { lang: string; id: string };
   #rate = 1.0;
   #pitch = 1.0;
@@ -158,9 +160,12 @@ export class BufferedTTSClient implements TTSClient {
     return this.initialized;
   }
 
-  // Lists the provider's voices again, for a list that failed to load at init.
-  async refreshVoices(): Promise<TTSVoice[]> {
-    this.voices = await this.provider.getAllVoices();
+  // Lists the provider's voices again, for a list that failed to load at init
+  // or when the user requests an explicit force refresh (`force = true`).
+  async refreshVoices(force = false): Promise<TTSVoice[]> {
+    this.voices = this.provider.refreshVoices
+      ? await this.provider.refreshVoices(force)
+      : await this.provider.getAllVoices();
     return this.getAllVoices();
   }
 
@@ -220,18 +225,132 @@ export class BufferedTTSClient implements TTSClient {
     }
   };
 
+  setLockedServiceId(serviceId: string | null): void {
+    this.#lockedServiceId = serviceId;
+  }
+
+  getLockedServiceId(): string | null {
+    return this.#lockedServiceId;
+  }
+
   // A library batch keeps the voice shown when it was queued, even if
   // playback changes the saved preference between sentences.
   async selectDownloadVoice(lang: string) {
     const id = await this.getVoiceIdFromLang(lang);
     if (!id) return;
+    if (this.#lockedServiceId) {
+      const state = this.provider.inspectServiceState?.(this.#lockedServiceId);
+      if (state && !state.enabled) {
+        throw new TTSVoiceFatalError(
+          'local_service_disabled',
+          `Local TTS service "${this.#lockedServiceId}" is disabled or removed`,
+          { serviceId: this.#lockedServiceId, voiceId: id, localOnly: true },
+        );
+      }
+      if (state?.offline) {
+        throw new TTSVoiceFatalError(
+          'local_hub_unreachable',
+          `Local TTS service "${this.#lockedServiceId}" is unreachable`,
+          { serviceId: this.#lockedServiceId, voiceId: id, localOnly: true },
+        );
+      }
+    }
     this.#downloadVoice = { lang: speechLangCode(lang), id };
     return this.voices.find((voice) => voice.id === id);
+  }
+
+  #resolveLockedLocalVoice(lang: string, lockedServiceId: string): string {
+    const state = this.provider.inspectServiceState?.(lockedServiceId);
+    if (state && !state.enabled) {
+      throw new TTSVoiceFatalError(
+        'local_service_disabled',
+        `Local TTS service "${lockedServiceId}" is disabled or removed`,
+        { serviceId: lockedServiceId, localOnly: true },
+      );
+    }
+
+    const prefix = `${lockedServiceId}:`;
+    const serviceVoices = this.voices.filter((v) => v.id.startsWith(prefix) && !v.disabled);
+    const code = speechLangCode(lang);
+    const matchesLang = (v: TTSVoice) =>
+      v.lang === MULTILINGUAL_LANG || (!!code && speechLangCode(v.lang) === code);
+
+    const preferredForLang = TTSUtils.getPreferredVoice(this.name, lang);
+    const preferredMul = TTSUtils.getPreferredVoice(this.name, MULTILINGUAL_LANG);
+    const preferred =
+      (preferredForLang?.startsWith(prefix) ? preferredForLang : null) ??
+      (preferredMul?.startsWith(prefix) ? preferredMul : null);
+
+    if (preferred) {
+      const listed = serviceVoices.find((v) => v.id === preferred);
+      if (listed) {
+        if (matchesLang(listed)) return listed.id;
+        throw new TTSVoiceFatalError(
+          'local_language_mismatch',
+          `Local TTS service "${lockedServiceId}" has no voice for language "${lang}"`,
+          { serviceId: lockedServiceId, voiceId: preferred, localOnly: true },
+        );
+      }
+      if (state?.offline) {
+        // Offline cold start / unreachable hub: return preferred ID so cache
+        // hits can still replay and cache misses fail closed with local_hub_unreachable.
+        return preferred;
+      }
+      if (!this.initialized) {
+        throw new TTSVoiceFatalError(
+          'local_service_disabled',
+          `Local TTS service "${lockedServiceId}" is disabled or unavailable`,
+          { serviceId: lockedServiceId, voiceId: preferred, localOnly: true },
+        );
+      }
+      throw new TTSVoiceFatalError(
+        'unknown_voice',
+        `Selected local voice "${preferred}" is no longer available`,
+        { serviceId: lockedServiceId, voiceId: preferred, status: 404, localOnly: true },
+      );
+    }
+
+    const matchingVoices = serviceVoices.filter(matchesLang);
+    if (matchingVoices.length > 0) {
+      return matchingVoices[0]!.id;
+    }
+
+    if (serviceVoices.length === 0) {
+      if (state?.offline) {
+        if (this.#currentVoiceId.startsWith(prefix)) return this.#currentVoiceId;
+        throw new TTSVoiceFatalError(
+          'local_hub_unreachable',
+          `Local TTS service "${lockedServiceId}" is unreachable`,
+          { serviceId: lockedServiceId, localOnly: true },
+        );
+      }
+      if (!this.initialized) {
+        throw new TTSVoiceFatalError(
+          'local_service_disabled',
+          `Local TTS service "${lockedServiceId}" is disabled or unavailable`,
+          { serviceId: lockedServiceId, localOnly: true },
+        );
+      }
+      throw new TTSVoiceFatalError(
+        'unknown_voice',
+        `Local TTS service "${lockedServiceId}" has no available voices`,
+        { serviceId: lockedServiceId, status: 404, localOnly: true },
+      );
+    }
+
+    throw new TTSVoiceFatalError(
+      'local_language_mismatch',
+      `Local TTS service "${lockedServiceId}" has no voice for language "${lang}"`,
+      { serviceId: lockedServiceId, localOnly: true },
+    );
   }
 
   getVoiceIdFromLang = async (lang: string) => {
     if (this.#downloadVoice && speechLangCode(lang) === this.#downloadVoice.lang) {
       return this.#downloadVoice.id;
+    }
+    if (this.#lockedServiceId) {
+      return this.#resolveLockedLocalVoice(lang, this.#lockedServiceId);
     }
     // A multilingual voice is remembered under its own language and reads any.
     const preferredVoiceId =
@@ -259,10 +378,21 @@ export class BufferedTTSClient implements TTSClient {
 
   // The voice for a sentence, or for a part of one: its character's where this
   // engine reads the language with it, else the language's.
-  #voiceFor = async (lang: string, roleVoice?: string) =>
-    roleVoice && offersVoice(await this.getVoices(lang), roleVoice)
+  #voiceFor = async (lang: string, roleVoice?: string) => {
+    if (this.#lockedServiceId) {
+      if (
+        roleVoice &&
+        roleVoice.startsWith(`${this.#lockedServiceId}:`) &&
+        offersVoice(await this.getVoices(lang), roleVoice)
+      ) {
+        return roleVoice;
+      }
+      return this.getVoiceIdFromLang(lang);
+    }
+    return roleVoice && offersVoice(await this.getVoices(lang), roleVoice)
       ? roleVoice
       : this.getVoiceIdFromLang(lang);
+  };
 
   async *speak(ssml: string, signal: AbortSignal, preload = false) {
     const { marks } = parseSSMLMarks(ssml, this.#primaryLang);
@@ -352,7 +482,7 @@ export class BufferedTTSClient implements TTSClient {
           yield { code: 'end', message: 'Speak finished' } as TTSMessageEvent;
           return;
         } else {
-          yield { code: 'error', message: event.message } as TTSMessageEvent;
+          yield { code: 'error', message: event.message, error: event.error } as TTSMessageEvent;
           return;
         }
       }
@@ -426,21 +556,36 @@ export class BufferedTTSClient implements TTSClient {
   }
 
   async *#preload(marks: TTSMark[], signal: AbortSignal) {
-    await this.#noteParts(marks);
+    try {
+      await this.#noteParts(marks);
+    } catch (err) {
+      if (err instanceof SpeechSynthesisFatalError) {
+        yield { code: 'error', message: err.message, error: err } as TTSMessageEvent;
+        return;
+      }
+      console.warn('Error noting parts during preload', err);
+    }
     // The lookahead cannot see past the current paragraph: hint each upcoming
     // paragraph's first minute at background priority, and let the scheduler's
     // lookahead do the rest once the paragraph starts.
     if (this.provider.prefetch) {
-      const reqs = await this.#requestsFor(await this.#marksAhead(marks, 0, PRELOAD_AHEAD_SEC));
-      if (reqs.length && !signal.aborted) {
-        const first = reqs[0];
-        this.provider.prefetch(reqs, 'listen', signal, {
-          background: true,
-          onDelivered: (req, result) => {
-            this.#onPrefetchDelivered(req, result);
-            if (req === first && !signal.aborted) this.#prepareAhead(req, result.audio);
-          },
-        });
+      try {
+        const reqs = await this.#requestsFor(await this.#marksAhead(marks, 0, PRELOAD_AHEAD_SEC));
+        if (reqs.length && !signal.aborted) {
+          const first = reqs[0];
+          this.provider.prefetch(reqs, 'listen', signal, {
+            background: true,
+            onDelivered: (req, result) => {
+              this.#onPrefetchDelivered(req, result);
+              if (req === first && !signal.aborted) this.#prepareAhead(req, result.audio);
+            },
+          });
+        }
+      } catch (err) {
+        if (err instanceof SpeechSynthesisFatalError) {
+          yield { code: 'error', message: err.message, error: err } as TTSMessageEvent;
+          return;
+        }
       }
       yield { code: 'end', message: 'Preload finished' } as TTSMessageEvent;
       return;
@@ -452,9 +597,9 @@ export class BufferedTTSClient implements TTSClient {
     for (let i = 0; i < Math.min(maxImmediate, marks.length); i++) {
       if (signal.aborted) break;
       const mark = marks[i]!;
-      const voiceId = await this.#voiceFor(mark.language, mark.voice);
-      this.#currentVoiceId = await this.getVoiceIdFromLang(mark.language);
       try {
+        const voiceId = await this.#voiceFor(mark.language, mark.voice);
+        this.#currentVoiceId = await this.getVoiceIdFromLang(mark.language);
         const audio = await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal);
         if (audio) this.#recordDurations(voiceId, mark.text, audio.boundaries);
         if (audio && i === 0 && !signal.aborted) {
@@ -462,6 +607,10 @@ export class BufferedTTSClient implements TTSClient {
           this.#prepareAhead(req, audio.data);
         }
       } catch (err) {
+        if (err instanceof SpeechSynthesisFatalError) {
+          yield { code: 'error', message: err.message, error: err } as TTSMessageEvent;
+          return;
+        }
         console.warn('Error preloading mark', i, err);
       }
     }
@@ -480,6 +629,7 @@ export class BufferedTTSClient implements TTSClient {
             );
             if (audio) this.#recordDurations(voiceId, mark.text, audio.boundaries);
           } catch (err) {
+            if (err instanceof SpeechSynthesisFatalError) break;
             console.warn('Error preloading mark (bg)', i, err);
           }
         }
@@ -527,8 +677,9 @@ export class BufferedTTSClient implements TTSClient {
           audio = await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal);
         } catch (error) {
           if (error instanceof SpeechSynthesisFatalError) {
-            // Nothing later can succeed either (e.g. the daily quota is used up).
-            queue.push({ kind: 'error', message: error.message });
+            // Nothing later can succeed either (e.g. the daily quota is used up,
+            // or a strict local-only privacy lock error occurred).
+            queue.push({ kind: 'error', message: error.message, error });
             return;
           }
           if (error instanceof SpeechSynthesisPermanentError) {
@@ -628,7 +779,7 @@ export class BufferedTTSClient implements TTSClient {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      queue.push({ kind: 'error', message });
+      queue.push({ kind: 'error', message, error });
     }
   }
 
@@ -809,6 +960,8 @@ export class BufferedTTSClient implements TTSClient {
     const selectedVoice = this.voices.find((v) => v.id === voice);
     if (selectedVoice) {
       this.#currentVoiceId = selectedVoice.id;
+    } else if (this.#lockedServiceId && voice.startsWith(`${this.#lockedServiceId}:`)) {
+      this.#currentVoiceId = voice;
     }
   }
 

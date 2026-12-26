@@ -1,4 +1,5 @@
 import { mergeBookshelfStates } from '@/services/bookshelves/state';
+import { mergeCustomTTSState } from '@/services/tts/localVoicePrivacy';
 import i18n from '@/i18n/i18n';
 import { create } from 'zustand';
 import { SystemSettings } from '@/types/settings';
@@ -48,18 +49,33 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   requestedPanel: null,
   requestedSubPage: null,
   setSettings: (settings) =>
-    set((state) => ({
-      // An unrelated `{ ...settings, someField }` write carries the very state
-      // already stored, so skip the merge and keep the reference stable — the
-      // library memoizes whole-shelf derivations on it.
-      settings:
-        state.settings.bookshelves && state.settings.bookshelves !== settings.bookshelves
-          ? {
-              ...settings,
-              bookshelves: mergeBookshelfStates(state.settings.bookshelves, settings.bookshelves),
-            }
-          : settings,
-    })),
+    set((state) => {
+      const needsBookshelfMerge =
+        !!state.settings.bookshelves && state.settings.bookshelves !== settings.bookshelves;
+      const needsCustomTTSMerge =
+        state.settings !== settings &&
+        (state.settings.customTTSServices !== settings.customTTSServices ||
+          state.settings.seededCustomTTSPresetIds !== settings.seededCustomTTSPresetIds ||
+          state.settings.customTTSDeletedIds !== settings.customTTSDeletedIds) &&
+        (!!state.settings.customTTSDeletedIds ||
+          !!settings.customTTSDeletedIds ||
+          !!state.settings.seededCustomTTSPresetIds ||
+          !!settings.seededCustomTTSPresetIds);
+      if (!needsBookshelfMerge && !needsCustomTTSMerge) {
+        return { settings };
+      }
+      return {
+        settings: {
+          ...settings,
+          ...(needsBookshelfMerge
+            ? {
+                bookshelves: mergeBookshelfStates(state.settings.bookshelves, settings.bookshelves),
+              }
+            : {}),
+          ...(needsCustomTTSMerge ? mergeCustomTTSState(state.settings, settings) : {}),
+        },
+      };
+    }),
   saveSettings: async (envConfig: EnvConfigType, settings: SystemSettings) => {
     const appService = await envConfig.getAppService();
     await appService.saveSettings(settings);

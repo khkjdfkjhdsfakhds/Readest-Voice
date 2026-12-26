@@ -222,7 +222,10 @@ const VoiceList: React.FC<VoiceListProps> = ({
   };
 
   const renderGroup = ({ group, voices }: (typeof shown)[number]) => (
-    <BoxedList key={group.id} title={nameOf(group)}>
+    <BoxedList
+      key={group.id}
+      title={group.offline ? `${nameOf(group)} · ${_('Offline')}` : nameOf(group)}
+    >
       {voices.map((voice) => renderRow(group, voice, 'group'))}
     </BoxedList>
   );
