@@ -125,7 +125,7 @@ async function htmlToBook(
   const { html: withIds, headings } = extractHeadings(rawHtml);
   const html = sanitizeHtml(withIds);
   const text = stripTags(html);
-  if (!text) {
+  if (!text && images.length === 0) {
     throw new ConversionError('Document has no readable content', 'empty_input');
   }
   const language = detectLanguage(text.slice(0, 2048)) || 'en';
@@ -618,6 +618,88 @@ export async function convertPageToEpub(html: string, url: string): Promise<Conv
   );
 }
 
+const DOCX_IMAGE_MIME_ALIASES: Record<string, string> = {
+  'image/jpg': 'image/jpeg',
+  'image/pjpeg': 'image/jpeg',
+  'image/x-png': 'image/png',
+  'image/x-ms-bmp': 'image/bmp',
+};
+
+const DOCX_MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+  'image/avif': 'avif',
+  'image/bmp': 'bmp',
+  'image/tiff': 'tiff',
+};
+
+function toStandaloneArrayBuffer(data: ArrayBuffer | ArrayBufferView): ArrayBuffer {
+  const view = ArrayBuffer.isView(data)
+    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+    : new Uint8Array(data);
+  const copy = new Uint8Array(view.byteLength);
+  copy.set(view);
+  return copy.buffer;
+}
+
+function sniffImageMime(bytes: ArrayBuffer): string | null {
+  const u8 = new Uint8Array(bytes);
+  if (u8.length >= 4 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) {
+    return 'image/png';
+  }
+  if (u8.length >= 3 && u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (u8.length >= 4 && u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) {
+    return 'image/gif';
+  }
+  if (
+    u8.length >= 12 &&
+    u8[0] === 0x52 &&
+    u8[1] === 0x49 &&
+    u8[2] === 0x46 &&
+    u8[3] === 0x46 &&
+    u8[8] === 0x57 &&
+    u8[9] === 0x45 &&
+    u8[10] === 0x42 &&
+    u8[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (u8.length >= 2 && u8[0] === 0x42 && u8[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  return null;
+}
+
+function normalizeDocxImageMime(
+  contentType: string | undefined,
+  bytes: ArrayBuffer,
+): string | null {
+  const raw = (contentType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+  const normalized = DOCX_IMAGE_MIME_ALIASES[raw] ?? raw;
+  if (normalized.startsWith('image/')) return normalized;
+  return sniffImageMime(bytes);
+}
+
+function docxImageExtFromMime(mime: string): string {
+  if (DOCX_MIME_TO_EXT[mime]) return DOCX_MIME_TO_EXT[mime]!;
+  const sub = mime.slice('image/'.length).replace(/^x-/, '').split('+')[0] ?? '';
+  return /^[a-z0-9]{1,8}$/.test(sub) ? sub : 'bin';
+}
+
+async function hashedDocxImagePath(bytes: ArrayBuffer, mime: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(bytes)));
+  let hexId = '';
+  for (let i = 0; i < 16 && i < digest.length; i++) {
+    hexId += digest[i]!.toString(16).padStart(2, '0');
+  }
+  return `images/${hexId}.${docxImageExtFromMime(mime)}`;
+}
+
 /**
  * Convert a document Readest cannot open natively into an EPUB. Runs entirely
  * client-side (browser or Tauri webview) — meant to be called inside a Web
@@ -635,15 +717,51 @@ export async function convertToEpub(input: ConvertInput): Promise<ConvertedBook>
         throw new ConversionError('Empty .docx file', 'empty_input');
       }
       let html: string;
+      const imageSlots: Array<EpubImage | null> = [];
       try {
         const mammoth = (await import('mammoth')).default;
-        const result = await mammoth.convertToHtml({ arrayBuffer: input.bytes });
+        // Browser builds resolve mammoth's browser/unzip.js (`arrayBuffer`),
+        // while Node/Vitest resolves lib/unzip.js (`buffer`). Access Buffer via
+        // globalThis so client/extension bundlers never pull in a Node polyfill.
+        const NodeBuffer = (globalThis as { Buffer?: typeof Buffer }).Buffer;
+        const mammothInput = NodeBuffer
+          ? ({
+              arrayBuffer: input.bytes,
+              buffer: NodeBuffer.from(new Uint8Array(input.bytes)),
+            } as Parameters<typeof mammoth.convertToHtml>[0])
+          : { arrayBuffer: input.bytes };
+
+        // Extract embedded raster/vector images as real EPUB resources under
+        // `OEBPS/images/` instead of Mammoth's default inline `data:` URIs so
+        // they appear in the OPF manifest, stay deduplicated by content hash,
+        // and don't bloat chapter XHTML.
+        const convertImage = mammoth.images.imgElement(async (image) => {
+          const slot = imageSlots.length;
+          imageSlots.push(null);
+          const raw = await image.readAsArrayBuffer();
+          const bytes = toStandaloneArrayBuffer(raw);
+          if (bytes.byteLength === 0) return {} as { src: string };
+          const mime = normalizeDocxImageMime(image.contentType, bytes);
+          if (!mime) return {} as { src: string };
+          const path = await hashedDocxImagePath(bytes, mime);
+          imageSlots[slot] = { path, bytes, mime };
+          return { src: path };
+        });
+
+        const result = await mammoth.convertToHtml(mammothInput, { convertImage });
         html = result.value;
       } catch (err) {
         throw new ConversionError(`Could not parse .docx: ${String(err)}`, 'parse_failed');
       }
+      const images: EpubImage[] = [];
+      const seenPaths = new Set<string>();
+      for (const img of imageSlots) {
+        if (!img || seenPaths.has(img.path)) continue;
+        seenPaths.add(img.path);
+        images.push(img);
+      }
       // Local files have no URL — hash their content for the identifier.
-      return htmlToBook(html, baseName(input.fileName, 'Document'), '', html);
+      return htmlToBook(html, baseName(input.fileName, 'Document'), '', html, images);
     }
     case 'html': {
       const raw = new TextDecoder('utf-8').decode(input.bytes);
