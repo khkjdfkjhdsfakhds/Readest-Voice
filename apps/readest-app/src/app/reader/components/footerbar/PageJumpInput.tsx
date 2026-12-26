@@ -251,7 +251,10 @@ const PageJumpInput: React.FC<PageJumpInputProps> = ({
           if (e.key === 'Enter') {
             commitDraft();
             stopEditing();
-          } else if (e.key === 'Escape') stopEditing();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            stopEditing();
+          }
         }}
       />
     </div>

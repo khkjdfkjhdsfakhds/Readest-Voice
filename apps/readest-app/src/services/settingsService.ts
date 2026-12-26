@@ -42,7 +42,7 @@ export interface Context {
   isIOSApp?: boolean;
 }
 
-export const getVoiceDefaultViewSettings = (): Partial<ViewSettings> => ({
+export const getVoiceDefaultTypographyPatch = (): Partial<ViewSettings> => ({
   defaultFont: 'Sans-serif',
   sansSerifFont: 'PingFang SC',
   serifFont: 'Songti SC',
@@ -54,7 +54,6 @@ export const getVoiceDefaultViewSettings = (): Partial<ViewSettings> => ({
   paragraphMargin: 0.85,
   textIndent: 2,
   fullJustification: true,
-  maxColumnCount: 2,
   maxInlineSize: 640,
   marginTopPx: 52,
   marginBottomPx: 52,
@@ -66,6 +65,11 @@ export const getVoiceDefaultViewSettings = (): Partial<ViewSettings> => ({
   compactMarginRightPx: 64,
   gapPercent: 10,
   columnGapPx: 72,
+});
+
+export const getVoiceDefaultViewSettings = (): Partial<ViewSettings> => ({
+  ...getVoiceDefaultTypographyPatch(),
+  maxColumnCount: 2,
   animated: true,
   pageTurnStyle: 'slide',
   clickTurnZone: 'edge',
@@ -221,7 +225,12 @@ export function migrateLibraryThenSort(settings: SystemSettings): void {
 
 export async function loadSettings(ctx: Context): Promise<SystemSettings> {
   const voiceSystemDefaults: Partial<SystemSettings> = isVoiceAppLocal()
-    ? { autoCheckUpdates: false, openBookInNewWindow: false, autoImportBooksOnOpen: true }
+    ? {
+        autoCheckUpdates: false,
+        openBookInNewWindow: false,
+        autoImportBooksOnOpen: true,
+        voiceUiProfileVersion: VOICE_UI_PROFILE_VERSION,
+      }
     : {};
   const voiceReadDefaults: Partial<ReadSettings> = isVoiceAppLocal()
     ? { isSideBarPinned: false }
@@ -257,10 +266,14 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
     );
   } while (saves !== saveCount);
 
-  // Inspect raw on-disk viewSettings before spreading Phase 3 defaults so
-  // migration distinguishes unset / Phase-2 defaults from user customizations.
+  // Inspect raw on-disk viewSettings and profile version before spreading defaults
+  // so migration distinguishes fresh installs and user customizations from pre-v3 files.
+  const hasSavedSettings = settings !== defaultSettings;
+  const savedVoiceUiProfileVersion = hasSavedSettings
+    ? (settings.voiceUiProfileVersion ?? 0)
+    : VOICE_UI_PROFILE_VERSION;
   const rawSavedViewSettings: Partial<ViewSettings> | undefined =
-    settings !== defaultSettings && settings.globalViewSettings
+    hasSavedSettings && settings.globalViewSettings
       ? { ...settings.globalViewSettings }
       : undefined;
 
@@ -286,7 +299,11 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
     ...settings.globalViewSettings,
   };
   let upgradedVoiceProfile = false;
-  if (isVoiceAppLocal() && (settings.voiceUiProfileVersion ?? 0) < VOICE_UI_PROFILE_VERSION) {
+  if (
+    isVoiceAppLocal() &&
+    hasSavedSettings &&
+    savedVoiceUiProfileVersion < VOICE_UI_PROFILE_VERSION
+  ) {
     upgradeVoicePhase3Defaults(settings, rawSavedViewSettings);
     settings.voiceUiProfileVersion = VOICE_UI_PROFILE_VERSION;
     upgradedVoiceProfile = true;

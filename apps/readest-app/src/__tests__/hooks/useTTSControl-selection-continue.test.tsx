@@ -408,6 +408,42 @@ describe('TTSController jumpToRange & initViewTTS(0)', () => {
     expect(s1).toBe('cancelled');
     expect(s2).toBe('ok');
   });
+
+  it('jumpToRange returns init-failed cleanly instead of rejecting when #initTTSForSection throws', async () => {
+    primaryIndex = 0;
+    TTSUtils.setPreferredClient('custom-tts', 'zh-CN');
+    TTSUtils.setPreferredVoice('custom-tts', 'zh-CN', 'local-voxcpm2:sweet');
+    fetchMock.mockImplementation((rawUrl: string) => {
+      if (String(rawUrl).includes('/audio/voices')) {
+        return Promise.resolve(
+          Response.json({
+            voices: [{ id: 'sweet', name: '清甜少女音', lang: 'zh-CN', gender: 'female' }],
+          }),
+        );
+      }
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+    const onSectionChange = vi.fn(async (index: number) => {
+      if (index === 1) throw new Error('section navigation failed');
+    });
+    const controller = new TTSController(
+      null,
+      mockView as never,
+      false,
+      undefined,
+      onSectionChange,
+    );
+    try {
+      await controller.init();
+      await controller.initViewTTS(0);
+
+      const status = await controller.jumpToRange(null, 1, false);
+      expect(status).toBe('init-failed');
+      expect(controller.state).toBe('stop-paused');
+    } finally {
+      await controller.shutdown();
+    }
+  });
 });
 
 describe('useTTSControl selection speak-and-continue', () => {
@@ -567,6 +603,95 @@ describe('useTTSControl selection speak-and-continue', () => {
     expect(controllerInstances).toHaveLength(1);
     expect(spokenInputs[0]).toContain('第二段继续朗读');
     expect(spokenInputs.some((t) => t.includes('第一句开始'))).toBe(false);
+  });
+
+  it('picks up a newer selection C that arrives while awaiting ttsController.setLang for selection B', async () => {
+    TTSUtils.setPreferredClient('custom-tts', 'zh-CN');
+    TTSUtils.setPreferredVoice('custom-tts', 'zh-CN', 'local-voxcpm2:sweet');
+
+    let resolveCatalog!: (res: Response) => void;
+    const spokenInputs: string[] = [];
+    fetchMock.mockImplementation((rawUrl: string, init?: RequestInit) => {
+      const url = String(rawUrl);
+      if (url.includes('/audio/voices')) {
+        return new Promise<Response>((resolve) => {
+          resolveCatalog = resolve;
+        });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string };
+      spokenInputs.push(body.input);
+      return Promise.resolve(new Response(new ArrayBuffer(24000), { status: 200 }));
+    });
+
+    render(<Harness />);
+
+    let startPromise!: Promise<void>;
+    await act(async () => {
+      startPromise = eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      await flush(6);
+    });
+    expect(controllerInstances).toHaveLength(1);
+    const controller = controllerInstances[0]!;
+
+    // Queue selection B during init().
+    const selB = rangeOfText(sectionDocs[0]!, '第二句被选中');
+    await act(async () => {
+      await eventDispatcher.dispatch('tts-speak', {
+        bookKey: 'book-1',
+        oneTime: false,
+        fromSelection: true,
+        range: selB,
+        index: 0,
+      });
+    });
+
+    // Gate controller.setLang() so selection C arrives while setLang is pending.
+    let resolveSetLang!: () => void;
+    const originalSetLang = controller.setLang.bind(controller);
+    vi.spyOn(controller, 'setLang').mockImplementationOnce(
+      (lang: string) =>
+        new Promise<void>((resolve) => {
+          resolveSetLang = () => {
+            void originalSetLang(lang).then(resolve);
+          };
+        }),
+    );
+
+    await act(async () => {
+      resolveCatalog(
+        Response.json({
+          voices: [{ id: 'sweet', name: '清甜少女音', lang: 'zh-CN', gender: 'female' }],
+        }),
+      );
+      await flush(8);
+    });
+    expect(resolveSetLang).toBeTypeOf('function');
+
+    // Selection C arrives while await ttsController.setLang(...) is suspended.
+    const selC = rangeOfText(sectionDocs[1]!, '第二章继续朗读');
+    const jumpSpy = vi.spyOn(controller, 'jumpToRange');
+    await act(async () => {
+      await eventDispatcher.dispatch('tts-speak', {
+        bookKey: 'book-1',
+        oneTime: false,
+        fromSelection: true,
+        range: selC,
+        index: 1,
+      });
+    });
+    expect(jumpSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSetLang();
+      await startPromise;
+      await flush(25);
+    });
+
+    expect(jumpSpy).toHaveBeenCalledTimes(1);
+    expect(jumpSpy.mock.calls[0]?.[1]).toBe(1);
+    expect(mockViewSettings.ttsLocation).toBe('cfi:1:第二章继续朗读');
+    expect(spokenInputs[0]).toContain('第二章继续朗读');
+    expect(spokenInputs.some((t) => t.includes('第二句被选中'))).toBe(false);
   });
 
   it('invalidates queued mid-init selection speak if stopped while init is pending', async () => {

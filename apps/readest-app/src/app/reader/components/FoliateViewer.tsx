@@ -552,6 +552,8 @@ const FoliateViewer: React.FC<{
               ttsMediaMetadata: undefined,
               ttsReadAloudText: undefined,
               ttsSkipInlineAnnotations: undefined,
+              ttsPauseAfterSentence: undefined,
+              ttsRoles: undefined,
             }
           : viewSettings,
       ) +

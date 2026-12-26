@@ -30,6 +30,7 @@ import { getBookDataAttributes } from '@/utils/book';
 import { eventDispatcher } from '@/utils/event';
 import { getDirFromUILanguage } from '@/utils/rtl';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
+import { dismissBookHud } from '../utils/hud';
 import { isForcedMobileLayout } from '../utils/mobileLayout';
 import { HighlighterIcon } from '@/components/HighlighterIcon';
 import Button from '@/components/Button';
@@ -136,7 +137,9 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
   const highlightHexColor = getHighlightColorHex(settings, highlightColor);
 
   const isHudLockedForBook = hudLockedBookKey === bookKey;
-  const hasForeignHudLock = !!hudLockedBookKey && hudLockedBookKey !== bookKey;
+  const hasForeignHudLock =
+    (!!hudLockedBookKey && hudLockedBookKey !== bookKey) ||
+    (!!bottomBarTab && !!hoveredBookKey && hoveredBookKey !== bookKey);
   const isHudPinnedOpen =
     isHudLockedForBook || (hoveredBookKey === bookKey && bottomBarTab !== '') || isDropdownOpen;
 
@@ -482,11 +485,7 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
                 showMaximize={bookKeys.length == 1 && windowButtonVisible}
                 closeButtonLabel={_('Close Book')}
                 onClose={() => {
-                  if (dismissHud) {
-                    dismissHud(bookKey);
-                  } else {
-                    setHoveredBookKey(null);
-                  }
+                  dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
                   onCloseBook(bookKey);
                 }}
               />

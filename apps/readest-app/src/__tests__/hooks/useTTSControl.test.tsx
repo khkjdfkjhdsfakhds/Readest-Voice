@@ -3434,6 +3434,65 @@ describe('useTTSControl background session lifecycle', () => {
     expect(mockSessionManager.stopController).toHaveBeenCalledWith('book', controller, 'user');
   });
 
+  it('clears isStartingTTSRef and pausedStartRef when session-changed stopped fires mid-init so TTS can restart', async () => {
+    render(<Harness />);
+    let firstSpeak!: Promise<unknown>;
+    await act(async () => {
+      firstSpeak = eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(ttsControllerInstances).toHaveLength(1);
+    const firstController = ttsControllerInstances[0] as ControllerMock;
+
+    // Pause while still mid-init (sets pausedStartRef = true), then have another pane stop the session.
+    await act(async () => {
+      await eventDispatcher.dispatch('tts-toggle-play', { bookKey: 'book-1' });
+    });
+    const listener = mockSessionManager.addEventListener.mock.calls.find(
+      ([event]) => event === 'session-changed',
+    )?.[1] as ((event: Event) => void) | undefined;
+    expect(listener).toBeDefined();
+
+    act(() => {
+      listener!(
+        new CustomEvent('session-changed', {
+          detail: {
+            reason: 'stopped',
+            session: { bookHash: 'book', bookKey: 'book-1', controller: firstController },
+          },
+        }),
+      );
+    });
+
+    await act(async () => {
+      while (pendingInitResolvers.length > 0) pendingInitResolvers.shift()!();
+      await firstSpeak;
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    });
+    expect(firstController.shutdown).toHaveBeenCalled();
+
+    // Restarting TTS must construct a new controller and not inherit stale pausedStartRef=true.
+    let secondSpeak!: Promise<unknown>;
+    await act(async () => {
+      secondSpeak = eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(ttsControllerInstances).toHaveLength(2);
+    await act(async () => {
+      while (pendingInitResolvers.length > 0) pendingInitResolvers.shift()!();
+      await secondSpeak;
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    });
+    const secondController = ttsControllerInstances[1] as {
+      speak: ReturnType<typeof vi.fn>;
+    };
+    expect(secondController.speak).toHaveBeenCalledTimes(1);
+    const shouldStartPaused = secondController.speak.mock.calls[0]?.[3] as
+      | (() => boolean)
+      | undefined;
+    expect(shouldStartPaused?.()).toBe(false);
+  });
+
   it('mounting a book stops an active session of a different, unmounted book', async () => {
     mockSessionManager.getActiveSession.mockReturnValue({
       bookHash: 'otherhash',
@@ -3510,6 +3569,84 @@ describe('useTTSControl background session lifecycle', () => {
     );
     expect(liveController.setSkipInlineAnnotations).toHaveBeenCalledWith(false);
     expectRolesOf(liveController.attachView.mock.calls.at(-1)![1]);
+  });
+
+  it('drains queued Voice selection speak after tryAdopt attachView resolves and handles jump failure cleanly', async () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    const prevTtsLocation = mockViewSettings.ttsLocation;
+    const toastSpy = vi.fn();
+    eventDispatcher.on('toast', toastSpy);
+    try {
+      let resolveAttach!: () => void;
+      const liveController = {
+        ...makeLiveController(),
+        view: mockView,
+        attachView: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              resolveAttach = resolve;
+            }),
+        ),
+        jumpToRange: vi.fn().mockResolvedValueOnce('ok').mockResolvedValueOnce('init-failed'),
+      };
+      mockSessionManager.getSessionByHash.mockReturnValue({
+        bookHash: 'book',
+        bookKey: 'book-old',
+        controller: liveController,
+      });
+
+      render(<ApiHarness />);
+      await act(async () => {
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+      });
+      expect(liveController.attachView).toHaveBeenCalledTimes(1);
+
+      const range1 = document.createRange();
+      mockView.getCFI.mockReturnValueOnce('cfi-adopt-sel-1');
+      await act(async () => {
+        await eventDispatcher.dispatch('tts-speak', {
+          bookKey: 'book-1',
+          fromSelection: true,
+          oneTime: false,
+          range: range1,
+          index: 0,
+        });
+      });
+      expect(liveController.jumpToRange).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveAttach();
+        for (let i = 0; i < 12; i++) await Promise.resolve();
+      });
+
+      expect(liveController.jumpToRange).toHaveBeenCalledTimes(1);
+      expect(liveController.jumpToRange).toHaveBeenCalledWith(range1, 0, true);
+      expect(mockViewSettings.ttsLocation).toBe('cfi-adopt-sel-1');
+      expect(hookApi!.isPlaying).toBe(true);
+
+      // Next selection jump also succeeds (isStartingTTSRef was cleared) and init-failed pauses + toasts.
+      const range2 = document.createRange();
+      await act(async () => {
+        await eventDispatcher.dispatch('tts-speak', {
+          bookKey: 'book-1',
+          fromSelection: true,
+          oneTime: false,
+          range: range2,
+          index: 0,
+        });
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+      });
+      expect(liveController.jumpToRange).toHaveBeenCalledTimes(2);
+      expect(hookApi!.isPlaying).toBe(false);
+      expect(hookApi!.isPaused).toBe(true);
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ detail: expect.objectContaining({ type: 'error' }) }),
+      );
+    } finally {
+      eventDispatcher.off('toast', toastSpy);
+      mockViewSettings.ttsLocation = prevTtsLocation;
+      delete window.__READEST_VOICE_APP_LOCAL;
+    }
   });
 
   // #7787: the engine resolves its voice on the first utterance, after the

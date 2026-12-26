@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   previewTextResolver: null as
     | ((voice: unknown, group: unknown) => { text: string; lang: string })
     | null,
+  routerPush: vi.fn(),
   bookProgress: null as { range?: Range } | null,
   settingsState: {
     settings: { globalViewSettings: { ttsRate: 1.3 } },
@@ -35,7 +36,7 @@ vi.mock('@/hooks/useTranslation', () => ({
 }));
 
 vi.mock('@/hooks/useAppRouter', () => ({
-  useAppRouter: () => ({ push: vi.fn() }),
+  useAppRouter: () => ({ push: mocks.routerPush }),
 }));
 
 vi.mock('@/context/EnvContext', () => ({
@@ -531,5 +532,59 @@ describe('VoiceControlDashboard', () => {
     expect(mocks.setRequestedPanel).toHaveBeenCalledWith('TTS');
     expect(mocks.setSettingsDialogOpen).toHaveBeenCalledWith(true);
     expect(props.onClose).toHaveBeenCalled();
+  });
+
+  it('respects disabled and tier-locked states on favorite quick-switch chips', async () => {
+    const groupsWithStates: TTSVoicesGroup[] = [
+      {
+        id: 'readest-tts',
+        name: 'Readest Voice',
+        engine: 'readest-tts',
+        voices: [
+          {
+            id: 'locked-pro-voice',
+            name: 'Pro Locked Voice',
+            lang: 'zh-CN',
+            literalName: true,
+            disabled: true,
+            tier: 'pro',
+          },
+          {
+            id: 'unavailable-voice',
+            name: 'Unavailable Voice',
+            lang: 'zh-CN',
+            literalName: true,
+            disabled: true,
+          },
+        ],
+      },
+    ];
+    TTSUtils.toggleFavoriteVoice('readest-tts', 'locked-pro-voice');
+    TTSUtils.toggleFavoriteVoice('readest-tts', 'unavailable-voice');
+
+    const props = makeProps({
+      onGetVoices: vi.fn().mockResolvedValue(groupsWithStates),
+    });
+    render(<VoiceControlDashboard {...props} />);
+
+    const favBar = screen.getByTestId('dashboard-favorites-bar');
+    const unavailableChip = (await within(favBar).findByRole('button', {
+      name: /Unavailable Voice/,
+    })) as HTMLButtonElement;
+    const lockedChip = within(favBar).getByRole('button', {
+      name: /Pro Locked Voice/,
+    }) as HTMLButtonElement;
+
+    // Non-tier disabled favorite chip must be disabled and not trigger voice selection.
+    expect(unavailableChip.disabled).toBe(true);
+    fireEvent.click(unavailableChip);
+    expect(props.onSetVoice).not.toHaveBeenCalled();
+
+    // Tier-locked favorite chip stays clickable and routes to upgrade/login instead of selecting voice.
+    expect(lockedChip.disabled).toBe(false);
+    fireEvent.click(lockedChip);
+    expect(props.onSetVoice).not.toHaveBeenCalled();
+    expect(props.onClose).toHaveBeenCalledOnce();
+    expect(mocks.routerPush).toHaveBeenCalled();
   });
 });

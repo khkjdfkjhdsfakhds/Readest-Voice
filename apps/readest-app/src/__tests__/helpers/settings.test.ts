@@ -316,4 +316,33 @@ describe('saveViewSettingsPatch', () => {
     expect(liveViewSettings.overrideFont).toBe(true);
     expect(liveViewSettings.defaultCJKFont).toBe('Songti SC');
   });
+
+  test('applies patch synchronously across all targetBookKeys before awaiting persistence', async () => {
+    bookKeys = ['book-1', 'book-2'];
+    const vs1 = { isGlobal: true, maxColumnCount: 2, scrolled: false } as Partial<ViewSettings>;
+    const vs2 = { isGlobal: true, maxColumnCount: 2, scrolled: false } as Partial<ViewSettings>;
+    getViewSettingsMock.mockImplementation((key: string) =>
+      key === 'book-1' ? vs1 : key === 'book-2' ? vs2 : undefined,
+    );
+    getViewStateMock.mockReturnValue({ isPrimary: true });
+    getConfigMock.mockReturnValue({});
+
+    let resolveSaveConfig!: () => void;
+    saveConfigMock.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSaveConfig = resolve;
+        }),
+    );
+
+    const pending = saveViewSettingsPatch(envConfig, 'book-1', { maxColumnCount: 1 }, false, false);
+
+    expect(vs1.maxColumnCount).toBe(1);
+    expect(vs2.maxColumnCount).toBe(1);
+    expect(setViewSettingsMock).toHaveBeenCalledWith('book-1', vs1);
+    expect(setViewSettingsMock).toHaveBeenCalledWith('book-2', vs2);
+
+    resolveSaveConfig();
+    await pending;
+  });
 });

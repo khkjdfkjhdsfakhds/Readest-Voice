@@ -1,8 +1,18 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getColumnGapHostTracks, getHorizontalColumnMetrics } from 'foliate-js/paginator.js';
-import { DEFAULT_BOOK_LAYOUT, SETTINGS_FILENAME } from '@/services/constants';
-import { getDefaultViewSettings, loadSettings, type Context } from '@/services/settingsService';
+import {
+  DEFAULT_BOOK_LAYOUT,
+  DEFAULT_SYSTEM_SETTINGS,
+  SETTINGS_FILENAME,
+} from '@/services/constants';
+import * as localVoicePrivacy from '@/services/tts/localVoicePrivacy';
+import {
+  getDefaultViewSettings,
+  getVoiceDefaultViewSettings,
+  loadSettings,
+  type Context,
+} from '@/services/settingsService';
 import type { SystemSettings } from '@/types/settings';
 import type { FileSystem } from '@/types/system';
 import { expectsColumnSpread, getMinColumnRatio } from '@/utils/config';
@@ -373,6 +383,45 @@ describe('Phase 3 raw pre-merge migration in settingsService.loadSettings', () =
     expect(loaded.globalViewSettings.animated).toBe(false);
     expect(loaded.globalViewSettings.pageTurnStyle).toBe('push');
     expect(loaded.globalViewSettings.clickTurnZone).toBe('wide');
+  });
+
+  it('starts fresh installs at voiceUiProfileVersion=3 without running migration or writing solely for migration', async () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+
+    // 1. Real empty-disk fresh install starts at v3 with Phase 3 defaults and writes idempotently
+    const { ctx: freshCtx, writeCalls: freshWrites } = makeContext(undefined);
+    const freshLoaded = await loadSettings(freshCtx);
+    expect(freshLoaded.voiceUiProfileVersion).toBe(3);
+    expect(freshLoaded.globalViewSettings).toMatchObject(getVoiceDefaultViewSettings());
+    freshWrites.length = 0;
+    const reloaded = await loadSettings(freshCtx);
+    expect(reloaded.voiceUiProfileVersion).toBe(3);
+    expect(freshWrites).toEqual([]);
+
+    // 2. When device IDs, bookshelves, and presets do not require persistence, fresh install
+    // without a settings file must perform ZERO writes (no write purely due to Phase 3 migration).
+    const origKosyncId = DEFAULT_SYSTEM_SETTINGS.kosync!.deviceId;
+    const origBookorbitId = DEFAULT_SYSTEM_SETTINGS.bookorbit!.deviceId;
+    const origReplicaId = DEFAULT_SYSTEM_SETTINGS.replicaDeviceId;
+    const origBookshelves = DEFAULT_SYSTEM_SETTINGS.bookshelves;
+    DEFAULT_SYSTEM_SETTINGS.kosync!.deviceId = 'ko-fresh';
+    DEFAULT_SYSTEM_SETTINGS.bookorbit!.deviceId = 'bo-fresh';
+    DEFAULT_SYSTEM_SETTINGS.replicaDeviceId = 'rep-fresh';
+    DEFAULT_SYSTEM_SETTINGS.bookshelves = { rows: {}, legacySettingsMigrated: true };
+    const seedSpy = vi.spyOn(localVoicePrivacy, 'seedVoiceCustomTTSPresets').mockReturnValue(false);
+    try {
+      const { ctx, writeCalls } = makeContext(undefined);
+      const loaded = await loadSettings(ctx);
+      expect(loaded.voiceUiProfileVersion).toBe(3);
+      expect(loaded.globalViewSettings).toMatchObject(getVoiceDefaultViewSettings());
+      expect(writeCalls).toEqual([]);
+    } finally {
+      seedSpy.mockRestore();
+      DEFAULT_SYSTEM_SETTINGS.kosync!.deviceId = origKosyncId;
+      DEFAULT_SYSTEM_SETTINGS.bookorbit!.deviceId = origBookorbitId;
+      DEFAULT_SYSTEM_SETTINGS.replicaDeviceId = origReplicaId;
+      DEFAULT_SYSTEM_SETTINGS.bookshelves = origBookshelves;
+    }
   });
 });
 

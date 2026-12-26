@@ -133,7 +133,7 @@ export const resolveReaderClickAction = ({
   }
 
   const isOwnHudOpen = hudLockedBookKey === bookKey || hoveredBookKey === bookKey;
-  if (isOwnHudOpen) {
+  if (isVoiceMode && isOwnHudOpen) {
     onDismissHud();
     return 'dismiss-hud';
   }

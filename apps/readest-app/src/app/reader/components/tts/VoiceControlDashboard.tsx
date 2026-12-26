@@ -617,20 +617,34 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
                 <div className='flex max-h-16 flex-wrap items-center gap-1.5 overflow-y-auto'>
                   {favoriteItems.map(({ group, voice, isDefault }) => {
                     const active = localSelectedVoice === voice.id;
+                    const locked = !!voice.disabled && !!voice.tier;
+                    const disabled = !!voice.disabled && !locked;
                     return (
                       <button
                         key={`${group.id}:${voice.id}`}
                         type='button'
+                        disabled={disabled}
                         aria-pressed={active}
-                        onClick={() => handleSelectVoice(group, voice)}
+                        onClick={() => (locked ? handleUpgrade() : handleSelectVoice(group, voice))}
                         className={clsx(
-                          'inline-flex max-w-full items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors',
+                          'inline-flex max-w-full items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45',
                           active
                             ? 'bg-base-content text-base-100 eink-inverted shadow-xs'
                             : 'not-eink:bg-base-200 eink-bordered text-base-content/85 hover:bg-base-300',
+                          locked && 'opacity-75',
                         )}
                       >
                         <span className='truncate'>{voiceName(voice)}</span>
+                        {voice.tier && (
+                          <span
+                            className={clsx(
+                              'rounded px-1 text-[10px]',
+                              active ? 'bg-base-100/20 text-base-100' : 'bg-base-300/80',
+                            )}
+                          >
+                            {voice.tier === 'pro' ? _('Pro') : _('Plus')}
+                          </span>
+                        )}
                         {isDefault && (
                           <span
                             className={clsx(

@@ -4,8 +4,8 @@
 
 **Blocked by:** 01: Zero-Reflow TTS Overlay & Selection Speak-and-Continue, 02: Voice Dashboard Split Controls & Dedicated Voices Secondary View, 03: WeRead Typography Defaults, True Outer Margins, Migration & Edge Clipping Fix, 04: Edge Click Zones, Book-Owned HUD Lock & Prioritized Escape, 05: WeRead-Aligned Desktop Floating Dock, Inline Popovers & zh-CN Polish
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `pnpm --filter @readest/readest-app lint`, `pnpm -w format:check`, `pnpm --filter @readest/readest-app test:pr:web:unit`, and `~/.local/share/koodo-local-tts/.venv/bin/python -m unittest discover -s tools/local-tts-hub/tests` all pass with 0 failures.
-- [ ] Dual-Axis `/code-review` (Standards + Spec compliance) completed and all valid issues fixed with regression tests.
-- [ ] Independent Codex Round 1 audit (`--mode subscription`, `relay == 0`) completed, every P0/P1/P2 finding verified directly in code and resolved, and tests re-run green.
+- [x] `pnpm --filter @readest/readest-app lint`, `pnpm -w format:check`, `pnpm --filter @readest/readest-app test:pr:web:unit`, and `~/.local/share/koodo-local-tts/.venv/bin/python -m unittest discover -s tools/local-tts-hub/tests` all pass with 0 failures.
+- [x] Dual-Axis `/code-review` (Standards + Spec compliance) completed and all valid issues fixed with regression tests.
+- [x] Independent Codex Round 1 audit (`--mode subscription`, `relay == 0`) completed, every P0/P1/P2 finding verified directly in code and resolved, and tests re-run green.

@@ -1809,7 +1809,12 @@ export class TTSController extends EventTarget {
       this.#ttsTextSectionIndex !== targetSection ||
       !this.#getTts()
     ) {
-      const ok = await this.#initTTSForSection(targetSection);
+      let ok = false;
+      try {
+        ok = await this.#initTTSForSection(targetSection);
+      } catch {
+        ok = false;
+      }
       if (seq !== this.#jumpSeq || this.#terminated) return 'cancelled';
       if (
         !ok ||

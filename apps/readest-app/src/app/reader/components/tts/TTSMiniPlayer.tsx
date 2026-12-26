@@ -334,6 +334,7 @@ const TTSMiniPlayer = ({
   const timeTextScale = Math.min(textZoom, TIME_TEXT_ZOOM_CAP) / textZoom;
   const timeTextSize = (rem: number) =>
     timeTextScale < 1 ? { fontSize: `${rem * timeTextScale}rem` } : undefined;
+  const isHudProtected = !!hudLockedBookKey || (!!bottomBarTab && !!hoveredBookKey);
 
   return (
     <div
@@ -371,13 +372,13 @@ const TTSMiniPlayer = ({
             }
           : {}),
       }}
-      onMouseEnter={() => !appService?.isMobile && !hudLockedBookKey && setHoveredBookKey('')}
+      onMouseEnter={() => !appService?.isMobile && !isHudProtected && setHoveredBookKey('')}
       // Pointer events, not mouse events, for the auto-hide hold: a touch tap's
       // compatibility mouseenter has no mouseleave after it, while a touch
       // pointer leaves when the finger lifts.
       onPointerEnter={() => !appService?.isMobile && onPointerHoverChange?.(true)}
       onPointerLeave={() => !appService?.isMobile && onPointerHoverChange?.(false)}
-      onTouchStart={() => !appService?.isMobile && !hudLockedBookKey && setHoveredBookKey('')}
+      onTouchStart={() => !appService?.isMobile && !isHudProtected && setHoveredBookKey('')}
     >
       <div
         className={clsx(

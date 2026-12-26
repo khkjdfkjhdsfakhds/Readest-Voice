@@ -564,6 +564,27 @@ describe('resolveReaderClickAction and usePagination click zones', () => {
     expect(postSpy).toHaveBeenCalledTimes(1);
   });
 
+  test('non-Voice mode keeps #6424 media tap priority even when hoveredBookKey is open', async () => {
+    delete window.__READEST_VOICE_APP_LOCAL;
+    h.bookDataByBook['book-a'] = { isFixedLayout: true, book: { title: 'Comic' } };
+    h.viewSettingsByBook['book-a']!.clickTurnZone = 'wide';
+    const postSpy = vi.spyOn(window, 'postMessage').mockImplementation(() => {});
+    const media = { elementType: 'image', src: 'blob:http://localhost/cover' };
+    const { iframeClick } = setupPagination('book-a', { left: 0, width: 1000 });
+
+    useReaderStore.getState().setHoveredBookKey('book-a');
+    await iframeClick(500, { media });
+    expect(postSpy).toHaveBeenCalledWith(
+      { type: 'iframe-open-media', bookKey: 'book-a', ...media },
+      '*',
+    );
+    expect(useReaderStore.getState().hoveredBookKey).toBe('book-a');
+
+    // Center tap without media still toggles hovered HUD off in non-Voice mode
+    await iframeClick(500);
+    expect(useReaderStore.getState().hoveredBookKey).toBeNull();
+  });
+
   test('split-pane click on pane B center transfers HUD lock cleanly and edge click on pane B turns page B', async () => {
     window.__READEST_VOICE_APP_LOCAL = true;
     const viewA = makeView();
@@ -731,6 +752,42 @@ describe('HeaderBar, FooterBar, and TTSMiniPlayer HUD lock immunity', () => {
     expect(useReaderStore.getState().hoveredBookKey).toBe('book-a');
     expect(useReaderStore.getState().hudLockedBookKey).toBe('book-a');
     expect(useReaderStore.getState().bottomBarTab).toBe('theme');
+
+    // Also when hudLockedBookKey is null (non-locked hover HUD) with an open bottomBarTab,
+    // foreign pane hover/focus must NOT steal hoveredBookKey or wipe bottomBarTab.
+    act(() => {
+      useReaderStore.setState({
+        hoveredBookKey: 'book-a',
+        hudLockedBookKey: null,
+        bottomBarTab: 'font',
+      });
+    });
+    fireEvent.mouseEnter(paneBHeaderStrip);
+    fireEvent.focus(paneBHeader);
+    fireEvent.mouseEnter(paneBFooterStrip);
+    fireEvent.focus(paneBFooter);
+    expect(useReaderStore.getState().hoveredBookKey).toBe('book-a');
+    expect(useReaderStore.getState().bottomBarTab).toBe('font');
+  });
+
+  test('opening a popover tab locks HUD in Voice mode and toggling closed preserves hoveredBookKey', () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    renderChrome('book-a');
+
+    act(() => {
+      useReaderStore.getState().setHoveredBookKey('book-a');
+      useReaderStore.setState({ hudLockedBookKey: null, bottomBarTab: '' });
+    });
+
+    fireEvent.click(screen.getByText('font-book-a'));
+    expect(useReaderStore.getState().bottomBarTab).toBe('font');
+    expect(useReaderStore.getState().hudLockedBookKey).toBe('book-a');
+    expect(useReaderStore.getState().hoveredBookKey).toBe('book-a');
+
+    // Toggling popover closed keeps hoveredBookKey === 'book-a' cleanly
+    fireEvent.click(screen.getByText('font-book-a'));
+    expect(useReaderStore.getState().bottomBarTab).toBe('');
+    expect(useReaderStore.getState().hoveredBookKey).toBe('book-a');
   });
 
   test('FooterBar toc/note actions and HeaderBar close button clear hudLockedBookKey cleanly', () => {
@@ -802,8 +859,20 @@ describe('HeaderBar, FooterBar, and TTSMiniPlayer HUD lock immunity', () => {
     expect(useReaderStore.getState().hoveredBookKey).toBe('book-a');
     expect(useReaderStore.getState().hudLockedBookKey).toBe('book-a');
 
-    // Non-locked hover HUD still dismisses when hovering TTSMiniPlayer
-    act(() => useReaderStore.setState({ hudLockedBookKey: null }));
+    // Non-locked hover HUD with open bottomBarTab also resists TTSMiniPlayer hover
+    act(() => {
+      useReaderStore.setState({
+        hoveredBookKey: 'book-a',
+        hudLockedBookKey: null,
+        bottomBarTab: 'font',
+      });
+    });
+    fireEvent.mouseEnter(screen.getByRole('status'));
+    expect(useReaderStore.getState().hoveredBookKey).toBe('book-a');
+    expect(useReaderStore.getState().bottomBarTab).toBe('font');
+
+    // Non-locked hover HUD without bottomBarTab still dismisses when hovering TTSMiniPlayer
+    act(() => useReaderStore.setState({ hudLockedBookKey: null, bottomBarTab: '' }));
     fireEvent.mouseEnter(screen.getByRole('status'));
     expect(useReaderStore.getState().hoveredBookKey).toBe('');
   });
@@ -945,5 +1014,33 @@ describe('Prioritized Escape chain and flipToolbar in useBookShortcuts', () => {
     expect(enter2.defaultPrevented).toBe(true);
     expect(useReaderStore.getState().hoveredBookKey).toBeNull();
     expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+  });
+
+  test('non-Voice Escape only exits Vim find and never dismisses hoveredBookKey or bottomBarTab', () => {
+    delete window.__READEST_VOICE_APP_LOCAL;
+    render(React.createElement(ShortcutHarness));
+
+    act(() => {
+      useVimFindStore.setState({
+        bookKey: 'book-a',
+        typing: false,
+        term: 'hello',
+        matches: ['cfi-1'],
+        index: 0,
+      });
+      useReaderStore.getState().setHoveredBookKey('book-a');
+      useReaderStore.getState().setBottomBarTab('font');
+    });
+
+    const ev1 = pressEscape();
+    expect(ev1.defaultPrevented).toBe(true);
+    expect(useVimFindStore.getState().bookKey).toBeNull();
+    expect(useReaderStore.getState().hoveredBookKey).toBe('book-a');
+    expect(useReaderStore.getState().bottomBarTab).toBe('font');
+
+    const ev2 = pressEscape();
+    expect(ev2.defaultPrevented).toBe(false);
+    expect(useReaderStore.getState().hoveredBookKey).toBe('book-a');
+    expect(useReaderStore.getState().bottomBarTab).toBe('font');
   });
 });

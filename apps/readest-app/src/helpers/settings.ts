@@ -69,12 +69,11 @@ export const saveViewSettingsPatch = async (
     useReaderStore.getState();
   const { getConfig, saveConfig } = useBookDataStore.getState();
 
-  const applyViewSettings = async (targetBookKey: string, latestSettings: SystemSettings) => {
+  const applyViewSettingsSync = (targetBookKey: string): boolean => {
     const viewSettings = getViewSettings(targetBookKey);
-    const viewState = getViewState(targetBookKey);
-    if (!targetBookKey || !viewSettings) return;
+    if (!targetBookKey || !viewSettings) return false;
     const hasChanges = entries.some(([k, v]) => viewSettings[k] !== v);
-    if (!hasChanges) return;
+    if (!hasChanges) return false;
 
     Object.assign(viewSettings, patch);
     setViewSettings(targetBookKey, viewSettings);
@@ -84,6 +83,11 @@ export const saveViewSettingsPatch = async (
       // Paragraph Mode shows its paragraph in the app's document, under these.
       applyTranslationStyle(viewSettings);
     }
+    return true;
+  };
+
+  const persistBookConfig = async (targetBookKey: string, latestSettings: SystemSettings) => {
+    const viewState = getViewState(targetBookKey);
     const config = getConfig(targetBookKey);
     if (viewState?.isPrimary && config) {
       await saveConfig(envConfig, targetBookKey, config, latestSettings);
@@ -106,17 +110,18 @@ export const saveViewSettingsPatch = async (
 
     const targetBookKeys =
       bookKey && !bookKeys.includes(bookKey) ? [...bookKeys, bookKey] : bookKeys;
+    const changedBookKeys = targetBookKeys.filter(applyViewSettingsSync);
     // Start the save with the change, not after the open books' config writes:
     // a window re-reads settings.json when another window saves (#8532), and
     // must find this change there.
     await Promise.all([
       saveSettings(envConfig, nextSettings),
       (async () => {
-        for (const targetKey of targetBookKeys) await applyViewSettings(targetKey, nextSettings);
+        for (const targetKey of changedBookKeys) await persistBookConfig(targetKey, nextSettings);
       })(),
     ]);
-  } else if (bookKey) {
-    await applyViewSettings(bookKey, settings);
+  } else if (bookKey && applyViewSettingsSync(bookKey)) {
+    await persistBookConfig(bookKey, settings);
   }
 };
 

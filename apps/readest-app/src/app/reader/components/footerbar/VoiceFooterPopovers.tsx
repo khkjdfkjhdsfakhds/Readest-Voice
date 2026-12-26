@@ -9,13 +9,14 @@ import { useEnv } from '@/context/EnvContext';
 import { saveViewSettings, saveViewSettingsPatch } from '@/helpers/settings';
 import { getCurrentRendererLayout } from '@/hooks/useDuoPose';
 import { useTranslation } from '@/hooks/useTranslation';
-import { getVoiceDefaultViewSettings } from '@/services/settingsService';
+import { getVoiceDefaultTypographyPatch } from '@/services/settingsService';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useThemeStore } from '@/store/themeStore';
 import { customThemeToTheme, themes, type ThemeMode } from '@/styles/themes';
 import type { PageTurnStyle, ViewSettings } from '@/types/book';
+import { stubTranslation as _ } from '@/utils/misc';
 import { getStyles } from '@/utils/style';
 import { getScrollGapAttr } from '@/utils/webtoon';
 
@@ -29,24 +30,24 @@ const FONT_SIZE_MIN = 12;
 const FONT_SIZE_MAX = 28;
 const LINE_HEIGHT_PRESETS = [1.5, 1.85, 2.1] as const;
 const MARGIN_PRESETS = [
-  { id: 'compact', labelKey: 'Compact', px: 32 },
-  { id: 'comfortable', labelKey: 'Comfortable', px: 64 },
-  { id: 'wide', labelKey: 'Wide', px: 88 },
+  { id: 'compact', labelKey: _('Compact'), px: 32 },
+  { id: 'comfortable', labelKey: _('Comfortable'), px: 64 },
+  { id: 'wide', labelKey: _('Wide'), px: 88 },
 ] as const;
 
 const CJK_FONT_PRESETS = [
-  { id: 'PingFang SC', category: 'Sans-serif' as const },
-  { id: 'Songti SC', category: 'Serif' as const },
-  { id: 'Kaiti SC', category: 'Serif' as const },
-  { id: 'Yuanti SC', category: 'Sans-serif' as const },
-  { id: 'Heiti SC', category: 'Sans-serif' as const },
+  { id: 'PingFang SC', labelKey: _('PingFang SC'), category: 'Sans-serif' as const },
+  { id: 'Songti SC', labelKey: _('Songti SC'), category: 'Serif' as const },
+  { id: 'Kaiti SC', labelKey: _('Kaiti SC'), category: 'Serif' as const },
+  { id: 'Yuanti SC', labelKey: _('Yuanti SC'), category: 'Sans-serif' as const },
+  { id: 'Heiti SC', labelKey: _('Heiti SC'), category: 'Sans-serif' as const },
 ] as const;
 
 const PAGE_TURN_STYLES: ReadonlyArray<{ value: PageTurnStyle; labelKey: string }> = [
-  { value: 'slide', labelKey: 'Slide' },
-  { value: 'curl', labelKey: 'Page Curl' },
-  { value: 'flip', labelKey: 'Page Flip' },
-  { value: 'push', labelKey: 'Push' },
+  { value: 'slide', labelKey: _('Slide') },
+  { value: 'curl', labelKey: _('Page Curl') },
+  { value: 'flip', labelKey: _('Page Flip') },
+  { value: 'push', labelKey: _('Push') },
 ];
 
 type ClickZoneMode = 'edge' | 'menu' | 'wide';
@@ -58,20 +59,25 @@ const CLICK_ZONE_OPTIONS: ReadonlyArray<{
 }> = [
   {
     id: 'edge',
-    labelKey: 'Edge Only',
-    noteKey: 'Click outer edges to turn pages; click the middle to toggle the menu.',
+    labelKey: _('Edge Only'),
+    noteKey: _('Click outer edges to turn pages; click the middle to toggle the menu.'),
   },
   {
     id: 'menu',
-    labelKey: 'Menu Only',
-    noteKey: 'Click anywhere on the page only to toggle the menu.',
+    labelKey: _('Menu Only'),
+    noteKey: _('Click anywhere on the page only to toggle the menu.'),
   },
   {
     id: 'wide',
-    labelKey: 'Wide Area',
-    noteKey: 'Click left or right sides to turn pages; click the center to toggle the menu.',
+    labelKey: _('Wide Area'),
+    noteKey: _('Click left or right sides to turn pages; click the center to toggle the menu.'),
   },
 ];
+
+const popoverButtonClass = (active: boolean) =>
+  active
+    ? 'border-primary bg-primary/12 text-primary eink-inverted'
+    : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200 eink-bordered';
 
 const FontPopoverContent: React.FC<{
   bookKey: string;
@@ -151,31 +157,9 @@ const FontPopoverContent: React.FC<{
   };
 
   const handleRestoreDefaults = () => {
-    const defaults = getVoiceDefaultViewSettings();
     void saveViewSettingsPatch(envConfig, bookKey, {
-      defaultFont: defaults.defaultFont,
-      sansSerifFont: defaults.sansSerifFont,
-      serifFont: defaults.serifFont,
-      defaultCJKFont: defaults.defaultCJKFont,
-      overrideFont: defaults.overrideFont,
-      overrideLayout: defaults.overrideLayout,
+      ...getVoiceDefaultTypographyPatch(),
       useBookLayout: false,
-      defaultFontSize: defaults.defaultFontSize,
-      lineHeight: defaults.lineHeight,
-      paragraphMargin: defaults.paragraphMargin,
-      textIndent: defaults.textIndent,
-      fullJustification: defaults.fullJustification,
-      maxInlineSize: defaults.maxInlineSize,
-      marginTopPx: defaults.marginTopPx,
-      marginBottomPx: defaults.marginBottomPx,
-      marginLeftPx: defaults.marginLeftPx,
-      marginRightPx: defaults.marginRightPx,
-      compactMarginTopPx: defaults.compactMarginTopPx,
-      compactMarginBottomPx: defaults.compactMarginBottomPx,
-      compactMarginLeftPx: defaults.compactMarginLeftPx,
-      compactMarginRightPx: defaults.compactMarginRightPx,
-      gapPercent: defaults.gapPercent,
-      columnGapPx: defaults.columnGapPx,
     });
   };
 
@@ -200,7 +184,7 @@ const FontPopoverContent: React.FC<{
             aria-label={_('Decrease Font Size')}
             disabled={fontSize <= FONT_SIZE_MIN}
             onClick={() => handleFontSizeChange(fontSize - 1)}
-            className='btn btn-ghost btn-xs h-7 min-h-7 rounded-lg border border-base-content/15 px-2.5 font-semibold disabled:opacity-35'
+            className='btn btn-ghost btn-xs eink-bordered h-7 min-h-7 rounded-lg border border-base-content/15 px-2.5 font-semibold disabled:opacity-35'
           >
             A-
           </button>
@@ -219,7 +203,7 @@ const FontPopoverContent: React.FC<{
             aria-label={_('Increase Font Size')}
             disabled={fontSize >= FONT_SIZE_MAX}
             onClick={() => handleFontSizeChange(fontSize + 1)}
-            className='btn btn-ghost btn-xs h-7 min-h-7 rounded-lg border border-base-content/15 px-2.5 font-semibold disabled:opacity-35'
+            className='btn btn-ghost btn-xs eink-bordered h-7 min-h-7 rounded-lg border border-base-content/15 px-2.5 font-semibold disabled:opacity-35'
           >
             A+
           </button>
@@ -230,7 +214,7 @@ const FontPopoverContent: React.FC<{
       <div className='flex flex-col gap-1.5'>
         <span className='font-medium text-base-content/80'>{_('Fonts')}</span>
         <div className='grid grid-cols-3 gap-1.5'>
-          {CJK_FONT_PRESETS.map(({ id, category }) => {
+          {CJK_FONT_PRESETS.map(({ id, labelKey, category }) => {
             const active = activeFontId === id;
             return (
               <button
@@ -240,12 +224,10 @@ const FontPopoverContent: React.FC<{
                 onClick={() => handleSelectFontPreset(id, category)}
                 className={clsx(
                   'rounded-xl border px-2.5 py-1.5 text-center font-medium transition-colors',
-                  active
-                    ? 'border-primary bg-primary/12 text-primary'
-                    : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                  popoverButtonClass(active),
                 )}
               >
-                {_(id)}
+                {_(labelKey)}
               </button>
             );
           })}
@@ -255,9 +237,7 @@ const FontPopoverContent: React.FC<{
             onClick={() => void saveViewSettings(envConfig, bookKey, 'overrideFont', false)}
             className={clsx(
               'rounded-xl border px-2.5 py-1.5 text-center font-medium transition-colors',
-              activeFontId === 'bookDefault'
-                ? 'border-primary bg-primary/12 text-primary'
-                : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+              popoverButtonClass(activeFontId === 'bookDefault'),
             )}
           >
             {_('Book Default')}
@@ -285,9 +265,7 @@ const FontPopoverContent: React.FC<{
                   onClick={() => handleLineHeightChange(preset)}
                   className={clsx(
                     'rounded-lg border px-2 py-1 text-[11px] font-medium tabular-nums transition-colors',
-                    active
-                      ? 'border-primary bg-primary/12 text-primary'
-                      : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                    popoverButtonClass(active),
                   )}
                 >
                   {preset}
@@ -326,9 +304,7 @@ const FontPopoverContent: React.FC<{
                   onClick={() => handleOuterMarginChange(px)}
                   className={clsx(
                     'rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
-                    active
-                      ? 'border-primary bg-primary/12 text-primary'
-                      : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                    popoverButtonClass(active),
                   )}
                 >
                   {_(labelKey)}
@@ -425,10 +401,10 @@ const ThemePopoverContent: React.FC = () => {
     [customThemes],
   );
 
-  const modes: ReadonlyArray<{ mode: ThemeMode; labelKey: string; icon: React.ReactNode }> = [
-    { mode: 'light', labelKey: 'Light', icon: <PiSun className='h-3.5 w-3.5' /> },
-    { mode: 'dark', labelKey: 'Dark', icon: <PiMoon className='h-3.5 w-3.5' /> },
-    { mode: 'auto', labelKey: 'Auto', icon: <TbSunMoon className='h-3.5 w-3.5' /> },
+  const modes: ReadonlyArray<{ mode: ThemeMode; label: string; icon: React.ReactNode }> = [
+    { mode: 'light', label: _('Light'), icon: <PiSun className='h-3.5 w-3.5' /> },
+    { mode: 'dark', label: _('Dark'), icon: <PiMoon className='h-3.5 w-3.5' /> },
+    { mode: 'auto', label: _('Auto'), icon: <TbSunMoon className='h-3.5 w-3.5' /> },
   ];
 
   return (
@@ -440,9 +416,8 @@ const ThemePopoverContent: React.FC = () => {
           aria-label={_('Theme Mode')}
           className='bg-base-200/80 eink-bordered inline-flex items-center rounded-xl p-0.5'
         >
-          {modes.map(({ mode, labelKey, icon }) => {
+          {modes.map(({ mode, label, icon }) => {
             const active = themeMode === mode;
-            const label = _(labelKey);
             return (
               <button
                 key={mode}
@@ -484,8 +459,8 @@ const ThemePopoverContent: React.FC = () => {
                 className={clsx(
                   'flex flex-col items-center justify-center gap-0.5 rounded-xl px-2 py-2 transition-all',
                   active
-                    ? 'ring-2 ring-primary ring-offset-2 ring-offset-base-100'
-                    : 'border border-base-content/15 hover:opacity-90',
+                    ? 'ring-2 ring-primary ring-offset-2 ring-offset-base-100 eink-inverted'
+                    : 'eink-bordered border border-base-content/15 hover:opacity-90',
                 )}
                 style={{
                   backgroundColor: palette['base-100'],
@@ -511,11 +486,11 @@ const PageTurnPopoverContent: React.FC<{
 }> = ({ bookKey, viewSettings }) => {
   const _ = useTranslation();
   const { envConfig } = useEnv();
+  const bookKeys = useReaderStore((s) => s.bookKeys);
   const getView = useReaderStore((s) => s.getView);
   const getViewSettings = useReaderStore((s) => s.getViewSettings);
-  const isFixedLayout = !!useBookDataStore((s) => s.getBookData(bookKey)?.isFixedLayout);
+  const getBookData = useBookDataStore((s) => s.getBookData);
 
-  const view = getView(bookKey);
   const isScrolled = !!viewSettings?.scrolled;
   const maxColumnCount = viewSettings?.maxColumnCount ?? 2;
   const activeLayoutMode = isScrolled ? 'scroll' : maxColumnCount === 1 ? 'single' : 'two';
@@ -529,6 +504,28 @@ const PageTurnPopoverContent: React.FC<{
       ? 'edge'
       : 'wide';
 
+  const syncTargetPanes = (
+    syncPane: (
+      targetView: NonNullable<ReturnType<typeof getView>>,
+      freshSettings: ViewSettings,
+      targetIsFixedLayout: boolean,
+    ) => void,
+  ) => {
+    const isSettingsGlobal = viewSettings?.isGlobal ?? true;
+    const targetKeys = isSettingsGlobal
+      ? bookKeys.includes(bookKey)
+        ? bookKeys
+        : [...bookKeys, bookKey]
+      : [bookKey];
+    for (const targetKey of targetKeys) {
+      const targetView = getView(targetKey);
+      const freshSettings = getViewSettings(targetKey);
+      if (!targetView || !freshSettings) continue;
+      const targetIsFixedLayout = !!getBookData(targetKey)?.isFixedLayout;
+      syncPane(targetView, freshSettings, targetIsFixedLayout);
+    }
+  };
+
   const handleLayoutChange = (mode: 'two' | 'single' | 'scroll') => {
     const nextScrolled = mode === 'scroll';
     const patch: Partial<ViewSettings> = nextScrolled
@@ -538,25 +535,25 @@ const PageTurnPopoverContent: React.FC<{
           maxColumnCount: mode === 'single' ? 1 : 2,
           ...(viewSettings?.webtoonMode ? { webtoonMode: false } : {}),
         };
+    const wasWebtoon = !!viewSettings?.webtoonMode;
     const savePromise = saveViewSettingsPatch(envConfig, bookKey, patch, false, false);
-    const freshSettings = getViewSettings(bookKey);
-    if (view && freshSettings) {
-      view.renderer.setAttribute('flow', nextScrolled ? 'scrolled' : 'paginated');
+    syncTargetPanes((targetView, freshSettings, targetIsFixedLayout) => {
+      targetView.renderer.setAttribute('flow', nextScrolled ? 'scrolled' : 'paginated');
       if (nextScrolled) {
-        view.renderer.setAttribute('scroll-direction', 'vertical');
+        targetView.renderer.setAttribute('scroll-direction', 'vertical');
       } else {
-        if (!isFixedLayout) {
-          view.renderer.setAttribute('max-column-count', `${freshSettings.maxColumnCount}`);
+        if (!targetIsFixedLayout) {
+          targetView.renderer.setAttribute('max-column-count', `${freshSettings.maxColumnCount}`);
         }
-        if (viewSettings?.webtoonMode) {
-          view.renderer.setAttribute('scroll-gap', getScrollGapAttr(false));
+        if (wasWebtoon) {
+          targetView.renderer.setAttribute('scroll-gap', getScrollGapAttr(false));
         }
       }
       const nextInlineSize = getCurrentRendererLayout(freshSettings).maxInlineSize;
-      view.renderer.setAttribute('max-inline-size', `${nextInlineSize}px`);
-      view.renderer.setStyles?.(getStyles(freshSettings));
-      applyPageTurnAttributes(view, freshSettings, isFixedLayout);
-    }
+      targetView.renderer.setAttribute('max-inline-size', `${nextInlineSize}px`);
+      targetView.renderer.setStyles?.(getStyles(freshSettings));
+      applyPageTurnAttributes(targetView, freshSettings, targetIsFixedLayout);
+    });
     void savePromise;
   };
 
@@ -571,28 +568,24 @@ const PageTurnPopoverContent: React.FC<{
       false,
       false,
     );
-    const freshSettings = getViewSettings(bookKey);
-    if (view) {
-      if (typeof view.renderer.toggleAttribute === 'function') {
-        view.renderer.toggleAttribute('animated', nextAnimated);
+    syncTargetPanes((targetView, freshSettings, targetIsFixedLayout) => {
+      if (typeof targetView.renderer.toggleAttribute === 'function') {
+        targetView.renderer.toggleAttribute('animated', nextAnimated);
       } else if (nextAnimated) {
-        view.renderer.setAttribute('animated', '');
+        targetView.renderer.setAttribute('animated', '');
       } else {
-        view.renderer.removeAttribute('animated');
+        targetView.renderer.removeAttribute('animated');
       }
-      if (freshSettings) {
-        applyPageTurnAttributes(view, freshSettings, isFixedLayout);
-      }
-    }
+      applyPageTurnAttributes(targetView, freshSettings, targetIsFixedLayout);
+    });
     void savePromise;
   };
 
   const handleSelectPageTurnStyle = (style: PageTurnStyle) => {
     const savePromise = saveViewSettings(envConfig, bookKey, 'pageTurnStyle', style, false, false);
-    const freshSettings = getViewSettings(bookKey);
-    if (view && freshSettings) {
-      applyPageTurnAttributes(view, freshSettings, isFixedLayout);
-    }
+    syncTargetPanes((targetView, freshSettings, targetIsFixedLayout) => {
+      applyPageTurnAttributes(targetView, freshSettings, targetIsFixedLayout);
+    });
     void savePromise;
   };
 
@@ -605,11 +598,11 @@ const PageTurnPopoverContent: React.FC<{
   };
 
   const layoutOptions = [
-    { id: 'two' as const, labelKey: 'Two Columns', icon: <TbColumns2 className='h-4 w-4' /> },
-    { id: 'single' as const, labelKey: 'Single Column', icon: <TbColumns1 className='h-4 w-4' /> },
+    { id: 'two' as const, label: _('Two Columns'), icon: <TbColumns2 className='h-4 w-4' /> },
+    { id: 'single' as const, label: _('Single Column'), icon: <TbColumns1 className='h-4 w-4' /> },
     {
       id: 'scroll' as const,
-      labelKey: 'Vertical Scroll',
+      label: _('Vertical Scroll'),
       icon: <TbCarouselVertical className='h-4 w-4' />,
     },
   ];
@@ -627,9 +620,8 @@ const PageTurnPopoverContent: React.FC<{
           aria-label={_('Reading Layout')}
           className='grid grid-cols-3 gap-1.5'
         >
-          {layoutOptions.map(({ id, labelKey, icon }) => {
+          {layoutOptions.map(({ id, label, icon }) => {
             const active = activeLayoutMode === id;
-            const label = _(labelKey);
             return (
               <button
                 key={id}
@@ -640,9 +632,7 @@ const PageTurnPopoverContent: React.FC<{
                 onClick={() => handleLayoutChange(id)}
                 className={clsx(
                   'flex items-center justify-center gap-1.5 rounded-xl border px-2.5 py-2 font-medium transition-colors',
-                  active
-                    ? 'border-primary bg-primary/12 text-primary'
-                    : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                  popoverButtonClass(active),
                 )}
               >
                 {icon}
@@ -682,9 +672,7 @@ const PageTurnPopoverContent: React.FC<{
                   onClick={() => handleSelectPageTurnStyle(value)}
                   className={clsx(
                     'rounded-xl border px-2 py-1.5 text-center font-medium transition-colors disabled:opacity-40',
-                    active
-                      ? 'border-primary bg-primary/12 text-primary'
-                      : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                    popoverButtonClass(active),
                   )}
                 >
                   {_(labelKey)}
@@ -716,9 +704,7 @@ const PageTurnPopoverContent: React.FC<{
                 onClick={() => handleSelectClickZone(id)}
                 className={clsx(
                   'rounded-xl border px-2.5 py-1.5 text-center font-medium transition-colors',
-                  active
-                    ? 'border-primary bg-primary/12 text-primary'
-                    : 'border-base-content/10 bg-base-200/60 text-base-content/80 hover:bg-base-200',
+                  popoverButtonClass(active),
                 )}
               >
                 {label}

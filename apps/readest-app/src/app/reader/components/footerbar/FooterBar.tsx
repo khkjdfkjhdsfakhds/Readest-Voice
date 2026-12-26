@@ -34,6 +34,7 @@ import MobileFooterBar from './MobileFooterBar';
 import DesktopFooterBar from './DesktopFooterBar';
 import VoiceDesktopFooterBar from './VoiceDesktopFooterBar';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
+import { dismissBookHud } from '../../utils/hud';
 import { getFooterBarPosition, HORIZONTAL_SCROLLBAR_LIFT } from './position';
 import TTSControl from '../tts/TTSControl';
 
@@ -60,6 +61,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
   const hoveredBookKey = useReaderStore((s) => s.hoveredBookKey);
   const setHoveredBookKey = useReaderStore((s) => s.setHoveredBookKey);
   const hudLockedBookKey = useReaderStore((s) => s.hudLockedBookKey ?? null);
+  const openLockedHud = useReaderStore((s) => s.openLockedHud);
   const dismissHud = useReaderStore((s) => s.dismissHud);
   const bottomBarTab = useReaderStore((s) => s.bottomBarTab);
   const setBottomBarTab = useReaderStore((s) => s.setBottomBarTab);
@@ -180,11 +182,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
     if (!view || !getBookProgress(bookKey) || !viewState) return;
 
     if (isVoiceMode) {
-      if (dismissHud) {
-        dismissHud(bookKey);
-      } else {
-        setHoveredBookKey('');
-      }
+      dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
       if (viewState.ttsEnabled) {
         eventDispatcher.dispatch('tts-open-dashboard', { bookKey, view: 'controls' });
       } else {
@@ -198,15 +196,13 @@ const FooterBar: React.FC<FooterBarProps> = ({
   }, [view, getViewState, bookKey, isVoiceMode, dismissHud, setHoveredBookKey]);
 
   const isHudLockedForBook = hudLockedBookKey === bookKey;
-  const hasForeignHudLock = !!hudLockedBookKey && hudLockedBookKey !== bookKey;
+  const hasForeignHudLock =
+    (!!hudLockedBookKey && hudLockedBookKey !== bookKey) ||
+    (!!bottomBarTab && !!hoveredBookKey && hoveredBookKey !== bookKey);
   const isHudPinnedOpen = isHudLockedForBook || (hoveredBookKey === bookKey && bottomBarTab !== '');
 
   const closeBookHud = useCallback(() => {
-    if (dismissHud) {
-      dismissHud(bookKey);
-    } else {
-      setHoveredBookKey('');
-    }
+    dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
   }, [dismissHud, bookKey, setHoveredBookKey]);
 
   const handleSetActionTab = useCallback(
@@ -238,7 +234,11 @@ const FooterBar: React.FC<FooterBarProps> = ({
           });
         }
       } else {
-        setBottomBarTab(bottomBarTab === tab ? '' : tab);
+        const nextTab = bottomBarTab === tab ? '' : tab;
+        if (nextTab && isVoiceMode) {
+          openLockedHud?.(bookKey);
+        }
+        setBottomBarTab(nextTab);
       }
     },
     [
@@ -246,6 +246,8 @@ const FooterBar: React.FC<FooterBarProps> = ({
       getViewState,
       bookKey,
       bottomBarTab,
+      isVoiceMode,
+      openLockedHud,
       setConfig,
       setBottomBarTab,
       setSideBarVisible,

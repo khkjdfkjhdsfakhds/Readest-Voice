@@ -7,7 +7,9 @@ import { useSidebarStore } from '@/store/sidebarStore';
 import { useNotebookStore } from '@/store/notebookStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import Button from '@/components/Button';
+import { dismissBookHud } from '../utils/hud';
 
 interface NotebookTogglerProps {
   bookKey: string;
@@ -16,6 +18,7 @@ interface NotebookTogglerProps {
 const NotebookToggler: React.FC<NotebookTogglerProps> = ({ bookKey }) => {
   const _ = useTranslation();
   const { appService } = useEnv();
+  const dismissHud = useReaderStore((s) => s.dismissHud);
   const setHoveredBookKey = useReaderStore((s) => s.setHoveredBookKey);
   const sideBarBookKey = useSidebarStore((s) => s.sideBarBookKey);
   const setSideBarBookKey = useSidebarStore((s) => s.setSideBarBookKey);
@@ -24,7 +27,9 @@ const NotebookToggler: React.FC<NotebookTogglerProps> = ({ bookKey }) => {
   const iconSize18 = useResponsiveSize(18);
 
   const handleToggleSidebar = () => {
-    if (appService?.isMobile) {
+    if (isVoiceAppLocal()) {
+      dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
+    } else if (appService?.isMobile) {
       setHoveredBookKey('');
     }
     if (sideBarBookKey === bookKey) {

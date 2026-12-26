@@ -708,6 +708,258 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
     applyTurnSpy.mockRestore();
   });
 
+  it('syncs Page Turn renderer attributes across all split-pane books when isGlobal is enabled, and scopes to current pane when isGlobal is false', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    const { view: view1 } = setupStores({
+      viewSettingsOverrides: {
+        isGlobal: true,
+        scrolled: false,
+        maxColumnCount: 2,
+        maxInlineSize: 640,
+        animated: true,
+        pageTurnStyle: 'slide',
+      },
+    });
+    const book2Key = 'book2-0';
+    const book2Id = 'book2';
+    const view2 = createMockView();
+    const vs2 = createViewSettings({
+      isGlobal: true,
+      scrolled: false,
+      maxColumnCount: 2,
+      maxInlineSize: 640,
+      animated: true,
+      pageTurnStyle: 'slide',
+    });
+    useBookDataStore.setState((prev) => ({
+      booksData: {
+        ...prev.booksData,
+        [book2Id]: {
+          id: book2Id,
+          book: {
+            hash: book2Id,
+            title: '书 2',
+            format: 'EPUB',
+            createdAt: 0,
+            updatedAt: 0,
+          } as never,
+          file: null,
+          config: {
+            bookHash: book2Id,
+            progress: [1, 10],
+            location: 'cfi-1',
+            updatedAt: 0,
+            viewSettings: { ...vs2 },
+          },
+          bookDoc: { sections: [{ size: 500 }], metadata: { title: '书 2' } } as never,
+          isFixedLayout: false,
+        },
+      },
+    }));
+    useReaderStore.setState((prev) => ({
+      bookKeys: [BOOK_KEY, book2Key],
+      bottomBarTab: 'pageTurn',
+      viewStates: {
+        ...prev.viewStates,
+        [book2Key]: {
+          key: book2Key,
+          view: view2 as never,
+          viewerKey: 'viewer-2',
+          isPrimary: true,
+          loading: false,
+          inited: true,
+          error: null,
+          ribbonVisible: false,
+          ttsEnabled: false,
+          autoScrollEnabled: false,
+          drawingEnabled: false,
+          syncing: false,
+          gridInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+          previewMode: false,
+          viewSettings: vs2,
+        },
+      },
+    }));
+
+    const applyTurnSpy = vi.spyOn(capturedTurn, 'applyPageTurnAttributes');
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const pageTurnPopover = within(
+      container.querySelector('[data-voice-footer-popover="pageTurn"]') as HTMLElement,
+    );
+
+    // Global mode: layout, animation toggle, and pageTurnStyle sync both view1 and view2
+    fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Single Column' }));
+    expect(view1.renderer.setAttribute).toHaveBeenCalledWith('flow', 'paginated');
+    expect(view2.renderer.setAttribute).toHaveBeenCalledWith('flow', 'paginated');
+    expect(view2.renderer.setAttribute).toHaveBeenCalledWith('max-column-count', '1');
+    expect(view2.renderer.setAttribute).toHaveBeenCalledWith('max-inline-size', '640px');
+    expect(view2.renderer.setStyles).toHaveBeenCalled();
+    expect(applyTurnSpy).toHaveBeenCalledWith(
+      view2,
+      expect.objectContaining({ maxColumnCount: 1 }),
+      false,
+    );
+
+    applyTurnSpy.mockClear();
+    fireEvent.click(pageTurnPopover.getByRole('button', { name: 'Page Curl' }));
+    expect(applyTurnSpy).toHaveBeenCalledWith(
+      view1,
+      expect.objectContaining({ pageTurnStyle: 'curl' }),
+      false,
+    );
+    expect(applyTurnSpy).toHaveBeenCalledWith(
+      view2,
+      expect.objectContaining({ pageTurnStyle: 'curl' }),
+      false,
+    );
+
+    fireEvent.click(pageTurnPopover.getByRole('switch', { name: 'Page Turn Animation' }));
+    expect(view1.renderer.toggleAttribute).toHaveBeenCalledWith('animated', false);
+    expect(view2.renderer.toggleAttribute).toHaveBeenCalledWith('animated', false);
+
+    // Per-book mode (isGlobal: false): only view1 updates, view2 stays untouched
+    view2.renderer.setAttribute.mockClear();
+    view2.renderer.toggleAttribute.mockClear();
+    view2.renderer.setStyles.mockClear();
+    applyTurnSpy.mockClear();
+    act(() => {
+      const current1 = useReaderStore.getState().getViewSettings(BOOK_KEY)!;
+      useReaderStore.getState().setViewSettings(BOOK_KEY, { ...current1, isGlobal: false });
+    });
+    fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Two Columns' }));
+    expect(view1.renderer.setAttribute).toHaveBeenCalledWith('max-column-count', '2');
+    expect(view2.renderer.setAttribute).not.toHaveBeenCalled();
+    expect(view2.renderer.setStyles).not.toHaveBeenCalled();
+    expect(applyTurnSpy).not.toHaveBeenCalledWith(view2, expect.anything(), expect.anything());
+
+    applyTurnSpy.mockRestore();
+  });
+
+  it('handles two-step Escape inside focused dock/popovers while letting PageJumpInput cancel editing first', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    setupStores();
+    useReaderStore.getState().setBottomBarTab('font');
+    const parentKeyDown = vi.fn();
+
+    const { container } = render(
+      <div onKeyDown={parentKeyDown}>
+        <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />
+      </div>,
+    );
+
+    const dock = within(container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+    const fontPopover = within(
+      container.querySelector('[data-voice-footer-popover="font"]') as HTMLElement,
+    );
+
+    // 1. Focused PageJumpInput handles Escape first without closing popover or HUD
+    const pageInput = dock.getByRole('textbox', { name: 'Go to Page' }) as HTMLInputElement;
+    fireEvent.focus(pageInput);
+    fireEvent.change(pageInput, { target: { value: '12' } });
+    fireEvent.keyDown(pageInput, { key: 'Escape' });
+    expect(document.activeElement).not.toBe(pageInput);
+    expect(useReaderStore.getState().bottomBarTab).toBe('font');
+    expect(useReaderStore.getState().hudLockedBookKey).toBe(BOOK_KEY);
+    expect(parentKeyDown).not.toHaveBeenCalled();
+
+    // 2. Step 1 inside focused popover control closes bottomBarTab, blurs control, keeps HUD open
+    const fontSizeSlider = fontPopover.getByRole('slider', { name: 'Font Size' });
+    fontSizeSlider.focus();
+    expect(document.activeElement).toBe(fontSizeSlider);
+    fireEvent.keyDown(fontSizeSlider, { key: 'Escape' });
+    expect(useReaderStore.getState().bottomBarTab).toBe('');
+    expect(document.activeElement).not.toBe(fontSizeSlider);
+    expect(useReaderStore.getState().hudLockedBookKey).toBe(BOOK_KEY);
+    expect(useReaderStore.getState().hoveredBookKey).toBe(BOOK_KEY);
+    expect(parentKeyDown).not.toHaveBeenCalled();
+
+    // 3. Step 2 inside focused dock control dismisses HUD, blurs control, and stops propagation
+    const progressSlider = dock.getByRole('slider', { name: 'Jump to Location' });
+    progressSlider.focus();
+    expect(document.activeElement).toBe(progressSlider);
+    fireEvent.keyDown(progressSlider, { key: 'Escape' });
+    expect(useReaderStore.getState().hudLockedBookKey).toBeNull();
+    expect(useReaderStore.getState().hoveredBookKey).toBeNull();
+    expect(document.activeElement).not.toBe(progressSlider);
+    expect(parentKeyDown).not.toHaveBeenCalled();
+  });
+
+  it('applies eink-inverted / eink-bordered classes to active buttons and theme swatches', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    setupStores({
+      ttsEnabled: true,
+      viewSettingsOverrides: {
+        overrideFont: false,
+        lineHeight: 1.85,
+        compactMarginLeftPx: 64,
+        scrolled: false,
+        maxColumnCount: 2,
+        animated: true,
+        pageTurnStyle: 'slide',
+        clickTurnZone: 'edge',
+      },
+    });
+    useReaderStore.getState().setBottomBarTab('font');
+
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const dock = within(container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+    expect(dock.getByRole('button', { name: 'Typography' }).className).toContain('eink-inverted');
+    expect(dock.getByRole('button', { name: 'Read Aloud' }).className).toContain('eink-inverted');
+    expect(dock.getByRole('button', { name: 'Theme' }).className).not.toContain('eink-inverted');
+
+    const fontPopover = within(
+      container.querySelector('[data-voice-footer-popover="font"]') as HTMLElement,
+    );
+    expect(fontPopover.getByRole('button', { name: 'Book Default' }).className).toContain(
+      'eink-inverted',
+    );
+    expect(fontPopover.getByRole('button', { name: 'PingFang SC' }).className).toContain(
+      'eink-bordered',
+    );
+    expect(fontPopover.getByRole('button', { name: '1.85' }).className).toContain('eink-inverted');
+    expect(fontPopover.getByRole('button', { name: '1.5' }).className).toContain('eink-bordered');
+    expect(fontPopover.getByRole('button', { name: 'Comfortable' }).className).toContain(
+      'eink-inverted',
+    );
+    expect(fontPopover.getByRole('button', { name: 'Compact' }).className).toContain(
+      'eink-bordered',
+    );
+
+    fireEvent.click(dock.getByRole('button', { name: 'Theme' }));
+    const themePopover = within(
+      container.querySelector('[data-voice-footer-popover="theme"]') as HTMLElement,
+    );
+    expect(themePopover.getByRole('radio', { name: 'Paper' }).className).toContain('eink-inverted');
+    expect(themePopover.getByRole('radio', { name: 'Sepia' }).className).toContain('eink-bordered');
+
+    fireEvent.click(dock.getByRole('button', { name: 'Page Turn' }));
+    const pageTurnPopover = within(
+      container.querySelector('[data-voice-footer-popover="pageTurn"]') as HTMLElement,
+    );
+    expect(pageTurnPopover.getByRole('radio', { name: 'Two Columns' }).className).toContain(
+      'eink-inverted',
+    );
+    expect(pageTurnPopover.getByRole('radio', { name: 'Single Column' }).className).toContain(
+      'eink-bordered',
+    );
+    expect(pageTurnPopover.getByRole('button', { name: 'Slide' }).className).toContain(
+      'eink-inverted',
+    );
+    expect(pageTurnPopover.getByRole('button', { name: 'Page Curl' }).className).toContain(
+      'eink-bordered',
+    );
+    expect(pageTurnPopover.getByRole('radio', { name: 'Edge Only' }).className).toContain(
+      'eink-inverted',
+    );
+    expect(pageTurnPopover.getByRole('radio', { name: 'Menu Only' }).className).toContain(
+      'eink-bordered',
+    );
+  });
+
   it('provides Simplified Chinese translations in zh-CN/translation.json for every new Voice dock and popover label', () => {
     const zhPath = path.resolve(process.cwd(), 'public/locales/zh-CN/translation.json');
     const zh = JSON.parse(fs.readFileSync(zhPath, 'utf8')) as Record<string, string>;

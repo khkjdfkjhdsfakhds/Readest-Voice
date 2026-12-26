@@ -18,6 +18,7 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { useThemeStore } from '@/store/themeStore';
 import { eventDispatcher } from '@/utils/event';
 import { getHorizontalInsetStyle } from '@/utils/insets';
+import { dismissBookHud } from '../../utils/hud';
 import PageJumpInput from './PageJumpInput';
 import VoiceFooterPopovers from './VoiceFooterPopovers';
 import type { FooterBarChildProps } from './types';
@@ -59,6 +60,7 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
     progressValid ? progressFraction * 100 : 0,
   );
   const rangeInputRef = useRef<HTMLInputElement>(null);
+  const wrapperRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!isVisible && rangeInputRef.current && document.activeElement === rangeInputRef.current) {
@@ -88,12 +90,26 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
   );
 
   const closeHud = useCallback(() => {
-    if (dismissHud) {
-      dismissHud(bookKey);
-    } else {
-      setHoveredBookKey('');
-    }
+    dismissBookHud(bookKey, dismissHud, setHoveredBookKey);
   }, [dismissHud, bookKey, setHoveredBookKey]);
+
+  const handleWrapperKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (!isVisible || e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (actionTab) {
+        onSetActionTab('');
+      } else {
+        closeHud();
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && wrapperRef.current?.contains(activeEl)) {
+        activeEl.blur();
+      }
+    },
+    [actionTab, closeHud, isVisible, onSetActionTab],
+  );
 
   const handleReadAloud = useCallback(() => {
     const liveViewState = getViewState(bookKey);
@@ -151,7 +167,7 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
       label: _('Read Aloud'),
       icon: (
         <MdOutlineHeadphones
-          className={clsx('h-[18px] w-[18px]', viewState?.ttsEnabled && 'text-blue-500')}
+          className={clsx('h-[18px] w-[18px]', viewState?.ttsEnabled && 'not-eink:text-blue-500')}
         />
       ),
       active: !!viewState?.ttsEnabled,
@@ -168,7 +184,9 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
 
   return (
     <div
+      ref={wrapperRef}
       dir={viewSettings?.rtl ? 'rtl' : 'ltr'}
+      onKeyDown={handleWrapperKeyDown}
       className={clsx(
         'hidden w-full flex-col items-center',
         !forceMobileLayout && 'sm:flex',
@@ -291,7 +309,7 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
               className={clsx(
                 'flex flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 px-1 text-[11px] font-medium transition-colors',
                 active
-                  ? 'bg-primary/12 text-primary'
+                  ? 'bg-primary/12 text-primary eink-inverted'
                   : 'text-base-content/75 hover:bg-base-content/8 hover:text-base-content',
               )}
             >

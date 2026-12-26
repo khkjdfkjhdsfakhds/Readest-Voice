@@ -245,3 +245,44 @@ it('counts the screens a chapter gained once the reader pages past them', async 
   await waitFor(() => expect(screenCounts()).toEqual([0, 8, 4]));
   layout.page = 1;
 });
+
+it('keeps measured chapter screens untouched in Voice mode when ttsPauseAfterSentence or ttsRoles change', async () => {
+  attrs.clear();
+  openGate.pending = Promise.resolve();
+  window.__READEST_VOICE_APP_LOCAL = true;
+  viewSettings.stablePageNumbers = true;
+  const mutableViewSettings = viewSettings as Record<string, unknown>;
+  mutableViewSettings['ttsPauseAfterSentence'] = false;
+  mutableViewSettings['ttsRoles'] = { enabled: false, characters: [] };
+  loaded(6, 4);
+  try {
+    const { rerender } = render(<FoliateViewer {...props} />);
+    await waitFor(() => expect(attrs.has('margin-top')).toBe(true));
+    viewSettings.stablePageNumbers = false;
+    rerender(<FoliateViewer {...props} />);
+    const versionBefore = getChapterScreensVersion();
+    expect(Object.fromEntries(getMeasuredChapterScreens('test-book') ?? [])).toEqual({
+      1: 6,
+      2: 4,
+    });
+
+    mutableViewSettings['ttsPauseAfterSentence'] = true;
+    mutableViewSettings['ttsRoles'] = {
+      enabled: true,
+      characters: [{ id: 'c1', name: 'Hero', voiceId: 'v1' }],
+    };
+    loaded(9, 5);
+    rerender(<FoliateViewer {...props} />);
+
+    // Changing TTS-only fields must NOT bump version or re-sample/invalidate layout counts.
+    expect(getChapterScreensVersion()).toBe(versionBefore);
+    expect(Object.fromEntries(getMeasuredChapterScreens('test-book') ?? [])).toEqual({
+      1: 6,
+      2: 4,
+    });
+  } finally {
+    delete window.__READEST_VOICE_APP_LOCAL;
+    delete mutableViewSettings['ttsPauseAfterSentence'];
+    delete mutableViewSettings['ttsRoles'];
+  }
+});
