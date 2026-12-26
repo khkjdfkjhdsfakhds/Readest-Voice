@@ -7,6 +7,7 @@ export interface TTSMessageEvent {
   code: TTSMessageCode;
   message?: string;
   mark?: string;
+  error?: unknown;
 }
 
 // What the active engine can actually do, so the controller and UI degrade

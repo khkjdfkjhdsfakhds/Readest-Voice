@@ -1,12 +1,16 @@
 import { EDGE_RETIRED_VOICES } from '@/libs/edgeTTSRetiredVoices';
 import { speechLangCode } from '@/utils/lang';
+import { parseCustomVoiceId } from './localVoicePrivacy';
 import { MULTILINGUAL_LANG, TTSVoice } from './types';
 
 export class TTSUtils {
   private static readonly LOCAL_STORAGE_KEY = 'ttsPreferredVoices';
   private static readonly PREFERRED_CLIENT_KEY = 'preferredClient';
+  private static readonly PREFERRED_CUSTOM_SERVICE_KEY = 'preferredCustomService';
+  private static readonly LOCAL_ONLY_SERVICES_KEY = 'ttsLocalOnlyServices';
   private static readonly FAVORITE_VOICES_KEY = 'ttsFavoriteVoices';
   private static readonly EDGE_ENGINE = 'edge-tts';
+  private static readonly CUSTOM_ENGINE = 'custom-tts';
 
   // An Edge voice saved before Microsoft retired it reads back as its successor.
   private static upgradeEdgeVoiceId(voiceId: string): string {
@@ -24,8 +28,15 @@ export class TTSUtils {
     if (!engine) return;
     const preferences = this.getPreferences();
     preferences[this.PREFERRED_CLIENT_KEY] = engine;
+    if (engine !== this.CUSTOM_ENGINE) {
+      delete preferences[this.PREFERRED_CUSTOM_SERVICE_KEY];
+    }
     if (language) {
-      preferences[`${this.PREFERRED_CLIENT_KEY}-${this.normalizeLanguage(language)}`] = engine;
+      const lang = this.normalizeLanguage(language);
+      preferences[`${this.PREFERRED_CLIENT_KEY}-${lang}`] = engine;
+      if (engine !== this.CUSTOM_ENGINE) {
+        delete preferences[`${this.PREFERRED_CUSTOM_SERVICE_KEY}-${lang}`];
+      }
     }
     localStorage.setItem(this.LOCAL_STORAGE_KEY, JSON.stringify(preferences));
   }
@@ -35,6 +46,13 @@ export class TTSUtils {
     const preferences = this.getPreferences();
     const lang = this.normalizeLanguage(language);
     preferences[`${engine}-${lang}`] = voiceId;
+    if (engine === this.CUSTOM_ENGINE) {
+      const parsed = parseCustomVoiceId(voiceId);
+      if (parsed) {
+        preferences[this.PREFERRED_CUSTOM_SERVICE_KEY] = parsed.serviceId;
+        preferences[`${this.PREFERRED_CUSTOM_SERVICE_KEY}-${lang}`] = parsed.serviceId;
+      }
+    }
     localStorage.setItem(this.LOCAL_STORAGE_KEY, JSON.stringify(preferences));
   }
 
@@ -66,7 +84,72 @@ export class TTSUtils {
     const lang = this.normalizeLanguage(language);
     preferences[`${this.PREFERRED_CLIENT_KEY}-${lang}`] = engine;
     preferences[`${engine}-${lang}`] = voiceId;
+    if (engine === this.CUSTOM_ENGINE) {
+      const parsed = parseCustomVoiceId(voiceId);
+      if (parsed) {
+        preferences[`${this.PREFERRED_CUSTOM_SERVICE_KEY}-${lang}`] = parsed.serviceId;
+      }
+    } else {
+      delete preferences[`${this.PREFERRED_CUSTOM_SERVICE_KEY}-${lang}`];
+    }
     localStorage.setItem(this.LOCAL_STORAGE_KEY, JSON.stringify(preferences));
+  }
+
+  /**
+   * Returns the selected custom TTS service ID when the preferred engine for
+   * `language` (or globally) is `custom-tts`, else `null`.
+   */
+  static getPreferredCustomService(language?: string): string | null {
+    const engine = this.getPreferredClient(language);
+    if (engine !== this.CUSTOM_ENGINE) return null;
+    const preferences = this.getPreferences();
+    if (language) {
+      const lang = this.normalizeLanguage(language);
+      const explicitLang = preferences[`${this.PREFERRED_CUSTOM_SERVICE_KEY}-${lang}`];
+      if (explicitLang) return explicitLang;
+      const fromLangVoice = parseCustomVoiceId(preferences[`${this.CUSTOM_ENGINE}-${lang}`]);
+      if (fromLangVoice) return fromLangVoice.serviceId;
+      const fromMulVoice = parseCustomVoiceId(
+        preferences[`${this.CUSTOM_ENGINE}-${this.normalizeLanguage(MULTILINGUAL_LANG)}`],
+      );
+      if (fromMulVoice) return fromMulVoice.serviceId;
+    }
+    const globalService = preferences[this.PREFERRED_CUSTOM_SERVICE_KEY];
+    if (globalService) {
+      return globalService;
+    }
+    for (const [key, value] of Object.entries(preferences)) {
+      if (!key.startsWith(`${this.CUSTOM_ENGINE}-`)) continue;
+      const parsed = parseCustomVoiceId(value);
+      if (parsed) return parsed.serviceId;
+    }
+    return null;
+  }
+
+  static markLocalOnlyCustomService(serviceId: string): void {
+    if (!serviceId) return;
+    try {
+      const stored = JSON.parse(localStorage.getItem(this.LOCAL_ONLY_SERVICES_KEY) ?? '[]');
+      const ids = Array.isArray(stored)
+        ? stored.filter((id): id is string => typeof id === 'string')
+        : [];
+      if (!ids.includes(serviceId)) {
+        ids.push(serviceId);
+        localStorage.setItem(this.LOCAL_ONLY_SERVICES_KEY, JSON.stringify(ids));
+      }
+    } catch {
+      // Storage unavailable.
+    }
+  }
+
+  static isRememberedLocalOnlyService(serviceId: string): boolean {
+    if (!serviceId) return false;
+    try {
+      const stored = JSON.parse(localStorage.getItem(this.LOCAL_ONLY_SERVICES_KEY) ?? '[]');
+      return Array.isArray(stored) && stored.includes(serviceId);
+    } catch {
+      return false;
+    }
   }
 
   // The voice a language is read with when one was chosen: the language's

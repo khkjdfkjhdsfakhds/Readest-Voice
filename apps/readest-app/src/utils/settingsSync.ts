@@ -1,4 +1,5 @@
 import { mergeBookshelfStates } from '@/services/bookshelves/state';
+import { mergeCustomTTSState } from '@/services/tts/localVoicePrivacy';
 import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { isTauriAppPlatform, isWebAppPlatform } from '@/services/environment';
@@ -132,6 +133,7 @@ export const mergeSyncedGlobalSettings = (
   merged.dropbox = keepLocal(fromDisk.dropbox, local.dropbox, providerFields);
   merged.readestCloud = local.readestCloud;
   merged.bookshelves = mergeBookshelfStates(local.bookshelves, fromDisk.bookshelves);
+  Object.assign(merged, mergeCustomTTSState(local, fromDisk));
   if (payload.cloudSyncProviders) {
     merged.webdav = { ...merged.webdav, ...payload.cloudSyncProviders.webdav };
     merged.googleDrive = { ...merged.googleDrive, ...payload.cloudSyncProviders.googleDrive };

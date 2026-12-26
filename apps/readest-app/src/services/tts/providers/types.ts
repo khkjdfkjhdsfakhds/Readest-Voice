@@ -77,6 +77,16 @@ export interface SpeechProvider {
   // (its voices render disabled in the picker).
   init(): Promise<boolean>;
   getAllVoices(): Promise<TTSVoice[]>;
+  // Re-fetch voice listings from the backing service; `force=true` bypasses
+  // session caches and asks local hubs to rebuild their live catalog.
+  refreshVoices?(force?: boolean): Promise<TTSVoice[]>;
+  // Inspect whether a configured custom service is enabled, offline, and
+  // local-only so BufferedTTSClient can enforce strict fail-closed privacy.
+  inspectServiceState?(serviceId: string): {
+    enabled: boolean;
+    offline: boolean;
+    localOnly: boolean;
+  };
   // `options.background`: a cache fill for a background prefetch; nobody is
   // listening for it yet, so a windowed provider keeps it at preload priority.
   synthesize(

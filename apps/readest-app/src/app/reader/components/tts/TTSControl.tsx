@@ -8,11 +8,35 @@ import { useTranslation } from '@/hooks/useTranslation';
 import { useTTSControl } from '@/app/reader/hooks/useTTSControl';
 import { useTTSDownloads } from '@/app/reader/hooks/useTTSDownloads';
 import { Insets } from '@/types/misc';
+import type { TTSPlaybackError } from '@/services/tts/localVoicePrivacy';
 import { eventDispatcher } from '@/utils/event';
 import TTSMiniPlayer from './TTSMiniPlayer';
 import TTSPlayerSheet from './TTSPlayerSheet';
 import { useSpeakerSearch } from './useSpeakerSearch';
 import { useMiniPlayerAutoHide } from './useMiniPlayerAutoHide';
+
+const formatLocalTTSError = (error: TTSPlaybackError, _: (key: string) => string): string => {
+  switch (error.code) {
+    case 'local_hub_unreachable':
+      return _(
+        'Local TTS service is unreachable. Playback paused without sending text to the cloud.',
+      );
+    case 'unknown_voice':
+      return _(
+        'Selected local voice was not found. Playback paused without falling back to cloud.',
+      );
+    case 'local_service_disabled':
+      return _(
+        'Selected local TTS service is disabled. Playback paused without falling back to cloud.',
+      );
+    case 'local_language_mismatch':
+      return _(
+        'Selected local voice does not support this language. Playback paused without falling back to cloud.',
+      );
+    default:
+      return error.message;
+  }
+};
 
 interface TTSControlProps {
   bookKey: string;
@@ -27,6 +51,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   useBookViewState(bookKey);
 
   const [showPlayerSheet, setShowPlayerSheet] = useState(false);
+  const [sheetInitialView, setSheetInitialView] = useState<'main' | 'voice'>('main');
   const [miniPlayerHovered, setMiniPlayerHovered] = useState(false);
   const [shouldMountBackButton, setShouldMountBackButton] = useState(false);
   const [isBackButtonVisible, setIsBackButtonVisible] = useState(false);
@@ -105,6 +130,13 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   // The full player opens whenever the mini player shows, even while the
   // clients initialize: it fills in its voices once they are ready.
   const handleExpand = () => {
+    setSheetInitialView('main');
+    tts.refreshTtsLang();
+    setShowPlayerSheet(true);
+  };
+
+  const handleOpenVoices = () => {
+    setSheetInitialView('voice');
     tts.refreshTtsLang();
     setShowPlayerSheet(true);
   };
@@ -136,6 +168,38 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           >
             {_('Back to Read Aloud')}
           </button>
+        </div>
+      )}
+      {tts.ttsError && tts.showIndicator && !showPlayerSheet && (
+        <div
+          role='alert'
+          className={clsx(
+            'absolute left-1/2 z-50 w-[min(28rem,calc(100%-2rem))] -translate-x-1/2',
+            'eink-bordered bg-base-100 border-base-300 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2.5 font-sans text-sm shadow-lg',
+          )}
+          style={{
+            top: `${(safeAreaInsets?.top || 0) + (shouldMountBackButton ? 52 : 12)}px`,
+          }}
+        >
+          <span className='text-base-content min-w-0 flex-1 text-xs leading-snug'>
+            {formatLocalTTSError(tts.ttsError, _)}
+          </span>
+          <div className='flex shrink-0 items-center gap-1.5'>
+            <button
+              type='button'
+              onClick={() => void tts.handleRetry?.()}
+              className='btn btn-xs btn-contrast'
+            >
+              {_('Retry')}
+            </button>
+            <button
+              type='button'
+              onClick={handleOpenVoices}
+              className='btn btn-xs btn-ghost eink-bordered'
+            >
+              {_('Switch Voice')}
+            </button>
+          </div>
         </div>
       )}
       {/* One surface at a time: the sheet replaces the mini player while open.
@@ -170,6 +234,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
         <TTSPlayerSheet
           bookKey={bookKey}
           isOpen={showPlayerSheet}
+          initialView={sheetInitialView}
           clientsReady={tts.ttsClientsInited}
           ttsLang={tts.ttsLang}
           isPlaying={tts.isPlaying}
@@ -189,9 +254,12 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           onGetLyricLoopRange={tts.handleGetLyricLoopRange}
           onSetRate={tts.handleSetRate}
           onGetVoices={tts.handleGetVoices}
+          onRefreshVoices={tts.handleRefreshVoices}
           onSetVoice={tts.handleSetVoice}
           onGetVoiceId={tts.handleGetVoiceId}
           voiceId={tts.voiceId}
+          ttsError={tts.ttsError}
+          onRetry={tts.handleRetry}
           onSelectTimeout={tts.handleSelectTimeout}
           onSeek={tts.handleSeekTo}
           onSeekRelative={tts.handleSeekRelative}

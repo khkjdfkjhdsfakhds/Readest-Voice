@@ -15,6 +15,7 @@ import {
   ensureSharedAudioContext,
   TTSController,
   TTSHighlightOptions,
+  type TTSPlaybackError,
   TTSVoicesGroup,
 } from '@/services/tts';
 import { DEFAULT_SENTENCE_GAP_SEC } from '@/services/tts/EdgeTTSClient';
@@ -96,6 +97,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const [isPlaying, setIsPlaying] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [showIndicator, setShowIndicator] = useState(false);
+  const [ttsError, setTtsError] = useState<TTSPlaybackError | null>(null);
   // The engine has taken an utterance but no audio is out yet: synthesis,
   // network, decode, or a recording still loading. Polled, because unlike a
   // sentence boundary it has no event of its own — and cheap enough to poll,
@@ -323,6 +325,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       setTtsController(null);
       setIsPlaying(false);
       setIsPaused(false);
+      setTtsError(null);
       setShowIndicator(false);
       setShowBackToCurrentTTSLocation(false);
       setTTSEnabled(bookKey, false);
@@ -490,6 +493,14 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         type: 'error',
         timeout: 5000,
       });
+    };
+    const handleTTSError = (e: Event) => {
+      const detail = (e as CustomEvent<TTSPlaybackError>).detail;
+      if (!detail) return;
+      setTtsError(detail);
+      setIsPlaying(false);
+      setIsPaused(true);
+      emitPlaybackState('paused');
     };
 
     const stopPageFollow = () => {
@@ -734,6 +745,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       if (state === 'playing') {
         setIsPlaying(true);
         setIsPaused(false);
+        setTtsError(null);
         playbackStateRef.current = 'playing';
       } else if (state.includes('paused')) {
         setIsPlaying(false);
@@ -749,6 +761,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
 
     ttsController.addEventListener('tts-need-auth', handleNeedAuth);
     ttsController.addEventListener('tts-quota-exceeded', handleQuotaExceeded);
+    ttsController.addEventListener('tts-error', handleTTSError);
     ttsController.addEventListener('tts-highlight-mark', handleHighlightMark);
     ttsController.addEventListener('tts-highlight-word', handleHighlightWord);
     ttsController.addEventListener('tts-position', handlePosition);
@@ -757,10 +770,12 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // The controller may have initialized its section before this effect was
     // registered, so hydrate from the same canonical source as the event.
     setTtsSectionIndex(ttsController.getSectionIndex());
+    setTtsError(ttsController.lastError);
     return () => {
       stopPageFollow();
       ttsController.removeEventListener('tts-need-auth', handleNeedAuth);
       ttsController.removeEventListener('tts-quota-exceeded', handleQuotaExceeded);
+      ttsController.removeEventListener('tts-error', handleTTSError);
       ttsController.removeEventListener('tts-highlight-mark', handleHighlightMark);
       ttsController.removeEventListener('tts-highlight-word', handleHighlightWord);
       ttsController.removeEventListener('tts-position', handlePosition);
@@ -1131,6 +1146,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       pausedStartRef.current = null;
       setTtsController(null);
       setIsPlaying(false);
+      setTtsError(null);
       emitPlaybackState('stopped');
       onRequestHidePanel?.();
       setShowIndicator(false);
@@ -1229,6 +1245,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         setStepsByPage(false);
         setSupportsLyrics(false);
         setVoiceId('');
+        setTtsError(null);
 
         // Show the mini player immediately, in the "playing" state: client
         // init below can take a while and the session is conceptually already
@@ -1628,6 +1645,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     throttle(async (voice: string, lang: string, resume?: boolean) => {
       const ttsController = ttsControllerRef.current;
       if (ttsController) {
+        setTtsError(null);
         if (ttsController.state === 'playing' || resume) {
           // In the browser on iOS the silent element is released while Web
           // Speech reads, and the start() below, after these awaits, may be
@@ -1662,6 +1680,24 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     }
     return [];
   };
+
+  const handleRefreshVoices = useCallback(async (lang: string): Promise<TTSVoicesGroup[]> => {
+    const ttsController = ttsControllerRef.current;
+    if (!ttsController) return [];
+    return ttsController.getVoices(lang, { forceRefresh: true });
+  }, []);
+
+  const handleRetry = useCallback(async () => {
+    const ttsController = ttsControllerRef.current;
+    if (!ttsController) return;
+    setTtsError(null);
+    ttsController.clearLastError();
+    await ttsController.refreshVoices(true).catch(() => {});
+    setIsPlaying(true);
+    setIsPaused(false);
+    emitPlaybackState('playing');
+    await ttsController.start();
+  }, []);
 
   const handleGetVoiceId = () => {
     const ttsController = ttsControllerRef.current;
@@ -1721,6 +1757,9 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     handleSetRate,
     handleSetVoice,
     handleGetVoices,
+    handleRefreshVoices,
+    handleRetry,
+    ttsError,
     handleGetVoiceId,
     handleSelectTimeout,
     handleBackToCurrentTTSLocation,

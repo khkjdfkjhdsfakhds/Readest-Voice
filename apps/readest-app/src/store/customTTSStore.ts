@@ -5,6 +5,7 @@ import { useSettingsStore } from './settingsStore';
 import { getReplicaPersistEnv } from '@/services/sync/replicaPersist';
 import { publishReplicaDelete, publishReplicaUpsert } from '@/services/sync/replicaPublish';
 import { CUSTOM_TTS_KIND } from '@/services/sync/adapters/customTTS';
+import { notifyCustomTTSVoicesRefreshed } from '@/services/tts/localVoicePrivacy';
 
 type ServiceInput = Omit<CustomTTSService, 'id' | 'addedAt' | 'updatedAt'>;
 
@@ -14,7 +15,9 @@ const replace = (list: CustomTTSService[], service: CustomTTSService) =>
     : [...list, service];
 
 const markDeleted = (list: CustomTTSService[], id: string) =>
-  list.map((s) => (s.id === id ? { ...s, deletedAt: Date.now() } : s));
+  list.map((s) =>
+    s.id === id ? { ...s, deletedAt: Math.max(Date.now(), (s.updatedAt ?? 0) + 1) } : s,
+  );
 
 const persist = () => {
   const env = getReplicaPersistEnv();
@@ -58,7 +61,7 @@ export const useCustomTTSStore = create<CustomTTSState>((set, get) => ({
   updateService: (id, patch) => {
     const old = get().services.find((s) => s.id === id && !s.deletedAt);
     if (!old) return;
-    const service = { ...old, ...patch, updatedAt: Date.now() };
+    const service = { ...old, ...patch, updatedAt: Math.max(Date.now(), (old.updatedAt ?? 0) + 1) };
     set((state) => ({ services: replace(state.services, service) }));
     void publishReplicaUpsert(CUSTOM_TTS_KIND, service, id, service.reincarnation);
   },
@@ -70,12 +73,16 @@ export const useCustomTTSStore = create<CustomTTSState>((set, get) => ({
 
   applyRemoteService: (remote) => {
     const old = get().services.find((s) => s.id === remote.id);
+    const prevDeletedAt =
+      old?.deletedAt ?? useSettingsStore.getState().settings?.customTTSDeletedIds?.[remote.id] ?? 0;
     // A row pushed while the publisher's CryptoSession was locked carries no
     // apiKey; keep the local one instead of wiping it.
     const service: CustomTTSService = {
       ...remote,
       apiKey: remote.apiKey ?? old?.apiKey,
       lastSeenCipher: remote.lastSeenCipher ?? old?.lastSeenCipher,
+      updatedAt:
+        prevDeletedAt > 0 ? Math.max(remote.updatedAt, prevDeletedAt + 1) : remote.updatedAt,
       deletedAt: undefined,
     };
     set((state) => ({ services: replace(state.services, service) }));
@@ -95,9 +102,21 @@ export const useCustomTTSStore = create<CustomTTSState>((set, get) => ({
 
   saveCustomTTSServices: async (envConfig) => {
     const { settings, setSettings, saveSettings } = useSettingsStore.getState();
-    // Tombstones stay in memory for the pull orchestrator but are not persisted.
-    settings.customTTSServices = get().services.filter((s) => !s.deletedAt);
+    const all = get().services;
+    // Tombstones stay in memory for the pull orchestrator and their timestamps
+    // are recorded in `customTTSDeletedIds` so stale multi-window saves cannot
+    // resurrect deleted presets.
+    settings.customTTSServices = all.filter((s) => !s.deletedAt);
+    const deleted = all.filter((s) => typeof s.deletedAt === 'number' && s.deletedAt > 0);
+    if (deleted.length > 0 || settings.customTTSDeletedIds) {
+      const nextDeleted: Record<string, number> = { ...(settings.customTTSDeletedIds ?? {}) };
+      for (const s of deleted) {
+        nextDeleted[s.id] = Math.max(nextDeleted[s.id] ?? 0, s.deletedAt!);
+      }
+      settings.customTTSDeletedIds = nextDeleted;
+    }
     setSettings(settings);
+    notifyCustomTTSVoicesRefreshed();
     await saveSettings(envConfig, settings);
   },
 }));

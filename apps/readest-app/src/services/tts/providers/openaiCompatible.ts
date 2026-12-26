@@ -10,6 +10,17 @@
 import type { TTSWordBoundary } from '@/libs/edgeTTS';
 import { getAIFetch } from '@/services/ai/utils/httpFetch';
 import type { CustomTTSService } from '@/types/customTTS';
+import {
+  getCustomTTSCatalogGeneration,
+  isLocalOnlyCustomService,
+  isLocalOnlyServiceId,
+  isLocalTTSHubService,
+  notifyCustomTTSVoicesRefreshed,
+  parseCustomVoiceId,
+  subscribeCustomTTSVoicesRefreshed,
+  TTSVoiceFatalError,
+} from '../localVoicePrivacy';
+import { TTSUtils } from '../TTSUtils';
 import { MULTILINGUAL_LANG, type TTSVoice, type TTSVoicesGroup } from '../types';
 import {
   type SpeechProvider,
@@ -107,10 +118,16 @@ export const speechEndpoint = (service: CustomTTSService, voice = '{voice_id}') 
   return endpoint(service, '/audio/speech');
 };
 
-const voicesEndpoint = (service: CustomTTSService) =>
-  isElevenLabsService(service)
-    ? `${new URL(service.baseUrl).origin}/v1/voices`
-    : endpoint(service, '/audio/voices');
+const voicesEndpoint = (service: CustomTTSService, force = false) => {
+  if (isElevenLabsService(service)) {
+    return `${new URL(service.baseUrl).origin}/v1/voices`;
+  }
+  const base = endpoint(service, '/audio/voices');
+  if (force && isLocalTTSHubService(service)) {
+    return `${base}${base.includes('?') ? '&' : '?'}refresh=1`;
+  }
+  return base;
+};
 
 // ElevenLabs refuses its key as a bearer token.
 const authHeaders = (service: CustomTTSService): Record<string, string> =>
@@ -126,6 +143,10 @@ interface ListedVoice {
   lang?: string;
   /** What the picker shows, when the service names the voice apart from its id. */
   label?: string;
+  /** Explicit gender returned by the service (`female` | `male`). */
+  gender?: 'female' | 'male';
+  /** Reference-file / catalog version fingerprint for cache invalidation. */
+  version?: string;
 }
 
 // Kokoro names a voice by language and gender (`zf_xiaobei`: Mandarin, female).
@@ -141,8 +162,9 @@ const KOKORO_LANGS: Record<string, string> = {
   z: 'zh-CN',
 };
 
-// A Kokoro name's gender letter; other services do not say.
-const voiceGender = ({ name }: ListedVoice): TTSVoice['gender'] => {
+// Explicit service gender first; fallback to Kokoro name gender letter.
+const voiceGender = ({ name, gender }: ListedVoice): TTSVoice['gender'] => {
+  if (gender === 'female' || gender === 'male') return gender;
   const letter = name.match(/^[a-z]([fm])_/)?.[1];
   return letter ? (letter === 'f' ? 'female' : 'male') : undefined;
 };
@@ -152,7 +174,14 @@ const voiceGender = ({ name }: ListedVoice): TTSVoice['gender'] => {
 const voiceLang = ({ name, lang }: ListedVoice): string =>
   lang ?? (/^[a-z][fm]_/.test(name) ? KOKORO_LANGS[name[0]!] : undefined) ?? MULTILINGUAL_LANG;
 
-// `{ voices: [...] }` of names (Kokoro-FastAPI) or of `{ id, name, lang }`
+const parseGender = (raw: unknown): 'female' | 'male' | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'female' || normalized === 'male') return normalized;
+  return undefined;
+};
+
+// `{ voices: [...] }` of names (Kokoro-FastAPI) or of `{ id, name, lang, gender, version }`
 // objects (`language` also read; ElevenLabs' id is `voice_id`). An object's id
 // is spoken with, its name shown.
 const parseVoiceList = (body: unknown): ListedVoice[] => {
@@ -160,12 +189,26 @@ const parseVoiceList = (body: unknown): ListedVoice[] => {
   if (!Array.isArray(list)) return [];
   return list.flatMap((item: unknown) => {
     if (typeof item === 'string') return [{ name: item }];
-    const { id, voice_id, name, lang, language } = (item ?? {}) as Record<string, unknown>;
+    const { id, voice_id, name, lang, language, gender, version } = (item ?? {}) as Record<
+      string,
+      unknown
+    >;
     const voice = [id, voice_id, name].find((v): v is string => typeof v === 'string');
     if (!voice) return [];
     const stated = typeof lang === 'string' ? lang : typeof language === 'string' ? language : '';
     const label = typeof name === 'string' && name.trim() ? name.trim() : undefined;
-    return [{ name: voice, ...(stated && { lang: stated }), ...(label && { label }) }];
+    const parsedGender = parseGender(gender);
+    const parsedVersion =
+      typeof version === 'string' && version.trim() ? version.trim() : undefined;
+    return [
+      {
+        name: voice,
+        ...(stated && { lang: stated }),
+        ...(label && { label }),
+        ...(parsedGender && { gender: parsedGender }),
+        ...(parsedVersion && { version: parsedVersion }),
+      },
+    ];
   });
 };
 
@@ -184,22 +227,34 @@ const ELEVENLABS_VOICES: ListedVoice[] = [
 const standardVoices = (service: CustomTTSService) =>
   isElevenLabsService(service) ? ELEVENLABS_VOICES : STANDARD_VOICES;
 
-// GET {baseUrl}/audio/voices. OpenAI itself has no such endpoint, so a service
-// without one (404, 405) or that answers without a list gets its standard
-// voices. Null when the request failed (timed out, unreachable, busy, rate
-// limited, not JSON): the list is unknown.
-const requestVoiceList = async (service: CustomTTSService): Promise<ListedVoice[] | null> => {
+// GET {baseUrl}/audio/voices. OpenAI itself has no such endpoint, so a remote
+// service without one (404, 405) or that answers without a list gets its
+// standard voices. Local multi-engine hub services NEVER fall back to OpenAI's
+// 11 hardcoded English voices (404/5xx/network failure returns null; an explicit
+// empty `voices: []` returns `[]`).
+const requestVoiceList = async (
+  service: CustomTTSService,
+  force = false,
+): Promise<ListedVoice[] | null> => {
+  const isLocalHub = isLocalTTSHubService(service);
   // A timer rather than AbortSignal.timeout: tauriFetch rejects unhandled when
   // a finished request is aborted.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), VOICE_LIST_TIMEOUT_MS);
   try {
-    const res = await getAIFetch()(voicesEndpoint(service), {
+    const res = await getAIFetch()(voicesEndpoint(service, force), {
       headers: authHeaders(service),
       signal: controller.signal,
     });
-    if (!res.ok) return res.status === 404 || res.status === 405 ? standardVoices(service) : null;
-    const voices = parseVoiceList(await res.json());
+    if (!res.ok) {
+      if (isLocalHub) return null;
+      return res.status === 404 || res.status === 405 ? standardVoices(service) : null;
+    }
+    const body = await res.json();
+    const voices = parseVoiceList(body);
+    if (isLocalHub) {
+      return Array.isArray((body as { voices?: unknown } | null)?.voices) ? voices : null;
+    }
     return voices.length ? voices : standardVoices(service);
   } catch {
     return null;
@@ -213,6 +268,12 @@ const requestVoiceList = async (service: CustomTTSService): Promise<ListedVoice[
 // than OpenAI's (#7974).
 const SAVED_VOICES_KEY = 'readest-custom-tts-voices';
 type SavedVoices = Record<string, { baseUrl: string; voices: ListedVoice[] }>;
+
+export { getCustomTTSCatalogGeneration, subscribeCustomTTSVoicesRefreshed };
+
+export const invalidateCustomTTSVoiceLists = (): void => {
+  notifyCustomTTSVoicesRefreshed();
+};
 
 const readSavedVoices = (): SavedVoices => {
   try {
@@ -393,28 +454,64 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
   // opening), so a timeout as Read Aloud starts doesn't leave OpenAI's voices
   // standing in for the whole session.
   #lists = new Map<string, ListedVoice[]>();
+  #offlineKeys = new Set<string>();
+  #catalogGeneration = getCustomTTSCatalogGeneration();
+
+  #syncCatalogGeneration(): boolean {
+    const current = getCustomTTSCatalogGeneration();
+    if (this.#catalogGeneration === current) return false;
+    this.#lists.clear();
+    this.#offlineKeys.clear();
+    this.#catalogGeneration = current;
+    return true;
+  }
 
   // The voices a service offers: the names typed for it, else the list it gives.
-  async #serviceVoices(service: CustomTTSService): Promise<ListedVoice[]> {
+  async #serviceVoices(
+    service: CustomTTSService,
+    force = false,
+    preferSavedAfterSync = false,
+  ): Promise<ListedVoice[]> {
     const typed = service.voices?.split(',').flatMap((name) => name.trim() || []);
     if (typed?.length) return typed.map((name) => ({ name }));
     if (isMiMoService(service)) return MIMO_VOICES;
     if (isFishService(service)) return FISH_VOICES;
     const key = `${service.id} ${service.baseUrl}`;
-    const known = this.#lists.get(key);
-    if (known) return known;
-    const listed = await requestVoiceList(service);
-    if (listed) saveVoices(service, listed);
-    const voices = listed ?? savedVoices(service);
+    if (!force) {
+      const known = this.#lists.get(key);
+      if (known && !this.#offlineKeys.has(key)) return known;
+      if (preferSavedAfterSync) {
+        const synced = savedVoices(service);
+        if (synced !== null) {
+          this.#lists.set(key, synced);
+          return synced;
+        }
+      }
+    }
+    const listed = await requestVoiceList(service, force);
+    if (listed !== null) {
+      this.#offlineKeys.delete(key);
+      saveVoices(service, listed);
+      this.#lists.set(key, listed);
+      return listed;
+    }
+    if (isLocalTTSHubService(service)) {
+      this.#offlineKeys.add(key);
+      const cached = savedVoices(service);
+      if (cached !== null) {
+        this.#lists.set(key, cached);
+        return cached;
+      }
+      this.#lists.delete(key);
+      return [];
+    }
+    const voices = savedVoices(service);
     if (!voices) return standardVoices(service);
     this.#lists.set(key, voices);
     return voices;
   }
 
-  async getAllVoices(): Promise<TTSVoice[]> {
-    if (!(await this.init())) return [];
-    const services = this.getServices();
-    const lists = await Promise.all(services.map((service) => this.#serviceVoices(service)));
+  #mapVoices(services: CustomTTSService[], lists: ListedVoice[][]): TTSVoice[] {
     return services.flatMap((service, i) =>
       lists[i]!.map((voice) => {
         const gender = voiceGender(voice);
@@ -424,30 +521,89 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           literalName: true,
           lang: voiceLang(voice),
           ...(gender && { gender }),
+          ...(voice.version && { version: voice.version }),
         };
       }),
     );
   }
 
+  async getAllVoices(): Promise<TTSVoice[]> {
+    return this.refreshVoices(false);
+  }
+
+  async refreshVoices(force = true): Promise<TTSVoice[]> {
+    if (!(await this.init())) return [];
+    const syncedFromOtherInstance = !force && this.#syncCatalogGeneration();
+    if (force) {
+      this.#lists.clear();
+      this.#offlineKeys.clear();
+    }
+    const services = this.getServices();
+    const lists = await Promise.all(
+      services.map((service) => this.#serviceVoices(service, force, syncedFromOtherInstance)),
+    );
+    if (force) {
+      this.#catalogGeneration = notifyCustomTTSVoicesRefreshed();
+    }
+    return this.#mapVoices(services, lists);
+  }
+
   groupVoices(voices: TTSVoice[]): Omit<TTSVoicesGroup, 'disabled'>[] {
-    return this.getServices().map((service) => ({
-      id: `${this.id}:${service.id}`,
-      name: service.name,
-      literalName: true,
-      voices: voices.filter((voice) => voice.id.startsWith(`${service.id}:`)),
-    }));
+    return this.getServices().map((service) => {
+      const key = `${service.id} ${service.baseUrl}`;
+      return {
+        id: `${this.id}:${service.id}`,
+        name: service.name,
+        literalName: true,
+        voices: voices.filter((voice) => voice.id.startsWith(`${service.id}:`)),
+        ...(this.#offlineKeys.has(key) ? { offline: true } : {}),
+      };
+    });
+  }
+
+  #voiceVersion(service: CustomTTSService, voice: string): string | undefined {
+    this.#syncCatalogGeneration();
+    const key = `${service.id} ${service.baseUrl}`;
+    const fromSession = this.#lists.get(key)?.find((entry) => entry.name === voice)?.version;
+    if (fromSession) return fromSession;
+    return savedVoices(service)?.find((entry) => entry.name === voice)?.version;
   }
 
   cacheScope(req: SpeechSynthesisRequest): string {
-    const service = this.#resolve(req.voice)?.service;
-    // Only a non-MP3 format joins the key, so existing MP3 caches stay valid.
+    const resolved = this.#resolve(req.voice);
+    const service = resolved?.service;
+    // Only a non-MP3 format or explicit voice version joins the key, so
+    // existing MP3 caches without versions stay valid.
     const format = service?.responseFormat;
+    const version = resolved ? this.#voiceVersion(resolved.service, resolved.voice) : undefined;
     return JSON.stringify([
       service?.baseUrl,
       service?.model,
       service?.instructions,
       ...(format && format !== 'mp3' ? [format] : []),
+      ...(version ? [`v:${version}`] : []),
     ]);
+  }
+
+  inspectServiceState(serviceId: string): {
+    enabled: boolean;
+    offline: boolean;
+    localOnly: boolean;
+  } {
+    const services = this.getServices();
+    const service = services.find((s) => s.id === serviceId);
+    const localOnly =
+      isLocalOnlyServiceId(serviceId, services) ||
+      !!TTSUtils.isRememberedLocalOnlyService?.(serviceId);
+    if (!service) {
+      return { enabled: false, offline: false, localOnly };
+    }
+    const key = `${service.id} ${service.baseUrl}`;
+    return {
+      enabled: true,
+      offline: this.#offlineKeys.has(key),
+      localOnly,
+    };
   }
 
   async synthesize(
@@ -455,9 +611,20 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     signal: AbortSignal,
   ): Promise<SpeechSynthesisResult> {
     const resolved = this.#resolve(req.voice);
-    if (!resolved) throw new SpeechSynthesisPermanentError(`Unknown voice: ${req.voice}`);
+    if (!resolved) {
+      const parsed = parseCustomVoiceId(req.voice);
+      if (parsed && this.inspectServiceState(parsed.serviceId).localOnly) {
+        throw new TTSVoiceFatalError(
+          'local_service_disabled',
+          `Local TTS service "${parsed.serviceId}" is disabled or removed`,
+          { serviceId: parsed.serviceId, voiceId: req.voice, localOnly: true },
+        );
+      }
+      throw new SpeechSynthesisPermanentError(`Unknown voice: ${req.voice}`);
+    }
     if (signal.aborted) throw abortError();
     const { service, voice } = resolved;
+    const isLocalOnly = isLocalOnlyCustomService(service);
     const isMiMo = isMiMoService(service);
     const isFish = isFishService(service);
     const isElevenLabs = isElevenLabsService(service);
@@ -495,27 +662,75 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           /<\/?(?!\p{L}[-/][\p{L}\p{N}]>)(\p{L}(?:[\p{L}\p{M}\p{N}_.'’/-]|:(?!\/)|&(?!&))*?[!?]*(?:\s+[\p{L}\p{N}][^\s<>]*?)?)\s*\/?>/gu,
           ' $1 ',
         );
-      const res = await getAIFetch()(speechEndpoint(service, encodeURIComponent(voice)), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...authHeaders(service),
-          // Fish's own route names its model without the `fish-audio/` prefix.
-          ...(isFish && { model: service.model.replace(/^fish-audio\//, '') }),
-        },
-        body: JSON.stringify(
-          isFish
-            ? { text, reference_id: voice, format: 'mp3' }
-            : isElevenLabs
-              ? { text, model_id: service.model }
-              : body,
-        ),
-        signal: controller.signal,
-      });
+      let res: Response;
+      try {
+        res = await getAIFetch()(speechEndpoint(service, encodeURIComponent(voice)), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders(service),
+            // Fish's own route names its model without the `fish-audio/` prefix.
+            ...(isFish && { model: service.model.replace(/^fish-audio\//, '') }),
+          },
+          body: JSON.stringify(
+            isFish
+              ? { text, reference_id: voice, format: 'mp3' }
+              : isElevenLabs
+                ? { text, model_id: service.model }
+                : body,
+          ),
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (signal.aborted) throw abortError();
+        if (isLocalOnly) {
+          throw new TTSVoiceFatalError(
+            'local_hub_unreachable',
+            `${service.name}: local TTS hub is unreachable`,
+            { serviceId: service.id, voiceId: req.voice, localOnly: true, cause: err },
+          );
+        }
+        throw err;
+      }
       if (!res.ok) {
         const detail = (await res.text().catch(() => '')).slice(0, 300);
+        let errorCode: string | undefined;
+        try {
+          const parsedErr = JSON.parse(detail) as { error?: { code?: unknown } };
+          if (typeof parsedErr?.error?.code === 'string') {
+            errorCode = parsedErr.error.code;
+          }
+        } catch {
+          // Non-JSON error body.
+        }
         const message = `${service.name}: HTTP ${res.status}${detail ? ` ${detail}` : ''}`;
-        if (FATAL_STATUSES.has(res.status)) throw new SpeechSynthesisFatalError(message);
+        if (res.status === 404 && errorCode === 'unknown_voice') {
+          throw new TTSVoiceFatalError('unknown_voice', message, {
+            serviceId: service.id,
+            voiceId: req.voice,
+            status: res.status,
+            localOnly: isLocalOnly,
+          });
+        }
+        if (FATAL_STATUSES.has(res.status)) {
+          if (isLocalOnly) {
+            throw new TTSVoiceFatalError('service_error', message, {
+              serviceId: service.id,
+              voiceId: req.voice,
+              status: res.status,
+              localOnly: true,
+            });
+          }
+          throw new SpeechSynthesisFatalError(message);
+        }
+        if (isLocalOnly && (res.status >= 500 || TRANSIENT_STATUSES.has(res.status))) {
+          throw new TTSVoiceFatalError('local_hub_unreachable', message, {
+            serviceId: service.id,
+            voiceId: req.voice,
+            status: res.status,
+            localOnly: true,
+          });
+        }
         if (res.status < 500 && !TRANSIENT_STATUSES.has(res.status)) {
           throw new SpeechSynthesisPermanentError(message);
         }

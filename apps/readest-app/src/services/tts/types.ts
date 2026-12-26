@@ -32,6 +32,8 @@ export type TTSVoice = {
   literalName?: boolean;
   // Shown as a badge and used to filter; absent when the engine does not say.
   gender?: 'female' | 'male';
+  // Reference-file / catalog version fingerprint used for cache invalidation.
+  version?: string;
 };
 
 export type TTSVoicesGroup = {
@@ -39,6 +41,8 @@ export type TTSVoicesGroup = {
   name: string;
   voices: TTSVoice[];
   disabled?: boolean;
+  // Local hub service was unreachable and is showing cached/empty state.
+  offline?: boolean;
   // Named by the user (their own service): shown as is, like a voice's literalName.
   literalName?: boolean;
   // The client that speaks these voices (its persisted name), so a picker can

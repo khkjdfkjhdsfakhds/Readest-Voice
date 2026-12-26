@@ -1,0 +1,413 @@
+import type { CustomTTSService } from '@/types/customTTS';
+import type { SystemSettings } from '@/types/settings';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
+import { SpeechSynthesisFatalError } from './providers/types';
+import { MULTILINGUAL_LANG, type TTSVoice } from './types';
+import { getSampleText } from './voicePreviewText';
+
+export const LOCAL_TTS_HUB_ORIGIN = 'http://127.0.0.1:18765';
+export const LOCAL_VOXCPM2_SERVICE_ID = 'local-voxcpm2';
+export const LOCAL_QWEN3_SERVICE_ID = 'local-qwen3';
+export const CLOUD_MINIMAX_TURBO_SERVICE_ID = 'cloud-minimax-turbo';
+export const CLOUD_MINIMAX_HD_SERVICE_ID = 'cloud-minimax-hd';
+
+export const VOICE_LOCAL_TTS_PRESET_IDS = [
+  LOCAL_VOXCPM2_SERVICE_ID,
+  LOCAL_QWEN3_SERVICE_ID,
+  CLOUD_MINIMAX_TURBO_SERVICE_ID,
+  CLOUD_MINIMAX_HD_SERVICE_ID,
+] as const;
+
+export const LOCAL_ONLY_SERVICE_IDS: ReadonlySet<string> = new Set([
+  LOCAL_VOXCPM2_SERVICE_ID,
+  LOCAL_QWEN3_SERVICE_ID,
+]);
+
+const LOCAL_HUB_PRESET_ID_SET: ReadonlySet<string> = new Set(VOICE_LOCAL_TTS_PRESET_IDS);
+const SEEDED_BASELINE_TS = 1;
+
+export type TTSFatalErrorCode =
+  | 'unknown_voice'
+  | 'local_hub_unreachable'
+  | 'local_service_disabled'
+  | 'local_service_unavailable'
+  | 'local_language_mismatch'
+  | 'local_privacy_blocked'
+  | 'service_error';
+
+export interface TTSPlaybackError {
+  code: TTSFatalErrorCode;
+  message: string;
+  serviceId?: string;
+  voiceId?: string;
+  status?: number;
+  localOnly: boolean;
+}
+
+/**
+ * Structured fatal voice/privacy error. Subclasses `SpeechSynthesisFatalError`
+ * so `BufferedTTSClient` and `TTSDownloadManager` halt immediately instead of
+ * retrying blindly or skipping sentences.
+ */
+export class TTSVoiceFatalError extends SpeechSynthesisFatalError {
+  readonly code: TTSFatalErrorCode;
+  readonly serviceId?: string;
+  readonly voiceId?: string;
+  readonly status?: number;
+  readonly localOnly: boolean;
+
+  constructor(
+    code: TTSFatalErrorCode,
+    message: string,
+    details: {
+      serviceId?: string;
+      voiceId?: string;
+      status?: number;
+      localOnly?: boolean;
+      cause?: unknown;
+    } = {},
+  ) {
+    super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
+    this.name = 'TTSVoiceFatalError';
+    this.code = code;
+    this.serviceId = details.serviceId;
+    this.voiceId = details.voiceId;
+    this.status = details.status;
+    this.localOnly = details.localOnly ?? false;
+  }
+
+  toPlaybackError(): TTSPlaybackError {
+    return {
+      code: this.code,
+      message: this.message,
+      serviceId: this.serviceId,
+      voiceId: this.voiceId,
+      status: this.status,
+      localOnly: this.localOnly,
+    };
+  }
+}
+
+export const getVoiceLocalTTSPresets = (): CustomTTSService[] => [
+  {
+    id: LOCAL_VOXCPM2_SERVICE_ID,
+    name: '本机离线 · VoxCPM2 48kHz',
+    baseUrl: `${LOCAL_TTS_HUB_ORIGIN}/engines/voxcpm2/v1`,
+    apiKey: 'local',
+    model: 'voxcpm2',
+    responseFormat: 'wav',
+    addedAt: SEEDED_BASELINE_TS,
+    updatedAt: SEEDED_BASELINE_TS,
+  },
+  {
+    id: LOCAL_QWEN3_SERVICE_ID,
+    name: '本机离线 · 千问 Qwen3-TTS',
+    baseUrl: `${LOCAL_TTS_HUB_ORIGIN}/engines/qwen3/v1`,
+    apiKey: 'local',
+    model: 'qwen3',
+    responseFormat: 'wav',
+    addedAt: SEEDED_BASELINE_TS,
+    updatedAt: SEEDED_BASELINE_TS,
+  },
+  {
+    id: CLOUD_MINIMAX_TURBO_SERVICE_ID,
+    name: '云端 · MiniMax 2.8 Turbo (省额度)',
+    baseUrl: `${LOCAL_TTS_HUB_ORIGIN}/engines/minimax-turbo/v1`,
+    apiKey: 'local',
+    model: 'speech-2.8-turbo',
+    responseFormat: 'mp3',
+    addedAt: SEEDED_BASELINE_TS,
+    updatedAt: SEEDED_BASELINE_TS,
+  },
+  {
+    id: CLOUD_MINIMAX_HD_SERVICE_ID,
+    name: '云端 · MiniMax 2.8 HD (高音质)',
+    baseUrl: `${LOCAL_TTS_HUB_ORIGIN}/engines/minimax-hd/v1`,
+    apiKey: 'local',
+    model: 'speech-2.8-hd',
+    responseFormat: 'mp3',
+    addedAt: SEEDED_BASELINE_TS,
+    updatedAt: SEEDED_BASELINE_TS,
+  },
+];
+
+export const parseCustomVoiceId = (
+  voiceId: string | null | undefined,
+): { serviceId: string; voice: string } | null => {
+  if (!voiceId) return null;
+  const sep = voiceId.indexOf(':');
+  if (sep <= 0) return null;
+  return { serviceId: voiceId.slice(0, sep), voice: voiceId.slice(sep + 1) };
+};
+
+export const isLoopbackHost = (hostname: string): boolean => {
+  const normalized = hostname.trim().toLowerCase();
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === 'localhost' ||
+    normalized === '::1' ||
+    normalized === '[::1]'
+  );
+};
+
+export const isLoopbackUrl = (baseUrl: string | null | undefined): boolean => {
+  if (!baseUrl) return false;
+  try {
+    return isLoopbackHost(new URL(baseUrl).hostname);
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Whether `service` points at the local multi-engine TTS hub (including both
+ * local MLX engines and the local MiniMax bridge routes). Such services never
+ * fall back to OpenAI's 11 hardcoded English voices and support `?refresh=1`.
+ */
+export const isLocalTTSHubService = (
+  service: Pick<CustomTTSService, 'id' | 'baseUrl'> | null | undefined,
+): boolean => {
+  if (!service) return false;
+  if (LOCAL_HUB_PRESET_ID_SET.has(service.id)) return true;
+  if (!isLoopbackUrl(service.baseUrl)) return false;
+  try {
+    const parsed = new URL(service.baseUrl);
+    return /\/engines\/[^/]+\/v1(?:\/|$)/i.test(parsed.pathname) || parsed.port === '18765';
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Whether `service` is strictly a local offline engine (`local-voxcpm2`,
+ * `local-qwen3`, or any loopback `/engines/(voxcpm2|qwen3)` route).
+ * Cloud bridges (`cloud-minimax-turbo`, `cloud-minimax-hd`) return `false`.
+ */
+export const isLocalOnlyCustomService = (
+  service: Pick<CustomTTSService, 'id' | 'baseUrl'> | null | undefined,
+): boolean => {
+  if (!service) return false;
+  if (LOCAL_ONLY_SERVICE_IDS.has(service.id)) return true;
+  if (!isLoopbackUrl(service.baseUrl)) return false;
+  try {
+    const parsed = new URL(service.baseUrl);
+    return /\/engines\/(voxcpm2|qwen3)(?:\/|$)/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+};
+
+export const isLocalOnlyServiceId = (
+  serviceId: string | null | undefined,
+  services?: readonly Pick<CustomTTSService, 'id' | 'baseUrl'>[],
+): boolean => {
+  if (!serviceId) return false;
+  if (LOCAL_ONLY_SERVICE_IDS.has(serviceId)) return true;
+  const match = services?.find((service) => service.id === serviceId);
+  return isLocalOnlyCustomService(match);
+};
+
+export const isLocalOnlyVoiceId = (
+  voiceId: string | null | undefined,
+  services?: readonly Pick<CustomTTSService, 'id' | 'baseUrl'>[],
+): boolean => {
+  const parsed = parseCustomVoiceId(voiceId);
+  if (!parsed) return false;
+  return isLocalOnlyServiceId(parsed.serviceId, services);
+};
+
+/**
+ * Whether previewing `(engine, voiceId)` can transmit text outside the local
+ * offline engine. True for Edge, Readest Voice, Web Speech, Native TTS, and
+ * any custom service that is NOT strictly local-only (including MiniMax).
+ */
+export const isCloudPreviewTarget = (
+  engine: string | undefined,
+  voiceId: string,
+  services?: readonly Pick<CustomTTSService, 'id' | 'baseUrl'>[],
+): boolean => {
+  if (!engine || engine === 'media-overlay') return false;
+  if (engine === 'custom-tts') {
+    return !isLocalOnlyVoiceId(voiceId, services);
+  }
+  return true;
+};
+
+/**
+ * Resolves the text a voice preview speaks. While a local-only privacy-locked
+ * service is active, previewing any cloud/non-local voice ALWAYS defaults to
+ * the built-in safe sample sentence instead of transmitting live book page text.
+ */
+export const resolveVoicePreviewText = ({
+  engine,
+  voice,
+  bookLang,
+  pageText,
+  localPrivacyLocked,
+  customServices,
+}: {
+  engine: string | undefined;
+  voice: Pick<TTSVoice, 'id' | 'lang'>;
+  bookLang: string;
+  pageText: string | null;
+  localPrivacyLocked: boolean;
+  customServices?: readonly Pick<CustomTTSService, 'id' | 'baseUrl'>[];
+}): { text: string; lang: string } => {
+  const sampleLang = voice.lang === MULTILINGUAL_LANG ? bookLang : voice.lang;
+  if (localPrivacyLocked && isCloudPreviewTarget(engine, voice.id, customServices)) {
+    return { text: getSampleText(sampleLang), lang: sampleLang };
+  }
+  if (pageText) {
+    return { text: pageText, lang: bookLang };
+  }
+  return { text: getSampleText(sampleLang), lang: sampleLang };
+};
+
+/**
+ * Seeds the 4 canonical Readest Voice TTS presets once on Voice builds,
+ * recording every seeded preset ID in `settings.seededCustomTTSPresetIds` so
+ * user deletions never resurrect. Returns `true` when `settings` was mutated.
+ */
+export const seedVoiceCustomTTSPresets = (settings: SystemSettings): boolean => {
+  if (!isVoiceAppLocal()) return false;
+
+  const seeded = new Set(settings.seededCustomTTSPresetIds ?? []);
+  const existing = settings.customTTSServices ? [...settings.customTTSServices] : [];
+  const existingIds = new Set(existing.map((s) => s.id));
+  const deletedIds = settings.customTTSDeletedIds ?? {};
+  let changed = false;
+
+  for (const preset of getVoiceLocalTTSPresets()) {
+    if (seeded.has(preset.id)) continue;
+    seeded.add(preset.id);
+    changed = true;
+    const deletedAt = deletedIds[preset.id] ?? 0;
+    if (!existingIds.has(preset.id) && deletedAt < preset.updatedAt) {
+      existing.push(preset);
+      existingIds.add(preset.id);
+    }
+  }
+
+  if (!changed) return false;
+  settings.customTTSServices = existing;
+  settings.seededCustomTTSPresetIds = [...seeded];
+  return true;
+};
+
+type CustomTTSSlice = Pick<
+  Partial<SystemSettings>,
+  'customTTSServices' | 'seededCustomTTSPresetIds' | 'customTTSDeletedIds'
+>;
+
+const serviceUpdatedAt = (service: CustomTTSService): number =>
+  typeof service.updatedAt === 'number' && Number.isFinite(service.updatedAt)
+    ? service.updatedAt
+    : 0;
+
+/**
+ * Multi-window safe merge of custom TTS presets, deletions, and edits.
+ *
+ * - `seededCustomTTSPresetIds` is union-merged (grow-only).
+ * - `customTTSDeletedIds` keeps the latest deletion timestamp per service ID.
+ * - `customTTSServices` merges per service ID by `updatedAt` (newer wins),
+ *   excluding any service whose `updatedAt <= deletedAt` so a stale window
+ *   saving an unrelated setting can never resurrect a deleted preset or revert
+ *   a newer disable/edit.
+ */
+export const mergeCustomTTSState = (
+  base: CustomTTSSlice,
+  incoming: CustomTTSSlice,
+): CustomTTSSlice => {
+  const hasSeeded =
+    base.seededCustomTTSPresetIds !== undefined || incoming.seededCustomTTSPresetIds !== undefined;
+  const hasDeleted =
+    base.customTTSDeletedIds !== undefined || incoming.customTTSDeletedIds !== undefined;
+  const hasServices =
+    base.customTTSServices !== undefined || incoming.customTTSServices !== undefined;
+
+  if (!hasSeeded && !hasDeleted && !hasServices) {
+    return {};
+  }
+
+  const out: CustomTTSSlice = {};
+
+  if (hasSeeded) {
+    out.seededCustomTTSPresetIds = [
+      ...new Set([
+        ...(base.seededCustomTTSPresetIds ?? []),
+        ...(incoming.seededCustomTTSPresetIds ?? []),
+      ]),
+    ];
+  }
+
+  const mergedDeleted: Record<string, number> = {};
+  for (const source of [base.customTTSDeletedIds, incoming.customTTSDeletedIds]) {
+    if (!source) continue;
+    for (const [id, ts] of Object.entries(source)) {
+      if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) continue;
+      mergedDeleted[id] = Math.max(mergedDeleted[id] ?? 0, ts);
+    }
+  }
+  if (hasDeleted && Object.keys(mergedDeleted).length > 0) {
+    out.customTTSDeletedIds = mergedDeleted;
+  }
+
+  if (hasServices) {
+    const order: string[] = [];
+    const byId = new Map<string, CustomTTSService>();
+    const addCandidate = (service: CustomTTSService, preferOnTie: boolean) => {
+      if (!byId.has(service.id)) {
+        order.push(service.id);
+        byId.set(service.id, service);
+        return;
+      }
+      const prev = byId.get(service.id)!;
+      const nextTs = serviceUpdatedAt(service);
+      const prevTs = serviceUpdatedAt(prev);
+      if (nextTs > prevTs || (preferOnTie && nextTs === prevTs)) {
+        byId.set(service.id, service);
+      }
+    };
+
+    for (const service of base.customTTSServices ?? []) addCandidate(service, false);
+    for (const service of incoming.customTTSServices ?? []) addCandidate(service, true);
+
+    const mergedServices: CustomTTSService[] = [];
+    for (const id of order) {
+      const candidate = byId.get(id)!;
+      if (candidate.deletedAt) continue;
+      const deletedAt = mergedDeleted[id] ?? 0;
+      if (deletedAt > 0 && serviceUpdatedAt(candidate) <= deletedAt) continue;
+      mergedServices.push(candidate);
+    }
+    out.customTTSServices = mergedServices;
+  }
+
+  return out;
+};
+
+// Cross-surface catalog refresh generation so Settings (VoiceLibrary) and
+// active Player (TTSController) stay synchronized when either force-refreshes.
+let customTTSCatalogGeneration = 0;
+const customTTSCatalogListeners = new Set<() => void>();
+
+export const getCustomTTSCatalogGeneration = (): number => customTTSCatalogGeneration;
+
+export const subscribeCustomTTSVoicesRefreshed = (listener: () => void): (() => void) => {
+  customTTSCatalogListeners.add(listener);
+  return () => {
+    customTTSCatalogListeners.delete(listener);
+  };
+};
+
+export const notifyCustomTTSVoicesRefreshed = (): number => {
+  customTTSCatalogGeneration += 1;
+  for (const listener of customTTSCatalogListeners) {
+    try {
+      listener();
+    } catch (err) {
+      console.warn('Custom TTS voice refresh listener failed:', err);
+    }
+  }
+  return customTTSCatalogGeneration;
+};

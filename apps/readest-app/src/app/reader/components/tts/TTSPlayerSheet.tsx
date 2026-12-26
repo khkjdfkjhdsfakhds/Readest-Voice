@@ -14,6 +14,7 @@ import {
   MdPlayArrow,
   MdOutlineFileDownload,
   MdChevronRight,
+  MdRefresh,
   MdSearch,
   MdSkipNext,
   MdSkipPrevious,
@@ -38,6 +39,7 @@ import { useReaderStore } from '@/store/readerStore';
 import { useBookProgress } from '@/store/readerProgressStore';
 import { useBookData } from '@/store/bookDataStore';
 import { useSettingsStore } from '@/store/settingsStore';
+import { getEnabledCustomTTSServices } from '@/store/customTTSStore';
 import { TranslationFunc, useTranslation } from '@/hooks/useTranslation';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { useQuotaStats } from '@/hooks/useQuotaStats';
@@ -47,8 +49,15 @@ import { eventDispatcher } from '@/utils/event';
 import { formatPlaybackTime } from '@/utils/time';
 import { useVoicePreview } from '@/hooks/useVoicePreview';
 import { getBookProgress } from '@/store/readerProgressStore';
-import { MULTILINGUAL_LANG, type TTSCharacter, type TTSRoles } from '@/services/tts/types';
-import { getPagePreviewText, getSampleText } from '@/services/tts/voicePreviewText';
+import type { TTSCharacter, TTSRoles } from '@/services/tts/types';
+import {
+  isLocalOnlyServiceId,
+  isLocalOnlyVoiceId,
+  resolveVoicePreviewText,
+  subscribeCustomTTSVoicesRefreshed,
+  type TTSPlaybackError,
+} from '@/services/tts/localVoicePrivacy';
+import { getPagePreviewText } from '@/services/tts/voicePreviewText';
 import Dialog from '@/components/Dialog';
 import {
   BoxedList,
@@ -77,7 +86,11 @@ import TTSChaptersView from './TTSChaptersView';
 import { TTSRolesView, TTSRoleView } from './TTSRolesView';
 import type { SpeakerSearch } from './useSpeakerSearch';
 import { useXRayCharacters } from './useXRayCharacters';
-import { TTS_STOP_AT_CHAPTER_END } from '@/services/tts/TTSSessionManager';
+import {
+  asTTSController,
+  ttsSessionManager,
+  TTS_STOP_AT_CHAPTER_END,
+} from '@/services/tts/TTSSessionManager';
 import type { UseTTSDownloadsResult } from '@/app/reader/hooks/useTTSDownloads';
 
 type SheetView = 'main' | 'speed' | 'voice' | 'timer' | 'chapters' | 'roles' | 'role';
@@ -112,6 +125,7 @@ export const getTTSTimeoutOptions = (_: TranslationFunc) => {
 type TTSPlayerSheetProps = {
   bookKey: string;
   isOpen: boolean;
+  initialView?: 'main' | 'voice';
   ttsLang: string;
   isPlaying: boolean;
   hasTimeline: boolean;
@@ -137,6 +151,11 @@ type TTSPlayerSheetProps = {
   clientsReady: boolean;
   // `readingEngine`: only the voices of the engine reading now.
   onGetVoices: (lang: string, readingEngine?: boolean) => Promise<TTSVoicesGroup[]>;
+  // Force-refreshes custom TTS voice catalogs (synchronized with Settings).
+  onRefreshVoices?: (lang: string) => Promise<TTSVoicesGroup[]>;
+  // Active local-only privacy lock error, surfaced with Retry / Switch Voice.
+  ttsError?: TTSPlaybackError | null;
+  onRetry?: () => void;
   // `resume`: start reading again with the voice (a preview stopped reading).
   onSetVoice: (voice: string, lang: string, resume?: boolean) => void;
   onGetVoiceId: () => string;
@@ -176,6 +195,7 @@ const LYRIC_FONT_SIZE_KEY = 'ttsLyricsFontSize';
 const TTSPlayerSheet = ({
   bookKey,
   isOpen,
+  initialView = 'main',
   ttsLang,
   isPlaying,
   hasTimeline,
@@ -195,6 +215,9 @@ const TTSPlayerSheet = ({
   onSetRate,
   clientsReady,
   onGetVoices,
+  onRefreshVoices,
+  ttsError,
+  onRetry,
   onSetVoice,
   onGetVoiceId,
   voiceId,
@@ -235,8 +258,10 @@ const TTSPlayerSheet = ({
   const premiumBadge =
     !user || (userProfilePlan !== undefined && !isDownloadPremium) ? _('Premium') : undefined;
 
-  const [view, setView] = useState<SheetView>('main');
+  const [view, setView] = useState<SheetView>(initialView);
   const [voiceGroups, setVoiceGroups] = useState<TTSVoicesGroup[]>([]);
+  const [refreshingVoices, setRefreshingVoices] = useState(false);
+  const [catalogSyncTick, setCatalogSyncTick] = useState(0);
   // They are only those of the engine reading now, which a character can have.
   const [hasRoleVoices, setHasRoleVoices] = useState(false);
   // The voice view's engine ('' for all of them) and filter text.
@@ -251,15 +276,30 @@ const TTSPlayerSheet = ({
   const [rate, setRate] = useState(viewSettings?.ttsRate ?? 1.0);
   const [selectedVoice, setSelectedVoice] = useState('');
   // Previews read the page being read aloud, else a sample in the voice's
-  // language; one stops reading first, and picking a voice then resumes it.
-  const voicePreview = useVoicePreview((voice) => {
+  // language; while a local-only privacy-locked service is active, previewing
+  // any cloud/non-local voice defaults to the safe built-in sample sentence
+  // instead of sending live book page text.
+  const voicePreview = useVoicePreview((voice, group) => {
+    const customServices = getEnabledCustomTTSServices();
+    const activeVoiceId = selectedVoice || voiceId;
+    const preferredService = TTSUtils.getPreferredCustomService?.(ttsLang);
+    const activeController = asTTSController(ttsSessionManager.getActiveSession()?.controller);
+    const localPrivacyLocked =
+      isLocalOnlyVoiceId(activeVoiceId, customServices) ||
+      isLocalOnlyServiceId(preferredService, customServices) ||
+      !!activeController?.isLocalOnlyLocked;
     // The page is in the language being read.
     const pageText = voiceLanguage
       ? null
       : getPagePreviewText(getBookProgress(bookKey)?.range, ttsLang);
-    if (pageText) return { text: pageText, lang: ttsLang };
-    const lang = voice.lang === MULTILINGUAL_LANG ? voiceLanguage || ttsLang : voice.lang;
-    return { text: getSampleText(lang), lang };
+    return resolveVoicePreviewText({
+      engine: group.engine,
+      voice,
+      bookLang: voiceLanguage || ttsLang,
+      pageText,
+      localPrivacyLocked,
+      customServices,
+    });
   });
   const timerLabel = useCountdownLabel(timeoutTimestamp);
   const iconSize18 = useResponsiveSize(18);
@@ -371,15 +411,23 @@ const TTSPlayerSheet = ({
     if (next !== current) void saveSysSettings(envConfig, 'ttsNarrationSkipSeconds', next);
   };
 
-  // Fresh open: land on the main view with current rate/voice.
+  // Fresh open: land on `initialView` (defaults to 'main') with current rate/voice.
   useEffect(() => {
     if (!isOpen) return;
-    setView('main');
+    setView(initialView);
     setRate(getViewSettings(bookKey)?.ttsRate ?? 1.0);
     setSelectedVoice(onGetVoiceId());
     setVoiceLanguage('');
     setRoleId(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, initialView]);
+
+  // Keep player voice list synchronized when Settings refreshes custom TTS catalogs.
+  useEffect(() => {
+    if (!isOpen) return;
+    return subscribeCustomTTSVoicesRefreshed(() => {
+      setCatalogSyncTick((tick) => tick + 1);
+    });
   }, [isOpen]);
 
   // Opened before the engine resolved its voice (on the first utterance, after
@@ -411,7 +459,27 @@ const TTSPlayerSheet = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
     // The engine can change with the voice, a while after it was picked.
-  }, [isOpen, ttsLang, voiceLanguage, clientsReady, engineOnly, engineOnly && voiceId]);
+  }, [
+    isOpen,
+    ttsLang,
+    voiceLanguage,
+    clientsReady,
+    engineOnly,
+    engineOnly && voiceId,
+    catalogSyncTick,
+  ]);
+
+  const handleRefreshVoicesClick = async () => {
+    if (!onRefreshVoices || refreshingVoices) return;
+    voicePreview.stop();
+    setRefreshingVoices(true);
+    try {
+      const groups = await onRefreshVoices(voiceLanguage || ttsLang);
+      setVoiceGroups(groups);
+    } finally {
+      setRefreshingVoices(false);
+    }
+  };
 
   // The engine picker narrows the list to one section; the text filter (and
   // VoiceList's gender tabs) narrow it further. Same model as the Settings
@@ -846,6 +914,28 @@ const TTSPlayerSheet = ({
               </span>
             )
           )}
+          {ttsError && (
+            <div
+              role='alert'
+              className='eink-bordered bg-base-200 border-base-300 flex w-full flex-col gap-2 rounded-xl border px-3 py-2.5 text-sm'
+            >
+              <span className='text-base-content text-xs leading-snug'>{ttsError.message}</span>
+              <div className='flex items-center gap-2'>
+                {onRetry && (
+                  <button type='button' onClick={onRetry} className='btn btn-xs btn-contrast'>
+                    {_('Retry')}
+                  </button>
+                )}
+                <button
+                  type='button'
+                  onClick={openVoices}
+                  className='btn btn-xs btn-ghost eink-bordered'
+                >
+                  {_('Switch Voice')}
+                </button>
+              </div>
+            </div>
+          )}
           {/* With its two mode buttons the row needs about 355 px at phone icon
               sizes. A 360 px phone, or the desktop card dragged to its minimum,
               leaves it 328 px, so below 360 px the transport closes up instead
@@ -1171,6 +1261,23 @@ const TTSPlayerSheet = ({
                 aria-label={_('Clear')}
               >
                 <MdClose className='text-base-content/60 h-4 w-4' />
+              </button>
+            )}
+            {onRefreshVoices && !engineOnly && (
+              <button
+                type='button'
+                onClick={() => void handleRefreshVoicesClick()}
+                disabled={refreshingVoices}
+                className='btn btn-ghost h-8 min-h-8 w-8 shrink-0 p-0'
+                title={_('Refresh Voices')}
+                aria-label={_('Refresh Voices')}
+              >
+                <MdRefresh
+                  className={clsx(
+                    'text-base-content/70 h-4 w-4',
+                    refreshingVoices && 'animate-spin',
+                  )}
+                />
               </button>
             )}
           </div>

@@ -2,6 +2,10 @@ import type { AppService } from '@/types/system';
 import type { CustomTTSService } from '@/types/customTTS';
 import { EdgeSpeechProvider } from './providers/edge';
 import {
+  getCustomTTSCatalogGeneration,
+  subscribeCustomTTSVoicesRefreshed,
+} from './localVoicePrivacy';
+import {
   CUSTOM_TTS_PROVIDER_ID,
   OpenAICompatibleSpeechProvider,
 } from './providers/openaiCompatible';
@@ -20,6 +24,10 @@ export interface VoiceLibrary {
   // Primary language codes with at least one voice, multilingual ones aside.
   languages: string[];
   getVoices(lang: string): Promise<TTSVoicesGroup[]>;
+  // Force-reloads custom TTS voice catalogs (synchronized with Player).
+  refreshVoices?(force?: boolean): Promise<void>;
+  // Notifies subscribers whenever another surface (e.g., Player) refreshes custom voices.
+  subscribe?(listener: () => void): () => void;
 }
 
 export const loadVoiceLibrary = async ({
@@ -39,7 +47,7 @@ export const loadVoiceLibrary = async ({
     appService?.isAndroidApp || appService?.isIOSApp || appService?.isLinuxApp
       ? getNativeClient()
       : null;
-  const [edgeVoices, readestVoices, customVoices] = await Promise.all([
+  const [edgeVoices, readestVoices, initialCustomVoices] = await Promise.all([
     edge.getAllVoices(),
     readest.getAllVoices().catch(() => [] as TTSVoice[]),
     custom.getAllVoices().catch(() => [] as TTSVoice[]),
@@ -50,20 +58,44 @@ export const loadVoiceLibrary = async ({
     ...(await web.getAllVoices()),
     ...(native?.initialized ? await native.getAllVoices() : []),
   ];
-  const languages = new Set(
-    [...customVoices, ...readestVoices, ...edgeVoices, ...systemVoices]
-      .map((voice) => voice.lang.split('-')[0]!.toLowerCase())
-      .filter((lang) => lang && lang !== MULTILINGUAL_LANG),
-  );
-  return {
-    languages: [...languages],
-    getVoices: async (lang) =>
-      [
+  let customVoices = initialCustomVoices;
+  let seenGeneration = getCustomTTSCatalogGeneration?.() ?? 0;
+
+  const computeLanguages = () => [
+    ...new Set(
+      [...customVoices, ...readestVoices, ...edgeVoices, ...systemVoices]
+        .map((voice) => voice.lang.split('-')[0]!.toLowerCase())
+        .filter((lang) => lang && lang !== MULTILINGUAL_LANG),
+    ),
+  ];
+
+  const syncCustomVoicesIfStale = async (force = false) => {
+    const currentGen = getCustomTTSCatalogGeneration?.() ?? 0;
+    if (!force && currentGen === seenGeneration) return;
+    customVoices = custom.refreshVoices
+      ? await custom.refreshVoices(force).catch(() => [] as TTSVoice[])
+      : await custom.getAllVoices().catch(() => [] as TTSVoice[]);
+    seenGeneration = getCustomTTSCatalogGeneration?.() ?? currentGen;
+    library.languages = computeLanguages();
+  };
+
+  const library: VoiceLibrary = {
+    languages: computeLanguages(),
+    getVoices: async (lang) => {
+      await syncCustomVoicesIfStale(false);
+      return [
         ...group(custom, CUSTOM_TTS_PROVIDER_ID, customVoices, lang, false),
         ...group(readest, READEST_TTS_ENGINE, readestVoices, lang, false),
         ...group(edge, edge.id, edgeVoices, lang, false),
         ...(native?.initialized ? await native.getVoices(lang) : []),
         ...(await web.getVoices(lang)),
-      ].filter((voiceGroup) => voiceGroup.voices.length > 0),
+      ].filter((voiceGroup) => voiceGroup.voices.length > 0);
+    },
+    refreshVoices: async (force = true) => {
+      await syncCustomVoicesIfStale(force);
+    },
+    subscribe: (listener) =>
+      subscribeCustomTTSVoicesRefreshed ? subscribeCustomTTSVoicesRefreshed(listener) : () => {},
   };
+  return library;
 };

@@ -176,6 +176,22 @@ export class CachingProvider implements SpeechProvider {
     return this.#inner.getAllVoices();
   }
 
+  refreshVoices(force = false): Promise<TTSVoice[]> {
+    return this.#inner.refreshVoices
+      ? this.#inner.refreshVoices(force)
+      : this.#inner.getAllVoices();
+  }
+
+  inspectServiceState(serviceId: string) {
+    return (
+      this.#inner.inspectServiceState?.(serviceId) ?? {
+        enabled: true,
+        offline: false,
+        localOnly: false,
+      }
+    );
+  }
+
   pickDefaultVoice(voices: TTSVoice[]): string | undefined {
     return this.#inner.pickDefaultVoice?.(voices);
   }

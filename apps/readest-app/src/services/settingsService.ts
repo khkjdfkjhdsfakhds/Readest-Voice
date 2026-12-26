@@ -29,6 +29,7 @@ import {
 import { DEFAULT_AI_SETTINGS } from './ai/constants';
 import { getTargetLang, isCJKEnv } from '@/utils/misc';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
+import { mergeCustomTTSState, seedVoiceCustomTTSPresets } from '@/services/tts/localVoicePrivacy';
 import { safeLoadJSON, safeSaveJSON } from './persistence';
 import { ensureDeviceIdentity } from './deviceIdentity';
 
@@ -248,6 +249,10 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
     settings.replicaDeviceId ||= uuidv4();
   }
 
+  if (seedVoiceCustomTTSPresets(settings)) {
+    needsSave = true;
+  }
+
   // Persist fresh IDs before the iOS keychain check can yield to another load.
   if (ctx.isIOSApp) {
     if (needsSave) await saveSettings(ctx.fs, settings);
@@ -282,9 +287,17 @@ export async function saveSettings(fs: FileSystem, settings: SystemSettings): Pr
     if (!next) return;
     const writing = saveCount;
     const disk = await safeLoadJSON<Partial<SystemSettings>>(fs, SETTINGS_FILENAME, 'Settings', {});
-    const merged =
-      next.bookshelves || disk.bookshelves
-        ? { ...next, bookshelves: mergeBookshelfStates(disk.bookshelves, next.bookshelves) }
+    const mergedCustomTTS = mergeCustomTTSState(disk, next);
+    const hasCustomTTS = Object.keys(mergedCustomTTS).length > 0;
+    const merged: SystemSettings =
+      next.bookshelves || disk.bookshelves || hasCustomTTS
+        ? {
+            ...next,
+            ...(next.bookshelves || disk.bookshelves
+              ? { bookshelves: mergeBookshelfStates(disk.bookshelves, next.bookshelves) }
+              : {}),
+            ...mergedCustomTTS,
+          }
         : next;
     await safeSaveJSON(fs, SETTINGS_FILENAME, 'Settings', merged);
     if (saveCount === writing) pendingSettings = null;
