@@ -1807,6 +1807,8 @@ export class TTSController extends EventTarget {
     const seq = ++this.#jumpSeq;
     this.#selectionJumpSeq++;
     this.#sectionLoadSeq++;
+    this.#pageStep++;
+    this.#loadingPage = false;
     this.#lastError = null;
     if (play) this.#syncSilentAudio();
     if (this.#switchSetupPromise) {
@@ -2760,10 +2762,11 @@ export class TTSController extends EventTarget {
   // and page-follow stay on the target sentence. A continuous recording can
   // also start exactly at the requested offset inside that sentence.
   async seekToTime(seconds: number): Promise<void> {
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
     this.clearSeekPreview();
     await this.initViewTTS();
     const timeline = await this.ensureTimeline();
-    if (!timeline) return;
+    if (!timeline || this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     const target = timeline.sentenceAtTime(seconds);
     if (!target) return;
     const range = this.#rangeAtSeekTarget(target.sentence, target.withinMediaSec);
@@ -2772,13 +2775,16 @@ export class TTSController extends EventTarget {
       this.ttsClient.getCapabilities().continuousTimeline &&
       (await this.ttsClient.seekToChunkPosition?.(target.withinMediaSec))
     ) {
+      if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
       this.#dispatchSeekLocation(range);
       return;
     }
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     const isPlaying = this.state === 'playing';
     // While playing, this is a handover to the utterance about to be spoken
     // below; only a stopped session should actually be silenced here.
     await this.stop(isPlaying);
+    if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
     if (!isPlaying) this.state = 'forward-paused';
     await this.#resumeAt(target, range, isPlaying);
   }
@@ -2805,13 +2811,16 @@ export class TTSController extends EventTarget {
   // Skips run one after another: a tap before the previous seek has landed
   // starts from where that seek went, not from the old position.
   seekBy(seconds: number): Promise<void> {
-    const run = this.#seekByQueue.then(() => this.#seekBy(seconds));
+    const startSelectionJumpSeq = this.#selectionJumpSeq;
+    const run = this.#seekByQueue.then(() => {
+      if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
+      return this.#seekBy(seconds, startSelectionJumpSeq);
+    });
     this.#seekByQueue = run.catch(() => undefined);
     return run;
   }
 
-  async #seekBy(seconds: number): Promise<void> {
-    const startSelectionJumpSeq = this.#selectionJumpSeq;
+  async #seekBy(seconds: number, startSelectionJumpSeq = this.#selectionJumpSeq): Promise<void> {
     await this.initViewTTS();
     await this.ensureTimeline();
     if (this.#terminated || startSelectionJumpSeq !== this.#selectionJumpSeq) return;
