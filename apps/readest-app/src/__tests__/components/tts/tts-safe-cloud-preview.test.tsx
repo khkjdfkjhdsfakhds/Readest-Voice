@@ -300,14 +300,21 @@ describe('Safe cloud voice preview when local-only privacy lock is active', () =
     expect(mockState.playPreview.mock.calls[3]![0].text).toContain(SENTINEL_TOKEN);
   });
 
-  it('keeps live page preview text when a non-local engine (Edge) is active', async () => {
+  it('keeps live page preview text for free Edge voices while always using the short sample for metered MiniMax voices', async () => {
     renderSheet('zh-CN-XiaoxiaoNeural');
     fireEvent.click(screen.getByLabelText('Voice'));
     await screen.findByText('MiniMax 少女音');
 
-    fireEvent.click(screen.getByLabelText('Preview MiniMax 少女音'));
+    // Free cloud voice still previews with the live book excerpt when not local-locked.
+    fireEvent.click(screen.getByLabelText('Preview Xiaoxiao'));
     await waitFor(() => expect(mockState.playPreview).toHaveBeenCalledTimes(1));
     expect(mockState.playPreview.mock.calls[0]![0].text).toContain(SENTINEL_TOKEN);
+
+    // Metered MiniMax always sends the fixed ultra-short sample, never the 400-char page excerpt.
+    fireEvent.click(screen.getByLabelText('Preview MiniMax 少女音'));
+    await waitFor(() => expect(mockState.playPreview).toHaveBeenCalledTimes(2));
+    expect(mockState.playPreview.mock.calls[1]![0].text).toBe('你好！这就是这个声音的效果。');
+    expect(mockState.playPreview.mock.calls[1]![0].text).not.toContain(SENTINEL_TOKEN);
   });
 
   it('uses built-in safe sample text in Settings TTSVoicesPage when local-only default voice is active for the open book', async () => {

@@ -4,6 +4,7 @@ import { useSettingsStore } from '@/store/settingsStore';
 import type { CustomTTSService } from '@/types/customTTS';
 import { getAccessToken } from '@/utils/access';
 import { NativeTTSClient } from './NativeTTSClient';
+import { computeTTSCacheKey } from './providers/cache';
 import {
   CUSTOM_TTS_PROVIDER_ID,
   OpenAICompatibleSpeechProvider,
@@ -187,6 +188,148 @@ export const getNativeClient = (): NativeTTSClient => {
   return (nativeClient ??= new NativeTTSClient());
 };
 
+const MAX_PREVIEW_CACHE_ENTRIES = 64;
+const MAX_PREVIEW_CACHE_BYTES = 16 * 1024 * 1024;
+const PREVIEW_IDB_NAME = 'readest-voice-preview-cache';
+const PREVIEW_IDB_STORE = 'previews';
+
+const previewAudioMemoryCache = new Map<string, ArrayBuffer>();
+let previewAudioMemoryBytes = 0;
+
+const rememberPreviewAudioInMemory = (key: string, audio: ArrayBuffer): void => {
+  const prev = previewAudioMemoryCache.get(key);
+  if (prev) {
+    previewAudioMemoryBytes -= prev.byteLength;
+    previewAudioMemoryCache.delete(key);
+  }
+  if (audio.byteLength === 0 || audio.byteLength > MAX_PREVIEW_CACHE_BYTES) return;
+  const copy = audio.slice(0);
+  previewAudioMemoryCache.set(key, copy);
+  previewAudioMemoryBytes += copy.byteLength;
+  while (
+    previewAudioMemoryCache.size > MAX_PREVIEW_CACHE_ENTRIES ||
+    previewAudioMemoryBytes > MAX_PREVIEW_CACHE_BYTES
+  ) {
+    const oldest = previewAudioMemoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    const evicted = previewAudioMemoryCache.get(oldest);
+    previewAudioMemoryCache.delete(oldest);
+    if (evicted)
+      previewAudioMemoryBytes = Math.max(0, previewAudioMemoryBytes - evicted.byteLength);
+  }
+};
+
+const openPreviewIDB = (): Promise<IDBDatabase | null> => {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(PREVIEW_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(PREVIEW_IDB_STORE)) {
+          db.createObjectStore(PREVIEW_IDB_STORE, { keyPath: 'key' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+};
+
+const readPreviewFromIDB = async (key: string): Promise<ArrayBuffer | null> => {
+  const db = await openPreviewIDB();
+  if (!db) return null;
+  try {
+    return await new Promise<ArrayBuffer | null>((resolve) => {
+      try {
+        const tx = db.transaction(PREVIEW_IDB_STORE, 'readonly');
+        const req = tx.objectStore(PREVIEW_IDB_STORE).get(key);
+        req.onsuccess = () => {
+          const val = req.result as { audio?: ArrayBuffer } | undefined;
+          resolve(val?.audio instanceof ArrayBuffer && val.audio.byteLength > 0 ? val.audio : null);
+        };
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  } finally {
+    db.close();
+  }
+};
+
+const writePreviewToIDB = async (key: string, audio: ArrayBuffer): Promise<void> => {
+  if (audio.byteLength === 0) return;
+  const db = await openPreviewIDB();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(PREVIEW_IDB_STORE, 'readwrite');
+        const store = tx.objectStore(PREVIEW_IDB_STORE);
+        store.put({ key, audio: audio.slice(0), updatedAt: Date.now() });
+        const allReq = store.getAll();
+        allReq.onsuccess = () => {
+          const rows = (allReq.result as Array<{ key: string; updatedAt?: number }>) ?? [];
+          if (rows.length > MAX_PREVIEW_CACHE_ENTRIES) {
+            rows.sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
+            for (const row of rows.slice(0, rows.length - MAX_PREVIEW_CACHE_ENTRIES)) {
+              store.delete(row.key);
+            }
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } finally {
+    db.close();
+  }
+};
+
+export const clearVoicePreviewCache = async (): Promise<void> => {
+  previewAudioMemoryCache.clear();
+  previewAudioMemoryBytes = 0;
+  const db = await openPreviewIDB();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(PREVIEW_IDB_STORE, 'readwrite');
+        tx.objectStore(PREVIEW_IDB_STORE).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } finally {
+    db.close();
+  }
+};
+
+const getCachedCustomPreview = async (key: string): Promise<ArrayBuffer | null> => {
+  const mem = previewAudioMemoryCache.get(key);
+  if (mem) {
+    previewAudioMemoryCache.delete(key);
+    previewAudioMemoryCache.set(key, mem);
+    return mem.slice(0);
+  }
+  const disk = await readPreviewFromIDB(key);
+  if (disk) {
+    rememberPreviewAudioInMemory(key, disk);
+    return disk.slice(0);
+  }
+  return null;
+};
+
 // Plays the preview until it ends or `signal` aborts, calling `onStart` as it
 // becomes audible; throws the engine's error (for Readest Voice, the route's
 // code, e.g. DAILY_QUOTA_EXCEEDED).
@@ -215,7 +358,23 @@ export const playVoicePreview = async (
     data = await fetchReadestVoicePreview({ text, voice: voiceId, lang }, signal);
   } else if (engine === CUSTOM_TTS_PROVIDER_ID) {
     const provider = new OpenAICompatibleSpeechProvider(customServices, async () => true);
-    data = (await provider.synthesize({ lang, text, voice: voiceId, pitch: 1 }, signal)).audio;
+    const req = { lang, text, voice: voiceId, pitch: 1 };
+    const scope = provider.cacheScope(req);
+    const cacheKey = computeTTSCacheKey(
+      scope ? `${CUSTOM_TTS_PROVIDER_ID}#${scope}` : CUSTOM_TTS_PROVIDER_ID,
+      req,
+    );
+    const cached = await getCachedCustomPreview(cacheKey);
+    if (signal.aborted) return;
+    if (cached) {
+      data = cached;
+    } else {
+      data = (await provider.synthesize(req, signal)).audio;
+      if (!signal.aborted && data.byteLength > 0) {
+        rememberPreviewAudioInMemory(cacheKey, data);
+        void writePreviewToIDB(cacheKey, data);
+      }
+    }
   } else {
     throw new Error(`No preview for ${engine}`);
   }

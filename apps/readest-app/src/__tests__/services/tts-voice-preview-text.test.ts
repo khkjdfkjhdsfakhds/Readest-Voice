@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { getPagePreviewText, getSampleText } from '@/services/tts/voicePreviewText';
+import {
+  getPagePreviewText,
+  getSampleText,
+  getShortSampleText,
+} from '@/services/tts/voicePreviewText';
 
 const pageRange = (html: string, startSelector: string, offset = 0) => {
   const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
@@ -21,6 +25,12 @@ describe('getSampleText', () => {
 
   it('falls back to English for a language without a sample', () => {
     expect(getSampleText('iu-Cans-CA')).toBe(getSampleText('en'));
+  });
+
+  it('caps metered short samples cleanly at the opening sentence', () => {
+    expect(getShortSampleText('zh-CN')).toBe('你好！这就是这个声音的效果。');
+    expect(getShortSampleText('zh-HK')).toBe('你好！這就是這個聲音的效果。');
+    expect(getShortSampleText('en-US')).toBe('Hello! This is how this voice sounds.');
   });
 });
 

@@ -94,6 +94,20 @@ export const getSampleText = (lang: string): string => {
   return SAMPLES[primary === 'no' ? 'nb' : primary] ?? SAMPLES['en']!;
 };
 
+/**
+ * Ultra-short sample sentence capped at ~50 chars for metered cloud voice
+ * previews (MiniMax), avoiding 400-char page excerpts during browsing.
+ */
+export const getShortSampleText = (lang: string): string => {
+  const sample = getSampleText(lang);
+  const match = /[。.]/.exec(sample.slice(6));
+  if (match) {
+    const candidate = sample.slice(0, 6 + match.index + 1).trim();
+    if (candidate.length <= 50) return candidate;
+  }
+  return sample.slice(0, 50).trim();
+};
+
 // At least this much speech, so the voice can be judged on more than a phrase.
 export const PREVIEW_MIN_SECONDS = 5;
 

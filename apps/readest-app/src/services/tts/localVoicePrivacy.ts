@@ -3,7 +3,7 @@ import type { SystemSettings } from '@/types/settings';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { SpeechSynthesisFatalError } from './providers/types';
 import { MULTILINGUAL_LANG, type TTSVoice } from './types';
-import { getSampleText } from './voicePreviewText';
+import { getSampleText, getShortSampleText } from './voicePreviewText';
 
 export const LOCAL_TTS_HUB_ORIGIN = 'http://127.0.0.1:18765';
 export const DEFAULT_MINIMAX_API_BASE_URL = 'https://api.minimax.cn';
@@ -396,6 +396,17 @@ export const isLocalOnlyVoiceId = (
   return isLocalOnlyServiceId(parsed.serviceId, services);
 };
 
+export const isMiniMaxVoiceId = (
+  voiceId: string | null | undefined,
+  services?: readonly Pick<CustomTTSService, 'id' | 'baseUrl'>[],
+): boolean => {
+  const parsed = parseCustomVoiceId(voiceId);
+  if (!parsed) return false;
+  if (isSharedMiniMaxPresetId(parsed.serviceId)) return true;
+  const match = services?.find((service) => service.id === parsed.serviceId);
+  return isMiniMaxCustomService(match);
+};
+
 /**
  * Whether previewing `(engine, voiceId)` can transmit text outside the local
  * offline engine. True for Edge, Readest Voice, Web Speech, Native TTS, and
@@ -493,6 +504,9 @@ export const resolveVoicePreviewText = ({
   customServices?: readonly Pick<CustomTTSService, 'id' | 'baseUrl'>[];
 }): { text: string; lang: string } => {
   const sampleLang = voice.lang === MULTILINGUAL_LANG ? bookLang : voice.lang;
+  if (engine === 'custom-tts' && isMiniMaxVoiceId(voice.id, customServices)) {
+    return { text: getShortSampleText(sampleLang), lang: sampleLang };
+  }
   if (localPrivacyLocked && isCloudPreviewTarget(engine, voice.id, customServices)) {
     return { text: getSampleText(sampleLang), lang: sampleLang };
   }
