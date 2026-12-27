@@ -8,7 +8,10 @@ import { useSidebarStore } from '@/store/sidebarStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useSettingsStore } from '@/store/settingsStore';
 
-vi.mock('@/utils/voiceTablet', () => ({ isVoiceAndroidTablet: () => true }));
+vi.mock(import('@/utils/voiceTablet'), async (importOriginal) => ({
+  ...(await importOriginal()),
+  isVoiceAndroidTablet: () => true,
+}));
 vi.mock('@/hooks/useTranslation', () => ({ useTranslation: () => (key: string) => key }));
 vi.mock('@/context/EnvContext', () => ({
   useEnv: () => ({ appService: { isMobile: true, isAndroidApp: true } }),
