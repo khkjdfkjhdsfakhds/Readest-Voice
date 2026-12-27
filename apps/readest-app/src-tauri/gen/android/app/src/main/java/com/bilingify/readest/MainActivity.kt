@@ -15,6 +15,8 @@ import android.content.res.Configuration
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.activity.enableEdgeToEdge
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import androidx.activity.OnBackPressedCallback
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -87,6 +89,23 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
 
     override fun onWebViewCreate(webView: WebView) {
         wv = webView
+        // A split window can report a phone-sized screen even on first launch.
+        // Maximum bounds belong to the display, not the current task.
+        if (packageName == "com.readest.voice.local" &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            val tablet = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = windowManager.maximumWindowMetrics.bounds
+                minOf(bounds.width(), bounds.height()) >= 600 * resources.displayMetrics.density
+            } else {
+                resources.configuration.smallestScreenWidthDp >= 600
+            }
+            if (tablet) {
+                WebViewCompat.addDocumentStartJavaScript(
+                    webView, "if (window === window.top) window.__READEST_VOICE_TABLET = true;",
+                    setOf("http://tauri.localhost", "https://tauri.localhost")
+                )
+            }
+        }
         webView.setBackgroundColor(LaunchTheme.color(this))
         // requestFocus() out of touch mode (after a hardware page-turn key)
         // otherwise focuses the page's first focusable node, the a11y skip link

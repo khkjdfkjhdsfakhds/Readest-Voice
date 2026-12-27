@@ -70,3 +70,29 @@ it('directs tablet readers to Page Turn instead of offering ineffective column l
   expect(panel.getByText('Tips')).toBeTruthy();
   expect(panel.getByText(/Page Turn/)).toBeTruthy();
 });
+
+it('resets tablet pagination to automatic without changing the reading flow', async () => {
+  vi.stubGlobal('__READEST_VOICE_APP_LOCAL', true);
+  vi.stubGlobal('screen', { width: 1280, height: 800 });
+  vi.stubGlobal('navigator', { userAgent: 'Android' });
+  let reset = () => {};
+  const { saveViewSettings } = await import('@/helpers/settings');
+  render(
+    <LayoutPanel
+      bookKey='book-1'
+      onRegisterReset={(fn) => {
+        reset = fn;
+      }}
+    />,
+  );
+  vi.mocked(saveViewSettings).mockClear();
+  reset();
+  expect(saveViewSettings).toHaveBeenCalledWith(
+    {},
+    'book-1',
+    'tabletPageMode',
+    'auto',
+    false,
+    false,
+  );
+});

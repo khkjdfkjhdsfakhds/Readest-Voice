@@ -128,6 +128,9 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   const resetToDefaults = useResetViewSettings();
 
   const handleReset = () => {
+    if (tabletLayout) {
+      void saveViewSettings(envConfig, bookKey, 'tabletPageMode', 'auto', false, false);
+    }
     resetToDefaults({
       paragraphMargin: setParagraphMargin,
       lineHeight: setLineHeight,

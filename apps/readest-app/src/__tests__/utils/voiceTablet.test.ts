@@ -72,3 +72,18 @@ it('keeps tablet preferences when Android reports the split window as the same s
   expect(isVoiceAndroidTablet()).toBe(true);
   expect(layout(470, { ...defaults, maxColumnCount: 2 }).maxColumnCount).toBe(1);
 });
+
+it('recognizes a tablet cold-started in a tiny window from its Android display', () => {
+  vi.stubGlobal('screen', { width: 430, height: 800 });
+  vi.stubGlobal('__READEST_VOICE_TABLET', true);
+  expect(isVoiceAndroidTablet()).toBe(true);
+  expect(layout(430, { ...defaults, maxColumnCount: 2 }).maxColumnCount).toBe(1);
+});
+
+it('fits a legacy multi-column choice to two pages on a wide portrait tablet', () => {
+  vi.stubGlobal('innerHeight', 1400);
+  expect(layout(901, { ...defaults, maxColumnCount: 3 })).toMatchObject({
+    maxColumnCount: 2,
+    maxInlineSize: 451,
+  });
+});
