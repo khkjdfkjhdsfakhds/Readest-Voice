@@ -12,6 +12,7 @@ import { PiSpinner } from 'react-icons/pi';
 import { BoxedList, SettingLabel } from '@/components/settings/primitives';
 import { useTranslation } from '@/hooks/useTranslation';
 import type { VoicePreviewStatus } from '@/hooks/useVoicePreview';
+import { CLOUD_MINIMAX_TURBO_SERVICE_ID } from '@/services/tts/localVoicePrivacy';
 import { MEDIA_OVERLAY_VOICE_ID } from '@/services/tts/mediaOverlay';
 import type { TTSVoice, TTSVoicesGroup } from '@/services/tts/types';
 import { TTSUtils } from '@/services/tts/TTSUtils';
@@ -55,6 +56,8 @@ interface VoiceListProps {
   // Optional refresh handler surfaced inside offline empty service groups.
   onRefresh?: () => void;
   refreshing?: boolean;
+  // Optional callback to jump straight into a custom service's API key editor.
+  onConfigureService?: (serviceId: string) => void;
   // Optional explicit global default voice indicator + setter (Voice dashboard).
   defaultVoice?: { engine?: string; voiceId: string } | null;
   onSetDefault?: (group: TTSVoicesGroup, voice: TTSVoice) => void;
@@ -87,6 +90,7 @@ const VoiceList: React.FC<VoiceListProps> = ({
   favoritesOnly = false,
   onRefresh,
   refreshing = false,
+  onConfigureService,
   defaultVoice = null,
   onSetDefault,
   onFavoritesChange,
@@ -141,7 +145,11 @@ const VoiceList: React.FC<VoiceListProps> = ({
   const shown = candidateGroups
     .map((group) => ({ group, voices: group.voices.filter(matches) }))
     .filter(
-      ({ group, voices }) => voices.length > 0 || (group.offline && !favoritesOnly && !needle),
+      ({ group, voices }) =>
+        voices.length > 0 ||
+        ((group.offline || group.missingApiKey || group.invalidApiKey) &&
+          !favoritesOnly &&
+          !needle),
     );
   // With one engine picked, the groups are that engine's alone, and so are
   // its favorites. In dedicated Favorites-tab mode every shown row is already
@@ -187,7 +195,9 @@ const VoiceList: React.FC<VoiceListProps> = ({
         key={`${section}:${group.id}:${voice.id}`}
         className={clsx(
           'flex items-center',
-          compact ? 'min-h-9 gap-2 pe-3' : 'min-h-14 gap-3 pe-4',
+          compact
+            ? 'min-h-10 gap-1.5 py-0.5 pe-2 sm:min-h-9 sm:gap-2 sm:py-0 sm:pe-3'
+            : 'min-h-14 gap-3 pe-4',
         )}
       >
         {canPreview && (
@@ -228,44 +238,49 @@ const VoiceList: React.FC<VoiceListProps> = ({
             compact ? 'gap-1.5 py-0.5' : 'gap-2 py-2',
           )}
         >
-          <span className={clsx('flex min-w-0 flex-1 flex-col', compact ? 'gap-0' : 'gap-0.5')}>
-            <span className='flex min-w-0 items-center gap-1.5'>
-              <SettingLabel
+          <span className={clsx('flex min-w-0 flex-1 flex-col', compact ? 'gap-0.5' : 'gap-0.5')}>
+            <SettingLabel
+              className={clsx(
+                'block min-w-0 truncate',
+                compact && 'text-[13px] leading-tight',
+                voice.disabled && 'text-base-content/60',
+              )}
+            >
+              {nameOf(voice)}
+            </SettingLabel>
+            <span className='flex min-w-0 items-center gap-1'>
+              <span
                 className={clsx(
-                  'line-clamp-1! min-w-0',
-                  compact && 'text-[13px] leading-tight',
-                  voice.disabled && 'text-base-content/60',
+                  'text-base-content/65 min-w-0 truncate',
+                  compact ? 'text-[11px] leading-tight' : 'text-[0.85em]',
                 )}
               >
-                {nameOf(voice)}
-              </SettingLabel>
+                {[
+                  getVoiceLanguageName(voice.lang),
+                  voice.variant === 'multilingual' && _('Multilingual'),
+                  voice.variant === 'expressive' && _('Expressive'),
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
               {voice.gender && (
-                <span className='badge badge-sm badge-ghost shrink-0'>
+                <span className='badge badge-xs sm:badge-sm badge-ghost shrink-0'>
                   {genderLabel(voice.gender)}
                 </span>
               )}
-            </span>
-            <span
-              className={clsx(
-                'text-base-content/65 truncate',
-                compact ? 'text-[11px] leading-tight' : 'text-[0.85em]',
+              {voice.tier && (
+                <span className='badge badge-xs sm:badge-sm badge-ghost shrink-0'>
+                  {voice.tier === 'pro' ? _('Pro') : _('Plus')}
+                </span>
               )}
-            >
-              {[
-                getVoiceLanguageName(voice.lang),
-                voice.variant === 'multilingual' && _('Multilingual'),
-                voice.variant === 'expressive' && _('Expressive'),
-              ]
-                .filter(Boolean)
-                .join(' · ')}
             </span>
           </span>
-          {voice.tier && (
-            <span className='badge badge-sm badge-ghost shrink-0'>
-              {voice.tier === 'pro' ? _('Pro') : _('Plus')}
-            </span>
-          )}
-          <span className='flex w-5 shrink-0 justify-center'>
+          <span
+            className={clsx(
+              'shrink-0 justify-center',
+              isSelected ? 'flex w-5' : 'hidden sm:flex sm:w-5',
+            )}
+          >
             {isSelected && <MdCheck className='h-5 w-5' aria-hidden='true' />}
           </span>
         </button>
@@ -328,43 +343,78 @@ const VoiceList: React.FC<VoiceListProps> = ({
   };
 
   const boxedCompactClass = compact ? '[&>h3]:mb-1 [&>h3]:text-[11px]' : undefined;
-  const boxedCompactInnerClass = compact ? 'ps-3' : undefined;
+  const boxedCompactInnerClass = compact ? 'ps-2.5 sm:ps-3' : undefined;
 
-  const renderGroup = ({ group, voices }: (typeof shown)[number]) => (
-    <BoxedList
-      key={group.id}
-      title={group.offline ? `${nameOf(group)} · ${_('Offline')}` : nameOf(group)}
-      className={boxedCompactClass}
-      innerClassName={boxedCompactInnerClass}
-    >
-      {voices.length > 0 ? (
-        voices.map((voice) => renderRow(group, voice, 'group'))
-      ) : (
-        <div
-          className={clsx(
-            'flex items-center justify-between',
-            compact ? 'min-h-10 gap-2 py-1.5 pe-3' : 'min-h-14 gap-3 py-2 pe-4',
-          )}
-        >
-          <span className={clsx('text-base-content/70', compact ? 'text-xs' : 'text-sm')}>
-            {_('Service offline — start the local TTS hub and refresh')}
-          </span>
-          {onRefresh && (
-            <button
-              type='button'
-              onClick={onRefresh}
-              disabled={refreshing}
-              className='btn btn-ghost btn-xs eink-bordered shrink-0 gap-1'
-              aria-label={_('Refresh Voices')}
-            >
-              <MdRefresh className={clsx('h-3.5 w-3.5', refreshing && 'animate-spin')} />
-              <span>{_('Refresh Voices')}</span>
-            </button>
-          )}
-        </div>
-      )}
-    </BoxedList>
-  );
+  const renderGroup = ({ group, voices }: (typeof shown)[number]) => {
+    const groupTitle = group.missingApiKey
+      ? `${nameOf(group)} · ${_('API Key Required')}`
+      : group.invalidApiKey
+        ? `${nameOf(group)} · ${_('Invalid API Key')}`
+        : group.offline
+          ? `${nameOf(group)} · ${_('Offline')}`
+          : nameOf(group);
+    const needsApiKeyConfig = group.missingApiKey || group.invalidApiKey;
+
+    return (
+      <BoxedList
+        key={group.id}
+        title={groupTitle}
+        className={boxedCompactClass}
+        innerClassName={boxedCompactInnerClass}
+      >
+        {voices.length > 0 ? (
+          voices.map((voice) => renderRow(group, voice, 'group'))
+        ) : needsApiKeyConfig ? (
+          <div
+            className={clsx(
+              'flex flex-wrap items-center justify-between gap-2',
+              compact ? 'min-h-10 py-1.5 pe-2 sm:pe-3' : 'min-h-14 gap-3 py-2 pe-4',
+            )}
+          >
+            <span className={clsx('text-base-content/75', compact ? 'text-xs' : 'text-sm')}>
+              {group.invalidApiKey
+                ? _('MiniMax API key is invalid or expired — update it in settings')
+                : _('Add your MiniMax API key to load Chinese voices')}
+            </span>
+            {onConfigureService && (
+              <button
+                type='button'
+                onClick={() =>
+                  onConfigureService(group.customServiceId || CLOUD_MINIMAX_TURBO_SERVICE_ID)
+                }
+                className='btn btn-contrast btn-xs shrink-0'
+              >
+                {_('Configure API Key')}
+              </button>
+            )}
+          </div>
+        ) : (
+          <div
+            className={clsx(
+              'flex flex-wrap items-center justify-between gap-2',
+              compact ? 'min-h-10 py-1.5 pe-2 sm:pe-3' : 'min-h-14 gap-3 py-2 pe-4',
+            )}
+          >
+            <span className={clsx('text-base-content/70', compact ? 'text-xs' : 'text-sm')}>
+              {_('Service offline — start the local TTS hub and refresh')}
+            </span>
+            {onRefresh && (
+              <button
+                type='button'
+                onClick={onRefresh}
+                disabled={refreshing}
+                className='btn btn-ghost btn-xs eink-bordered shrink-0 gap-1'
+                aria-label={_('Refresh Voices')}
+              >
+                <MdRefresh className={clsx('h-3.5 w-3.5', refreshing && 'animate-spin')} />
+                <span>{_('Refresh Voices')}</span>
+              </button>
+            )}
+          </div>
+        )}
+      </BoxedList>
+    );
+  };
 
   const genderRadioGroup = (
     <div

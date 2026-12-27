@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   saveSysSettings: vi.fn(),
   setSettingsDialogBookKey: vi.fn(),
   setRequestedPanel: vi.fn(),
+  setRequestedSubPage: vi.fn(),
   setSettingsDialogOpen: vi.fn(),
   previewToggle: vi.fn(),
   previewStop: vi.fn(),
@@ -107,6 +108,7 @@ vi.mock('@/store/settingsStore', () => {
       ...mocks.settingsState,
       setSettingsDialogBookKey: mocks.setSettingsDialogBookKey,
       setRequestedPanel: mocks.setRequestedPanel,
+      setRequestedSubPage: mocks.setRequestedSubPage,
       setSettingsDialogOpen: mocks.setSettingsDialogOpen,
     };
     return select ? select(state) : state;
@@ -606,5 +608,40 @@ describe('VoiceControlDashboard', () => {
     const scrollContainer = screen.getByLabelText('Filter voices').parentElement
       ?.nextElementSibling as HTMLElement;
     expect(scrollContainer.className).toContain('min-h-[160px]');
+  });
+
+  it('surfaces Configure API Key deep-link for unconfigured MiniMax group and auth error banner', async () => {
+    const missingKeyGroup: TTSVoicesGroup = {
+      id: 'custom-tts:cloud-minimax-turbo',
+      name: '云端 · MiniMax 2.8 Turbo (省额度)',
+      literalName: true,
+      engine: 'custom-tts',
+      customServiceId: 'cloud-minimax-turbo',
+      missingApiKey: true,
+      voices: [],
+    };
+    const props = makeProps({
+      initialView: 'voices',
+      onGetVoices: vi.fn().mockResolvedValue([missingKeyGroup]),
+      ttsError: {
+        code: 'minimax_credentials_invalid',
+        message: 'MiniMax credentials rejected',
+        serviceId: 'cloud-minimax-hd',
+        localOnly: false,
+      },
+    });
+    render(<VoiceControlDashboard {...props} />);
+
+    await screen.findByText('Add your MiniMax API key to load Chinese voices');
+    const configButtons = screen.getAllByRole('button', { name: 'Configure API Key' });
+    expect(configButtons).toHaveLength(2);
+
+    // Clicking the error-alert Configure API Key routes to cloud-minimax-hd.
+    fireEvent.click(configButtons[0]!);
+    expect(mocks.setSettingsDialogBookKey).toHaveBeenCalledWith('b1');
+    expect(mocks.setRequestedPanel).toHaveBeenCalledWith('TTS');
+    expect(mocks.setRequestedSubPage).toHaveBeenCalledWith('custom-tts:cloud-minimax-hd');
+    expect(mocks.setSettingsDialogOpen).toHaveBeenCalledWith(true);
+    expect(props.onClose).toHaveBeenCalledOnce();
   });
 });

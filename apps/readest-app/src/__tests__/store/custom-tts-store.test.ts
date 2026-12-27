@@ -63,12 +63,34 @@ describe('customTTSStore', () => {
     expect(saveSettings).toHaveBeenCalled();
   });
 
-  it('keeps the local apiKey when a remote row arrives without one', () => {
+  it('keeps the local apiKey when a remote row arrives without one on the same origin', () => {
     useCustomTTSStore.setState({ services: [remote({ name: 'Local', apiKey: 'sk-local' })] });
     useCustomTTSStore.getState().applyRemoteService(remote());
     const [service] = useCustomTTSStore.getState().services;
     expect(service!.name).toBe('Remote name');
     expect(service!.apiKey).toBe('sk-local');
+  });
+
+  it('never leaks the local apiKey onto a different baseUrl origin when a remote row omits apiKey', () => {
+    useCustomTTSStore.setState({
+      services: [
+        remote({
+          id: 'cloud-minimax-turbo',
+          baseUrl: 'https://api.minimax.cn',
+          apiKey: 'sk-minimax-secret',
+        }),
+      ],
+    });
+    useCustomTTSStore.getState().applyRemoteService(
+      remote({
+        id: 'cloud-minimax-turbo',
+        baseUrl: 'http://127.0.0.1:18765/engines/minimax-turbo/v1',
+        apiKey: undefined,
+      }),
+    );
+    const [service] = useCustomTTSStore.getState().services;
+    expect(service!.baseUrl).toBe('http://127.0.0.1:18765/engines/minimax-turbo/v1');
+    expect(service!.apiKey).toBeUndefined();
   });
 
   it('drops the local apiKey when another device cleared it', () => {

@@ -625,4 +625,46 @@ describe('Phase 3 horizontal column geometry and zero-edge-clipping audit', () =
     expect(animatedOnly.globalViewSettings.animated).toBe(true);
     expect(animatedOnly.globalViewSettings.pageTurnStyle).toBe('push');
   });
+
+  it('uses mobile narrow single-column margins and skips desktop 64px upgrade on mobile Voice builds', async () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+
+    const { fs } = makeContext();
+    const mobileCtx: Context = {
+      fs,
+      isMobile: true,
+      isAndroidApp: true,
+      isDesktopApp: false,
+      isEink: false,
+      isAppDataSandbox: true,
+    };
+
+    const mobileDefaults = getDefaultViewSettings(mobileCtx);
+    expect(mobileDefaults).toMatchObject({
+      maxColumnCount: 1,
+      spreadMode: 'none',
+      marginLeftPx: 18,
+      marginRightPx: 18,
+      marginTopPx: 44,
+      marginBottomPx: 44,
+      overrideFont: false,
+      defaultFontSize: 18,
+      clickTurnZone: 'edge',
+      animated: true,
+      pageTurnStyle: 'slide',
+      ttsPlayerStyle: 'minimal',
+    });
+
+    // Reloading legacy pre-v3 settings on mobile must NOT overwrite mobile margins with desktop 64px.
+    const { fs: legacyFs } = makeContext({
+      version: 1,
+      globalViewSettings: {
+        marginLeftPx: 16,
+        marginRightPx: 16,
+      },
+    });
+    const loadedMobile = await loadSettings({ ...mobileCtx, fs: legacyFs });
+    expect(loadedMobile.globalViewSettings.marginLeftPx).toBe(16);
+    expect(loadedMobile.globalViewSettings.marginRightPx).toBe(16);
+  });
 });

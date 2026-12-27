@@ -2081,4 +2081,66 @@ describe('audio-stripped SMIL with BookOrbit and local paired audiobooks (#8658)
     expect(controller.state).not.toBe('playing');
     await controller.shutdown();
   });
+
+  test('getVoices lazily initializes custom client and preserves unconfigured MiniMax groups while dropping empty generic groups', async () => {
+    const controller = new TTSController(null, makeView([false]));
+    await controller.init();
+
+    // Custom services arrive after initial controller.init() without a manual init().
+    let initialized = false;
+    controller.setCustomTTSServices(() => [
+      {
+        id: 'cloud-minimax-turbo',
+        name: 'MiniMax 2.8 Turbo',
+        baseUrl: 'https://api.minimax.cn',
+        model: 'speech-2.8-turbo',
+        addedAt: 1,
+        updatedAt: 1,
+      },
+    ]);
+    vi.spyOn(controller.ttsCustomClient, 'init').mockImplementation(async () => {
+      initialized = true;
+      controller.ttsCustomClient.initialized = true;
+      return true;
+    });
+    vi.spyOn(controller.ttsCustomClient, 'refreshVoices').mockResolvedValue([]);
+    vi.spyOn(controller.ttsCustomClient, 'getVoices').mockResolvedValue([
+      {
+        id: 'custom-tts:cloud-minimax-turbo',
+        name: 'MiniMax 2.8 Turbo',
+        literalName: true,
+        engine: 'custom-tts',
+        customServiceId: 'cloud-minimax-turbo',
+        missingApiKey: true,
+        voices: [],
+      },
+      {
+        id: 'custom-tts:cloud-minimax-hd',
+        name: 'MiniMax 2.8 HD',
+        literalName: true,
+        engine: 'custom-tts',
+        customServiceId: 'cloud-minimax-hd',
+        invalidApiKey: true,
+        voices: [],
+      },
+      {
+        id: 'custom-tts:empty-generic',
+        name: 'Empty Generic',
+        literalName: true,
+        engine: 'custom-tts',
+        voices: [],
+      },
+    ]);
+
+    const groups = await controller.getVoices('zh');
+    expect(initialized).toBe(true);
+    expect(groups.some((g) => g.id === 'custom-tts:cloud-minimax-turbo' && g.missingApiKey)).toBe(
+      true,
+    );
+    expect(groups.some((g) => g.id === 'custom-tts:cloud-minimax-hd' && g.invalidApiKey)).toBe(
+      true,
+    );
+    expect(groups.some((g) => g.id === 'custom-tts:empty-generic')).toBe(false);
+    await controller.shutdown();
+  });
 });

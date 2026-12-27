@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { ensureCustomTTSServicesLoaded, useCustomTTSStore } from '@/store/customTTSStore';
@@ -10,16 +10,34 @@ import CustomTTSServiceEditor from './CustomTTSServiceEditor';
 // undefined: the list; null: a new service; a string: that service.
 type Editing = string | null | undefined;
 
-const CustomTTSServices: React.FC<{ onBack: () => void }> = ({ onBack }) => {
+const CustomTTSServices: React.FC<{
+  onBack: () => void;
+  initialServiceId?: string | null;
+}> = ({ onBack, initialServiceId }) => {
   const _ = useTranslation();
   const { envConfig } = useEnv();
-  const [editing, setEditing] = useState<Editing>(undefined);
   const services = useCustomTTSStore((s) => s.services).filter((s) => !s.deletedAt);
+  const appliedInitialRef = useRef<string | null>(null);
+  const [editing, setEditing] = useState<Editing>(() => {
+    if (initialServiceId && services.some((s) => s.id === initialServiceId)) {
+      appliedInitialRef.current = initialServiceId;
+      return initialServiceId;
+    }
+    return undefined;
+  });
   const backToList = () => setEditing(undefined);
 
   useEffect(() => {
     ensureCustomTTSServicesLoaded(envConfig);
   }, [envConfig]);
+
+  useEffect(() => {
+    if (!initialServiceId || appliedInitialRef.current === initialServiceId) return;
+    if (services.some((s) => s.id === initialServiceId)) {
+      appliedInitialRef.current = initialServiceId;
+      setEditing(initialServiceId);
+    }
+  }, [initialServiceId, services]);
 
   if (editing !== undefined) {
     return (

@@ -45,6 +45,8 @@ tauri.*.conf.json
 !tauri.macos-nonestore.conf.json
 # tracked exception: standalone Readest Voice local macOS bundle overlay
 !tauri.macos-voice.conf.json
+# tracked exception: standalone Readest Voice Android bundle overlay
+!tauri.android-voice.conf.json
 
 # vercel
 .vercel

@@ -10,7 +10,16 @@ import {
   OpenAICompatibleSpeechProvider,
   speechEndpoint,
 } from '@/services/tts/providers/openaiCompatible';
-import { getCanonicalLocalOnlyBaseUrl } from '@/services/tts/localVoicePrivacy';
+import {
+  clearAmbiguousBillingFailures,
+  CLOUD_MINIMAX_HD_SERVICE_ID,
+  CLOUD_MINIMAX_TURBO_SERVICE_ID,
+  getCanonicalLocalOnlyBaseUrl,
+  isDirectMiniMaxService,
+  isSharedMiniMaxPresetId,
+} from '@/services/tts/localVoicePrivacy';
+import { isHttpsBaseUrl } from '@/services/tts/providers/minimaxDirect';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import type { CustomTTSService } from '@/types/customTTS';
 import {
   BoxedList,
@@ -21,13 +30,39 @@ import {
 } from './primitives';
 import SubPageHeader from './SubPageHeader';
 
-const BASE_URL_PRESETS = [
+const UPSTREAM_BASE_URL_PRESETS = [
+  'https://api.openai.com/v1',
+  'https://api.siliconflow.cn/v1',
+  'http://127.0.0.1:8880/v1',
+  'https://api.minimax.cn',
+  'https://api.minimax.io',
+];
+
+const VOICE_BASE_URL_PRESETS = [
+  'https://api.minimax.cn',
+  'https://api.minimax.io',
   'https://api.openai.com/v1',
   'https://api.siliconflow.cn/v1',
   'http://127.0.0.1:8880/v1',
 ];
 
-const MODEL_PRESETS = ['gpt-4o-mini-tts', 'tts-1', 'tts-1-hd', 'kokoro'];
+const UPSTREAM_MODEL_PRESETS = [
+  'gpt-4o-mini-tts',
+  'tts-1',
+  'tts-1-hd',
+  'kokoro',
+  'speech-2.8-turbo',
+  'speech-2.8-hd',
+];
+
+const VOICE_MODEL_PRESETS = [
+  'speech-2.8-turbo',
+  'speech-2.8-hd',
+  'gpt-4o-mini-tts',
+  'tts-1',
+  'tts-1-hd',
+  'kokoro',
+];
 
 type Draft = Omit<CustomTTSService, 'id' | 'addedAt' | 'updatedAt'>;
 
@@ -52,21 +87,55 @@ interface CustomTTSServiceEditorProps {
 const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service, onBack }) => {
   const _ = useTranslation();
   const { envConfig } = useEnv();
+  const baseUrlPresets = isVoiceAppLocal() ? VOICE_BASE_URL_PRESETS : UPSTREAM_BASE_URL_PRESETS;
+  const modelPresets = isVoiceAppLocal() ? VOICE_MODEL_PRESETS : UPSTREAM_MODEL_PRESETS;
   const lockedBaseUrl = getCanonicalLocalOnlyBaseUrl(service?.id);
   const [draft, setDraft] = useState<Draft>(() => {
     const initial: Draft = service ?? {
       name: '',
-      baseUrl: BASE_URL_PRESETS[0]!,
-      model: MODEL_PRESETS[0]!,
+      baseUrl: baseUrlPresets[0]!,
+      model: modelPresets[0]!,
     };
     return lockedBaseUrl ? { ...initial, baseUrl: lockedBaseUrl } : initial;
   });
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState('');
   const [voiceCount, setVoiceCount] = useState<number | null>(null);
+  const [syncMiniMaxSibling, setSyncMiniMaxSibling] = useState(true);
+
+  const hookStore = useCustomTTSStore as unknown as
+    | ((
+        selector: (s: { services: CustomTTSService[] }) => CustomTTSService[],
+      ) => CustomTTSService[])
+    | { getState?: () => { services?: CustomTTSService[] } };
+  const allServices: CustomTTSService[] =
+    (typeof hookStore === 'function'
+      ? hookStore((s) => s.services)
+      : hookStore.getState?.()?.services) ?? [];
+  const siblingId =
+    service?.id === CLOUD_MINIMAX_TURBO_SERVICE_ID
+      ? CLOUD_MINIMAX_HD_SERVICE_ID
+      : service?.id === CLOUD_MINIMAX_HD_SERVICE_ID
+        ? CLOUD_MINIMAX_TURBO_SERVICE_ID
+        : null;
+  const siblingService = siblingId
+    ? allServices.find((s) => s.id === siblingId && !s.deletedAt)
+    : undefined;
+  const hasInsecureDirectMiniMaxUrl =
+    !lockedBaseUrl && isDirectMiniMaxService(draft) && !isHttpsBaseUrl(draft.baseUrl);
+  const canSyncMiniMaxSibling =
+    !!service &&
+    isSharedMiniMaxPresetId(service.id) &&
+    isDirectMiniMaxService(draft) &&
+    isHttpsBaseUrl(draft.baseUrl) &&
+    !!siblingService &&
+    isDirectMiniMaxService(siblingService);
 
   const canSave =
-    !!draft.name.trim() && !!(lockedBaseUrl ?? draft.baseUrl.trim()) && !!draft.model.trim();
+    !!draft.name.trim() &&
+    !!(lockedBaseUrl ?? draft.baseUrl.trim()) &&
+    !!draft.model.trim() &&
+    !hasInsecureDirectMiniMaxUrl;
 
   const update = (patch: Partial<Draft>) => {
     setDraft((d) => ({
@@ -106,11 +175,18 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
         async () => true,
       );
       const voices = await provider.getAllVoices();
+      if (!voices.length) {
+        throw new Error(_('No voices returned by service'));
+      }
+      const firstVoice = voices[0]!;
+      const isZh = firstVoice.lang?.toLowerCase().startsWith('zh');
       const { audio } = await provider.synthesize(
         {
-          lang: 'en',
-          text: _('Hello! This is how this voice sounds.'),
-          voice: voices[0]!.id,
+          lang: isZh ? firstVoice.lang : 'en',
+          text: isZh
+            ? _('你好，这是语音朗读试听效果。')
+            : _('Hello! This is how this voice sounds.'),
+          voice: firstVoice.id,
           pitch: 1,
         },
         new AbortController().signal,
@@ -133,9 +209,25 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
   };
 
   const handleSave = () => {
+    const next = cleaned();
+    if (!lockedBaseUrl && isDirectMiniMaxService(next) && !isHttpsBaseUrl(next.baseUrl)) {
+      setError(_('Direct MiniMax API requires HTTPS (https://)'));
+      return;
+    }
     const store = useCustomTTSStore.getState();
-    if (service) store.updateService(service.id, cleaned());
-    else store.addService(cleaned());
+    if (service) {
+      store.updateService(service.id, next);
+      clearAmbiguousBillingFailures?.(service.id);
+      if (canSyncMiniMaxSibling && syncMiniMaxSibling && siblingService) {
+        store.updateService(siblingService.id, {
+          apiKey: next.apiKey,
+          baseUrl: next.baseUrl,
+        });
+        clearAmbiguousBillingFailures?.(siblingService.id);
+      }
+    } else {
+      store.addService(next);
+    }
     void store.saveCustomTTSServices(envConfig);
     onBack();
   };
@@ -185,14 +277,19 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
             readOnly={!!lockedBaseUrl}
             disabled={!!lockedBaseUrl}
             list={lockedBaseUrl ? undefined : 'custom-tts-base-urls'}
-            placeholder={BASE_URL_PRESETS[0]}
+            placeholder={baseUrlPresets[0]}
           />
           {!lockedBaseUrl && (
             <datalist id='custom-tts-base-urls'>
-              {BASE_URL_PRESETS.map((url) => (
+              {baseUrlPresets.map((url) => (
                 <option key={url} value={url} />
               ))}
             </datalist>
+          )}
+          {hasInsecureDirectMiniMaxUrl && (
+            <p className='text-error text-xs'>
+              {_('Direct MiniMax API requires HTTPS (https://)')}
+            </p>
           )}
         </Field>
         <Field id='tts-api-key' label={_('API Key')}>
@@ -216,10 +313,10 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
             value={draft.model}
             onChange={(e) => update({ model: e.target.value })}
             list='custom-tts-models'
-            placeholder={MODEL_PRESETS[0]}
+            placeholder={modelPresets[0]}
           />
           <datalist id='custom-tts-models'>
-            {MODEL_PRESETS.map((model) => (
+            {modelPresets.map((model) => (
               <option key={model} value={model} />
             ))}
           </datalist>
@@ -234,7 +331,7 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
             placeholder='Kore, Puck, Zephyr'
           />
         </Field>
-        {!isFishService(draft) && !isElevenLabsService(draft) && (
+        {!isFishService(draft) && !isElevenLabsService(draft) && !isDirectMiniMaxService(draft) && (
           <Field id='tts-instructions' label={_('Instructions')}>
             <textarea
               id='tts-instructions'
@@ -261,6 +358,13 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
               ]}
             />
           </SettingsRow>
+        )}
+        {canSyncMiniMaxSibling && (
+          <SettingsSwitchRow
+            label={_('Apply API key & URL to both MiniMax Turbo and HD')}
+            checked={syncMiniMaxSibling}
+            onChange={() => setSyncMiniMaxSibling((prev) => !prev)}
+          />
         )}
         <SettingsSwitchRow
           label={_('Enabled')}

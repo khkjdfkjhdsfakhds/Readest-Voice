@@ -3316,5 +3316,15 @@
   "Wide Area": "宽区域翻页",
   "Click outer edges to turn pages; click the middle to toggle the menu.": "点击左右边缘翻页，点击中间区域呼出或收起菜单。",
   "Click anywhere on the page only to toggle the menu.": "点击页面仅呼出或收起菜单，翻页可使用键盘或滚轮。",
-  "Click left or right sides to turn pages; click the center to toggle the menu.": "点击左右两侧翻页，点击正中区域呼出或收起菜单。"
+  "Click left or right sides to turn pages; click the center to toggle the menu.": "点击左右两侧翻页，点击正中区域呼出或收起菜单。",
+  "MiniMax API key is not configured. Open Settings to add your API key.": "尚未填写 MiniMax API Key，请前往设置填写后再试。",
+  "MiniMax API key was rejected or expired. Update your API key in Settings.": "MiniMax API Key 无效或已过期，请在设置中检查更新。",
+  "API Key Required": "需配置密钥",
+  "Invalid API Key": "密钥无效",
+  "Add your MiniMax API key to load Chinese voices": "填写 MiniMax API Key 后即可加载中文音色",
+  "MiniMax API key is invalid or expired — update it in settings": "MiniMax API Key 无效或已过期，请在设置中更新",
+  "Configure API Key": "去配置 API Key",
+  "Direct MiniMax API requires HTTPS (https://)": "直连 MiniMax 必须使用 HTTPS (https://)",
+  "你好，这是语音朗读试听效果。": "你好，这是语音朗读试听效果。",
+  "No voices returned by service": "该语音服务未返回可用音色"
 }

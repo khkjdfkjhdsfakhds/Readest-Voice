@@ -22,6 +22,16 @@ const markDeleted = (list: CustomTTSService[], id: string) =>
     s.id === id ? { ...s, deletedAt: Math.max(Date.now(), (s.updatedAt ?? 0) + 1) } : s,
   );
 
+const normalizedServiceOrigin = (baseUrl: string | undefined): string => {
+  const trimmed = (baseUrl ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+};
+
 const persist = () => {
   const env = getReplicaPersistEnv();
   if (env) void useCustomTTSStore.getState().saveCustomTTSServices(env);
@@ -87,11 +97,16 @@ export const useCustomTTSStore = create<CustomTTSState>((set, get) => ({
     // A row pushed while the publisher's CryptoSession was locked carries no
     // apiKey; keep the local one instead of wiping it.
     const lockedBaseUrl = getCanonicalLocalOnlyBaseUrl(remote.id);
+    const resolvedBaseUrl = lockedBaseUrl ?? remote.baseUrl;
+    const baseUrlChanged =
+      !!old && normalizedServiceOrigin(old.baseUrl) !== normalizedServiceOrigin(resolvedBaseUrl);
     const service: CustomTTSService = {
       ...remote,
       ...(lockedBaseUrl ? { baseUrl: lockedBaseUrl } : {}),
-      apiKey: remote.apiKey ?? old?.apiKey,
-      lastSeenCipher: remote.lastSeenCipher ?? old?.lastSeenCipher,
+      apiKey: remote.apiKey ?? (baseUrlChanged ? undefined : old?.apiKey),
+      lastSeenCipher: baseUrlChanged
+        ? remote.lastSeenCipher
+        : (remote.lastSeenCipher ?? old?.lastSeenCipher),
       updatedAt:
         prevDeletedAt > 0 ? Math.max(remote.updatedAt, prevDeletedAt + 1) : remote.updatedAt,
       deletedAt: undefined,

@@ -26,12 +26,12 @@
 
 ---
 
-## 二、后续可选演进方向
+## 二、后续可选演进与 Android 独立版现状
 
-1. **Android 端版本评估与适配**：
-   - 上游 Readest 本身支持 Capacitor / Android 构建，但 `local-voxcpm2` 与 `local-qwen3`（MLX）依赖 Apple Silicon 桌面本地服务。
-   - 若要制作 Android APK，需先与用户确认核心语音架构路线：
-     - **方案 A**：Android 手机直连云端（如 MiniMax / Edge）+ 本地 Android 系统语音；
-     - **方案 B**：Android 手机通过局域网 / 内网穿透连接 Mac 本机跑的 `127.0.0.1:18765` MLX 服务；
-     - 再按“标准流程”规划并实机构建签名测试包。
+1. **Android 独立版（方案 A）已完成并实测交付**：
+   - 包名隔离为 `com.readest.voice.local`（应用名 `Readest Voice`），关闭官方自动更新与 Sentry 上报，可与原版 `com.bilingify.readest` 并存安装在安卓设备。
+   - **TTS 架构（方案 A）**：手机端内置安卓系统语音（`System TTS`）、`Edge TTS` 与设备直连云端 `MiniMax 2.8 Turbo / HD`（HTTPS 直连 `minimaxDirect.ts`，禁止明文 HTTP 与 `307/308` 重定向，零盲目重试防重复计费；移动端不预置仅桌面可用的 `127.0.0.1` MLX 本地音色）。
+   - **密钥体验**：未填密钥时音色列表直接显示引导卡片与一键「去配置 API Key」直达设置编辑页，并默认勾选「同时将 API Key 与接口地址同步到 MiniMax Turbo 和 HD」。
+   - **构建与签名**：个人发布签名密钥存放在仓库外 `~/.local/share/readest-voice/`；构建命令 `pnpm --filter @readest/readest-app build:android-voice`，产出 `target/android-voice/Readest-Voice-arm64.apk`。已在 Android 36 模拟器实机完成启动、导入书籍、单栏窄边距排版、外侧边缘翻页、中央唤起底栏、TTS 零重排播放与 `VoiceControlDashboard` / MiniMax 编辑页跳转验证。
+   - **后续可选扩展（方案 B）**：如后续希望手机在局域网或内网穿透环境下连接家里 Mac 的 `local-voxcpm2` / `local-qwen3`，可基于 `Custom TTS` 新增带鉴权的局域网 HTTPS 网关预置项（不改动当前纯直连方案 A）。
 2. **定期同步上游**：如需拉取 `readest/readest` 新特性，可通过 rebase / merge 引入，注意保留 `isVoiceAppLocal()` 隔离守卫与禁用更新器配置。
