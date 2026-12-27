@@ -3328,6 +3328,8 @@
   "System Heiti": "系统黑体",
   "MiSans L3": "小米兰亭",
   "Kaiti": "楷体",
+  "Collapse Read Aloud bar": "收起播放条",
+  "Show Read Aloud controls": "展开朗读控制条",
   "你好，这是语音朗读试听效果。": "你好，这是语音朗读试听效果。",
   "No voices returned by service": "该语音服务未返回可用音色"
 }

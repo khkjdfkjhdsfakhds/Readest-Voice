@@ -540,4 +540,76 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
     rerender(<TTSMiniPlayer {...makeProps({ visible: true })} />);
     expect(status.inert).toBe(true);
   });
+
+  test('renders collapse chevron and bottom-right corner pill only in Voice builds when collapsed', () => {
+    const onCollapse = vi.fn();
+    const onRevealMiniPlayer = vi.fn();
+    const onInteraction = vi.fn();
+
+    // Standard non-Voice builds never show the collapse button or corner pill even when hidden.
+    const { rerender } = render(
+      <TTSMiniPlayer
+        {...makeProps({
+          visible: false,
+          onCollapse,
+          onRevealMiniPlayer,
+          onInteraction,
+        })}
+      />,
+    );
+    expect(screen.queryByTestId('tts-mini-collapse-btn')).toBeNull();
+    expect(screen.queryByTestId('tts-mini-collapsed-pill')).toBeNull();
+
+    // Voice build visible card exposes collapse chevron without firing onInteraction.
+    window.__READEST_VOICE_APP_LOCAL = true;
+    rerender(
+      <TTSMiniPlayer
+        {...makeProps({
+          visible: true,
+          isPlaying: true,
+          onCollapse,
+          onRevealMiniPlayer,
+          onInteraction,
+        })}
+      />,
+    );
+    expect(screen.queryByTestId('tts-mini-collapsed-pill')).toBeNull();
+    const collapseBtn = screen.getByTestId('tts-mini-collapse-btn');
+    fireEvent.pointerDown(collapseBtn);
+    fireEvent.click(collapseBtn);
+    expect(onCollapse).toHaveBeenCalledOnce();
+    expect(onInteraction).not.toHaveBeenCalled();
+
+    // When visible=false in Voice build, renders compact corner pill that reveals the bar.
+    rerender(
+      <TTSMiniPlayer
+        {...makeProps({
+          visible: false,
+          isPlaying: true,
+          onCollapse,
+          onRevealMiniPlayer,
+          onInteraction,
+        })}
+      />,
+    );
+    const pill = screen.getByTestId('tts-mini-collapsed-pill');
+    expect(pill.getAttribute('data-playing')).toBe('true');
+    fireEvent.click(pill);
+    expect(onRevealMiniPlayer).toHaveBeenCalledOnce();
+
+    // Hides corner pill cleanly while a dock popover is open.
+    readerState.hoveredBookKey = 'b1';
+    readerState.bottomBarTab = 'font';
+    rerender(
+      <TTSMiniPlayer
+        {...makeProps({
+          visible: true,
+          onCollapse,
+          onRevealMiniPlayer,
+          onInteraction,
+        })}
+      />,
+    );
+    expect(screen.queryByTestId('tts-mini-collapsed-pill')).toBeNull();
+  });
 });

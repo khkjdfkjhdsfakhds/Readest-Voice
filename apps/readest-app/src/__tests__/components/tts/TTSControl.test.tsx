@@ -10,10 +10,13 @@ vi.mock('@/store/themeStore', () => ({
   useThemeStore: () => ({ safeAreaInsets: { top: 0, right: 0, bottom: 0, left: 0 } }),
 }));
 
+const readerStoreState = {
+  viewStates: {},
+  hoveredBookKey: '',
+};
 vi.mock('@/store/readerStore', () => ({
   useReaderStore: storeHook(() => ({
-    viewStates: {},
-    hoveredBookKey: '',
+    ...readerStoreState,
     getViewSettings: () => ({ isEink: false, rtl: false, ...viewSettings }),
   })),
 }));
@@ -57,6 +60,9 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
     skipInterval,
     onHighlight,
     onPointerHoverChange,
+    onCollapse,
+    onRevealMiniPlayer,
+    onInteraction,
   }: {
     onExpand: () => void;
     onOpenVoices?: () => void;
@@ -65,6 +71,9 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
     skipInterval?: number;
     onHighlight?: () => void;
     onPointerHoverChange: (inside: boolean) => void;
+    onCollapse?: () => void;
+    onRevealMiniPlayer?: () => void;
+    onInteraction?: () => void;
   }) => (
     <div
       data-testid='mini-player'
@@ -93,6 +102,36 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
           onClick={(e) => {
             e.stopPropagation();
             onHighlight();
+          }}
+        />
+      )}
+      {onCollapse && (
+        <button
+          type='button'
+          aria-label='mini-collapse'
+          onClick={(e) => {
+            e.stopPropagation();
+            onCollapse();
+          }}
+        />
+      )}
+      {onRevealMiniPlayer && (
+        <button
+          type='button'
+          aria-label='mini-reveal'
+          onClick={(e) => {
+            e.stopPropagation();
+            onRevealMiniPlayer();
+          }}
+        />
+      )}
+      {onInteraction && (
+        <button
+          type='button'
+          aria-label='mini-interact'
+          onClick={(e) => {
+            e.stopPropagation();
+            onInteraction();
           }}
         />
       )}
@@ -212,9 +251,12 @@ describe('TTSControl', () => {
   });
 
   afterEach(() => {
+    delete window.__READEST_VOICE_APP_LOCAL;
+    readerStoreState.hoveredBookKey = '';
     cleanup();
     vi.clearAllMocks();
     delete viewSettings['paragraphMode'];
+    delete viewSettings['ttsPlayerStyle'];
   });
 
   test('mounts the mini player while a session is active', () => {
@@ -447,5 +489,45 @@ describe('TTSControl', () => {
     expect(ttsState['refreshTtsLang']).not.toHaveBeenCalled();
     expect(screen.queryByTestId('voice-dashboard-mock')).toBeNull();
     expect(screen.queryByTestId('tts-player-sheet-mock')).toBeNull();
+  });
+
+  test('Voice build minimal player auto-hides after 4s, collapses manually, and wakes on corner reveal or HUD toggle', () => {
+    vi.useFakeTimers();
+    window.__READEST_VOICE_APP_LOCAL = true;
+    viewSettings['ttsPlayerStyle'] = 'minimal';
+    try {
+      const { rerender } = render(<TTSControl bookKey='b1' gridInsets={gridInsets} />);
+      expect(screen.getByTestId('mini-player').getAttribute('data-visible')).toBe('true');
+
+      // Auto-hides after 4s of inactivity.
+      act(() => {
+        vi.advanceTimersByTime(4000);
+      });
+      expect(screen.getByTestId('mini-player').getAttribute('data-visible')).toBe('false');
+
+      // Corner pill reveals bar and user interaction resets timer.
+      fireEvent.click(screen.getByLabelText('mini-reveal'));
+      expect(screen.getByTestId('mini-player').getAttribute('data-visible')).toBe('true');
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      fireEvent.click(screen.getByLabelText('mini-interact'));
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(screen.getByTestId('mini-player').getAttribute('data-visible')).toBe('true');
+
+      // Manual collapse hides immediately even while pointer was inside.
+      fireEvent.pointerEnter(screen.getByTestId('mini-player'));
+      fireEvent.click(screen.getByLabelText('mini-collapse'));
+      expect(screen.getByTestId('mini-player').getAttribute('data-visible')).toBe('false');
+
+      // Opening page HUD clears manual collapse and reveals the mini player.
+      readerStoreState.hoveredBookKey = 'b1';
+      rerender(<TTSControl bookKey='b1' gridInsets={gridInsets} />);
+      expect(screen.getByTestId('mini-player').getAttribute('data-visible')).toBe('true');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

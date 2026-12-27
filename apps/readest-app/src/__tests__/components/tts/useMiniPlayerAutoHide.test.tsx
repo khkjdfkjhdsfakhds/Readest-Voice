@@ -35,6 +35,7 @@ describe('useMiniPlayerAutoHide', () => {
   });
 
   afterEach(() => {
+    delete window.__READEST_VOICE_APP_LOCAL;
     cleanup();
     vi.useRealTimers();
   });
@@ -346,5 +347,67 @@ describe('useMiniPlayerAutoHide', () => {
     mounted = true;
     rerender();
     expect(result.current).toBe(true);
+  });
+
+  describe('Readest Voice auto-hide', () => {
+    beforeEach(() => {
+      window.__READEST_VOICE_APP_LOCAL = true;
+    });
+
+    it('auto-hides the minimal player after 4s in Voice builds', () => {
+      const { result } = renderHook(() => useMiniPlayerAutoHide(BOOK, 'minimal', true));
+      expect(result.current).toBe(true);
+
+      act(() => {
+        vi.advanceTimersByTime(3999);
+      });
+      expect(result.current).toBe(true);
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(result.current).toBe(false);
+    });
+
+    it('supports manual collapse and re-reveal via interactionNonce with a fresh 4s countdown', () => {
+      let interactionNonce = 0;
+      let manuallyCollapsed = false;
+      const { result, rerender } = renderHook(() =>
+        useMiniPlayerAutoHide(BOOK, 'minimal', true, false, false, {
+          interactionNonce,
+          manuallyCollapsed,
+        }),
+      );
+      expect(result.current).toBe(true);
+
+      // Manual collapse hides immediately.
+      manuallyCollapsed = true;
+      rerender();
+      expect(result.current).toBe(false);
+
+      // Clicking the corner pill clears manual collapse and bumps interactionNonce.
+      manuallyCollapsed = false;
+      interactionNonce = 1;
+      rerender();
+      expect(result.current).toBe(true);
+
+      // Interacting mid-countdown restarts the 4s timer.
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(result.current).toBe(true);
+
+      interactionNonce = 2;
+      rerender();
+      act(() => {
+        vi.advanceTimersByTime(3999);
+      });
+      expect(result.current).toBe(true);
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(result.current).toBe(false);
+    });
   });
 });

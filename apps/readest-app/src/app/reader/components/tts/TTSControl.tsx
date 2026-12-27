@@ -30,6 +30,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   const _ = useTranslation();
   const { safeAreaInsets } = useThemeStore();
   const getViewSettings = useReaderStore((s) => s.getViewSettings);
+  const hoveredBookKey = useReaderStore((s) => s.hoveredBookKey);
   const settings = useSettingsStore((s) => s.settings);
   useBookViewState(bookKey);
 
@@ -38,6 +39,8 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   const [voiceGroups, setVoiceGroups] = useState<TTSVoicesGroup[]>([]);
   const [catalogSyncTick, setCatalogSyncTick] = useState(0);
   const [miniPlayerHovered, setMiniPlayerHovered] = useState(false);
+  const [miniPlayerInteractionNonce, setMiniPlayerInteractionNonce] = useState(0);
+  const [miniPlayerManuallyCollapsed, setMiniPlayerManuallyCollapsed] = useState(false);
   const [shouldMountBackButton, setShouldMountBackButton] = useState(false);
   const [isBackButtonVisible, setIsBackButtonVisible] = useState(false);
 
@@ -82,6 +85,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   const handleHighlight = tts.getController()?.supportsPassageHighlight
     ? tts.handleHighlight
     : undefined;
+  const isVoiceBuild = isVoiceAppLocal();
   const miniPlayerMounted = tts.showIndicator && !showPlayerSheet;
   const buffering = !tts.ttsClientsInited || tts.buffering;
   const miniPlayerVisible = useMiniPlayerAutoHide(
@@ -90,12 +94,39 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     miniPlayerMounted,
     buffering,
     miniPlayerHovered,
+    {
+      interactionNonce: miniPlayerInteractionNonce,
+      manuallyCollapsed: miniPlayerManuallyCollapsed,
+    },
   );
   // A card unmounted under the pointer (the sheet replaced it) never reports
   // pointerleave: drop the hold, or the card would never auto-hide again.
   useEffect(() => {
     if (!miniPlayerMounted) setMiniPlayerHovered(false);
   }, [miniPlayerMounted]);
+
+  const hudShown = hoveredBookKey === bookKey;
+  const prevHudShownRef = useRef(hudShown);
+  useEffect(() => {
+    const becameHudShown = hudShown && !prevHudShownRef.current;
+    prevHudShownRef.current = hudShown;
+    if (!miniPlayerMounted || becameHudShown) {
+      setMiniPlayerManuallyCollapsed(false);
+    }
+  }, [miniPlayerMounted, hudShown]);
+
+  const handleCollapseMiniPlayer = () => {
+    setMiniPlayerHovered(false);
+    setMiniPlayerManuallyCollapsed(true);
+  };
+  const handleRevealMiniPlayer = () => {
+    setMiniPlayerManuallyCollapsed(false);
+    setMiniPlayerInteractionNonce((n) => n + 1);
+  };
+  const handleMiniPlayerInteraction = () => {
+    setMiniPlayerManuallyCollapsed(false);
+    setMiniPlayerInteractionNonce((n) => n + 1);
+  };
 
   useEffect(() => {
     if (!tts.showIndicator) return;
@@ -274,6 +305,9 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           onHighlight={handleHighlight}
           onGetPlaybackInfo={tts.handleGetPlaybackInfo}
           onPointerHoverChange={setMiniPlayerHovered}
+          onCollapse={isVoiceBuild ? handleCollapseMiniPlayer : undefined}
+          onRevealMiniPlayer={isVoiceBuild ? handleRevealMiniPlayer : undefined}
+          onInteraction={isVoiceBuild ? handleMiniPlayerInteraction : undefined}
         />
       )}
       {showPlayerSheet && isVoiceAppLocal() && (
