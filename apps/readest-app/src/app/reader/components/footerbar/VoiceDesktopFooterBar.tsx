@@ -12,6 +12,7 @@ import {
 import { TbColumns2 } from 'react-icons/tb';
 import { VscSymbolColor } from 'react-icons/vsc';
 import { useBookViewState } from '@/app/reader/hooks/useBookViewState';
+import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useReaderStore } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
@@ -22,7 +23,7 @@ import { dismissBookHud } from '../../utils/hud';
 import PageJumpInput from './PageJumpInput';
 import VoiceFooterPopovers from './VoiceFooterPopovers';
 import type { FooterBarChildProps } from './types';
-import { getNavigationIcon } from './utils';
+import { ANDROID_BOTTOM_INSET, getNavigationIcon } from './utils';
 
 const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
   bookKey,
@@ -37,6 +38,7 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
   onCloseHud,
 }) => {
   const _ = useTranslation();
+  const { appService } = useEnv();
   const hoveredBookKey = useReaderStore((s) => s.hoveredBookKey);
   const setHoveredBookKey = useReaderStore((s) => s.setHoveredBookKey);
   const dismissHud = useReaderStore((s) => s.dismissHud);
@@ -192,13 +194,16 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
       ref={wrapperRef}
       dir={viewSettings?.rtl ? 'rtl' : 'ltr'}
       onKeyDown={handleWrapperKeyDown}
-      className={clsx(
-        'hidden w-full flex-col items-center',
-        !forceMobileLayout && 'sm:flex',
-        'pointer-events-none',
-      )}
+      className='pointer-events-none flex w-full flex-col items-center'
       style={{
         ...getHorizontalInsetStyle(gridInsets, hasNavigationButtons, 16),
+        ...(forceMobileLayout || appService?.isAndroidApp
+          ? {
+              paddingBottom: appService?.isAndroidApp
+                ? `calc(${ANDROID_BOTTOM_INSET} + 6px)`
+                : `${gridInsets.bottom * 0.33 + 6}px`,
+            }
+          : {}),
       }}
     >
       {isVisible && (actionTab === 'font' || actionTab === 'theme' || actionTab === 'pageTurn') && (
@@ -207,9 +212,9 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
       <div
         data-voice-footer-dock=''
         className={clsx(
-          'w-[min(740px,calc(100%-2rem))] mx-auto mb-3 rounded-2xl border border-base-content/10',
+          'w-[min(740px,calc(100%-1rem))] sm:w-[min(740px,calc(100%-2rem))] mx-auto mb-2 sm:mb-3 rounded-2xl border border-base-content/10',
           'not-eink:bg-base-100/95 not-eink:backdrop-blur-md eink:bg-base-100 eink:border-base-content',
-          'shadow-xl px-4 py-2.5 flex flex-col gap-2',
+          'shadow-xl px-2.5 sm:px-4 py-2 sm:py-2.5 flex flex-col gap-2',
           isVisible ? 'pointer-events-auto' : 'pointer-events-none',
         )}
       >
@@ -301,7 +306,7 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
         </div>
 
         {/* Bottom 6-button action row */}
-        <div className='grid grid-cols-6 gap-1 pt-0.5'>
+        <div className='grid grid-cols-6 gap-0.5 pt-0.5 sm:gap-1'>
           {actionItems.map(({ id, label, icon, active, onClick }) => (
             <button
               key={id}
@@ -312,7 +317,7 @@ const VoiceDesktopFooterBar: React.FC<FooterBarChildProps> = ({
               }
               onClick={onClick}
               className={clsx(
-                'flex flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 px-1 text-[11px] font-medium transition-colors',
+                'flex flex-col items-center justify-center gap-0.5 rounded-xl px-0.5 py-1.5 text-[10px] font-medium transition-colors sm:px-1 sm:text-[11px]',
                 active
                   ? 'bg-primary/12 text-primary eink-inverted'
                   : 'text-base-content/75 hover:bg-base-content/8 hover:text-base-content',

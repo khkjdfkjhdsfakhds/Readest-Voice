@@ -24,8 +24,10 @@ import { getOSPlatform, isCJKEnv } from '@/utils/misc';
 import { getSysFontsList } from '@/utils/bridge';
 import { isCJKStr } from '@/utils/lang';
 import { isTauriAppPlatform } from '@/services/environment';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { useResetViewSettings } from '@/hooks/useResetSettings';
 import { saveViewSettings } from '@/helpers/settings';
+import { GENERIC_FONT_FAMILIES } from '@/utils/style';
 import type { ViewSettings } from '@/types/book';
 import { SettingsPanelPanelProp } from './SettingsDialog';
 import {
@@ -62,6 +64,8 @@ interface FontFaceProps {
 }
 
 const handleFontFaceFont = (option: string, family: string) => {
+  const lower = (option ?? '').trim().toLowerCase();
+  if (GENERIC_FONT_FAMILIES.has(lower)) return lower;
   return `'${option}', ${family}`;
 };
 
@@ -80,6 +84,8 @@ const FontFace = ({
   'data-setting-id': settingId,
 }: FontFaceProps) => {
   const _ = useTranslation();
+  const formatOptionLabel = (option: string) =>
+    option === 'sans-serif' ? _('System Heiti') : _(option);
   return (
     <div
       className={clsx('flex h-14 items-center justify-between pe-4', className)}
@@ -88,7 +94,7 @@ const FontFace = ({
       <SettingLabel className='min-w-10'>{label}</SettingLabel>
       <FontDropdown
         family={family}
-        options={options.map((option) => ({ option, label: _(option) }))}
+        options={options.map((option) => ({ option, label: formatOptionLabel(option) }))}
         moreOptions={moreOptions?.map((option) => ({ option, label: option })) ?? []}
         selected={selected}
         onSelect={onSelect}
@@ -284,11 +290,11 @@ const FontPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset 
   const handleFontFamilyFont = (option: string) => {
     switch (option) {
       case 'Serif':
-        return `'${serifFont}', serif`;
+        return handleFontFaceFont(serifFont, 'serif');
       case 'Sans-serif':
-        return `'${sansSerifFont}', sans-serif`;
+        return handleFontFaceFont(sansSerifFont, 'sans-serif');
       case 'Monospace':
-        return `'${monospaceFont}', monospace`;
+        return handleFontFaceFont(monospaceFont, 'monospace');
       default:
         return '';
     }
@@ -315,6 +321,11 @@ const FontPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset 
       data-setting-id={`settings.font.ignorePublisherFonts.${family}`}
     />
   );
+
+  const includeSystemHeitiOption =
+    (osPlatform === 'android' && isVoiceAppLocal()) ||
+    sansSerifFont === 'sans-serif' ||
+    defaultCJKFont === 'sans-serif';
 
   if (fontPanelView === 'custom-fonts') {
     return (
@@ -394,6 +405,7 @@ const FontPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset 
             family='sans-serif'
             label={_('Sans-Serif Font')}
             options={[
+              ...(includeSystemHeitiOption ? ['sans-serif'] : []),
               ...customFonts,
               ...SANS_SERIF_FONTS.filter(filterNonFreeFonts),
               ...CJK_SANS_SERIF_FONTS,
@@ -422,7 +434,7 @@ const FontPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset 
           <FontFace
             family='serif'
             label={_('CJK Font')}
-            options={CJKFonts}
+            options={[...(includeSystemHeitiOption ? ['sans-serif'] : []), ...CJKFonts]}
             selected={defaultCJKFont}
             onSelect={setDefaultCJKFont}
             data-setting-id='settings.font.cjkFont'

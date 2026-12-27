@@ -170,7 +170,7 @@ describe('Phase 3 raw pre-merge migration in settingsService.loadSettings', () =
     localStorage.clear();
   });
 
-  it('upgrades untouched Phase 2 defaults, stamps voiceUiProfileVersion=3, and saves idempotently', async () => {
+  it('upgrades untouched Phase 2 defaults, stamps voiceUiProfileVersion=4, and saves idempotently', async () => {
     vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
 
     const phase2Disk = {
@@ -207,7 +207,7 @@ describe('Phase 3 raw pre-merge migration in settingsService.loadSettings', () =
     const { ctx, files, writeCalls } = makeContext(phase2Disk);
     const first = await loadSettings(ctx);
 
-    expect(first.voiceUiProfileVersion).toBe(3);
+    expect(first.voiceUiProfileVersion).toBe(4);
     expect(first.globalViewSettings).toMatchObject({
       serifFont: 'Songti SC',
       defaultFontSize: 17,
@@ -230,13 +230,13 @@ describe('Phase 3 raw pre-merge migration in settingsService.loadSettings', () =
 
     expect(writeCalls.some((w) => w.path === SETTINGS_FILENAME)).toBe(true);
     const savedOnDisk = JSON.parse(files.get(SETTINGS_FILENAME)!) as SystemSettings;
-    expect(savedOnDisk.voiceUiProfileVersion).toBe(3);
+    expect(savedOnDisk.voiceUiProfileVersion).toBe(4);
     expect(savedOnDisk.globalViewSettings.compactMarginLeftPx).toBe(64);
 
-    // Reloading again does NOT re-write when already at voiceUiProfileVersion=3.
+    // Reloading again does NOT re-write when already at voiceUiProfileVersion=4.
     writeCalls.length = 0;
     const second = await loadSettings(ctx);
-    expect(second.voiceUiProfileVersion).toBe(3);
+    expect(second.voiceUiProfileVersion).toBe(4);
     expect(writeCalls).toEqual([]);
   });
 
@@ -252,7 +252,7 @@ describe('Phase 3 raw pre-merge migration in settingsService.loadSettings', () =
     });
 
     const loaded = await loadSettings(ctx);
-    expect(loaded.voiceUiProfileVersion).toBe(3);
+    expect(loaded.voiceUiProfileVersion).toBe(4);
     expect(loaded.globalViewSettings.compactMarginLeftPx).toBe(64);
     expect(loaded.globalViewSettings.compactMarginRightPx).toBe(64);
     expect(loaded.globalViewSettings.clickTurnZone).toBe('edge');
@@ -290,7 +290,7 @@ describe('Phase 3 raw pre-merge migration in settingsService.loadSettings', () =
     const { ctx } = makeContext(customRaw);
     const loaded = await loadSettings(ctx);
 
-    expect(loaded.voiceUiProfileVersion).toBe(3);
+    expect(loaded.voiceUiProfileVersion).toBe(4);
     expect(loaded.globalViewSettings).toMatchObject(snapshot.globalViewSettings);
   });
 
@@ -385,21 +385,21 @@ describe('Phase 3 raw pre-merge migration in settingsService.loadSettings', () =
     expect(loaded.globalViewSettings.clickTurnZone).toBe('wide');
   });
 
-  it('starts fresh installs at voiceUiProfileVersion=3 without running migration or writing solely for migration', async () => {
+  it('starts fresh installs at voiceUiProfileVersion=4 without running migration or writing solely for migration', async () => {
     vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
 
-    // 1. Real empty-disk fresh install starts at v3 with Phase 3 defaults and writes idempotently
+    // 1. Real empty-disk fresh install starts at v4 with Phase 3 defaults and writes idempotently
     const { ctx: freshCtx, writeCalls: freshWrites } = makeContext(undefined);
     const freshLoaded = await loadSettings(freshCtx);
-    expect(freshLoaded.voiceUiProfileVersion).toBe(3);
+    expect(freshLoaded.voiceUiProfileVersion).toBe(4);
     expect(freshLoaded.globalViewSettings).toMatchObject(getVoiceDefaultViewSettings());
     freshWrites.length = 0;
     const reloaded = await loadSettings(freshCtx);
-    expect(reloaded.voiceUiProfileVersion).toBe(3);
+    expect(reloaded.voiceUiProfileVersion).toBe(4);
     expect(freshWrites).toEqual([]);
 
     // 2. When device IDs, bookshelves, and presets do not require persistence, fresh install
-    // without a settings file must perform ZERO writes (no write purely due to Phase 3 migration).
+    // without a settings file must perform ZERO writes (no write purely due to migration).
     const origKosyncId = DEFAULT_SYSTEM_SETTINGS.kosync!.deviceId;
     const origBookorbitId = DEFAULT_SYSTEM_SETTINGS.bookorbit!.deviceId;
     const origReplicaId = DEFAULT_SYSTEM_SETTINGS.replicaDeviceId;
@@ -412,7 +412,7 @@ describe('Phase 3 raw pre-merge migration in settingsService.loadSettings', () =
     try {
       const { ctx, writeCalls } = makeContext(undefined);
       const loaded = await loadSettings(ctx);
-      expect(loaded.voiceUiProfileVersion).toBe(3);
+      expect(loaded.voiceUiProfileVersion).toBe(4);
       expect(loaded.globalViewSettings).toMatchObject(getVoiceDefaultViewSettings());
       expect(writeCalls).toEqual([]);
     } finally {
@@ -626,7 +626,7 @@ describe('Phase 3 horizontal column geometry and zero-edge-clipping audit', () =
     expect(animatedOnly.globalViewSettings.pageTurnStyle).toBe('push');
   });
 
-  it('uses mobile narrow single-column margins and skips desktop 64px upgrade on mobile Voice builds', async () => {
+  it('uses crisp Heiti mobile defaults (sans-serif, overrideFont: true, 15px base font) and upgrades untouched v3 mobile settings cleanly to v4', async () => {
     vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
 
     const { fs } = makeContext();
@@ -645,26 +645,90 @@ describe('Phase 3 horizontal column geometry and zero-edge-clipping audit', () =
       spreadMode: 'none',
       marginLeftPx: 18,
       marginRightPx: 18,
+      compactMarginLeftPx: 18,
+      compactMarginRightPx: 18,
       marginTopPx: 44,
       marginBottomPx: 44,
-      overrideFont: false,
-      defaultFontSize: 18,
+      defaultFont: 'Sans-serif',
+      sansSerifFont: 'sans-serif',
+      serifFont: 'Source Han Serif CN',
+      defaultCJKFont: 'sans-serif',
+      overrideFont: true,
+      defaultFontSize: 15,
+      lineHeight: 1.85,
       clickTurnZone: 'edge',
       animated: true,
       pageTurnStyle: 'slide',
       ttsPlayerStyle: 'minimal',
     });
 
-    // Reloading legacy pre-v3 settings on mobile must NOT overwrite mobile margins with desktop 64px.
-    const { fs: legacyFs } = makeContext({
+    // Upgrading an untouched v3 Android install applies v4 Heiti typography & never applies desktop 64px margins.
+    const { fs: v3MobileFs, writeCalls: v3Writes } = makeContext({
       version: 1,
+      voiceUiProfileVersion: 3,
       globalViewSettings: {
-        marginLeftPx: 16,
-        marginRightPx: 16,
+        overrideFont: false,
+        defaultFont: 'Sans-serif',
+        sansSerifFont: 'Roboto',
+        serifFont: 'Bitter',
+        defaultCJKFont: 'LXGW WenKai GB Screen',
+        defaultFontSize: 18,
+        lineHeight: 1.8,
+        marginLeftPx: 18,
+        marginRightPx: 18,
+        compactMarginLeftPx: 16,
+        compactMarginRightPx: 16,
       },
     });
-    const loadedMobile = await loadSettings({ ...mobileCtx, fs: legacyFs });
-    expect(loadedMobile.globalViewSettings.marginLeftPx).toBe(16);
-    expect(loadedMobile.globalViewSettings.marginRightPx).toBe(16);
+    const migratedMobile = await loadSettings({ ...mobileCtx, fs: v3MobileFs });
+    expect(migratedMobile.voiceUiProfileVersion).toBe(4);
+    expect(migratedMobile.globalViewSettings).toMatchObject({
+      overrideFont: true,
+      defaultFont: 'Sans-serif',
+      sansSerifFont: 'sans-serif',
+      serifFont: 'Source Han Serif CN',
+      defaultCJKFont: 'sans-serif',
+      defaultFontSize: 15,
+      lineHeight: 1.85,
+      marginLeftPx: 18,
+      marginRightPx: 18,
+      compactMarginLeftPx: 18,
+      compactMarginRightPx: 18,
+    });
+    // Reloading v4 again performs zero redundant writes.
+    v3Writes.length = 0;
+    const reloadedV4 = await loadSettings({ ...mobileCtx, fs: v3MobileFs });
+    expect(reloadedV4.voiceUiProfileVersion).toBe(4);
+    expect(v3Writes).toEqual([]);
+
+    // Explicit mobile user customizations survive v3->v4 migration intact.
+    const { fs: customMobileFs } = makeContext({
+      version: 1,
+      voiceUiProfileVersion: 3,
+      globalViewSettings: {
+        defaultFont: 'Serif',
+        serifFont: 'KingHwa_OldSong',
+        defaultCJKFont: 'Noto Serif SC',
+        defaultFontSize: 20,
+        lineHeight: 2.0,
+        marginLeftPx: 24,
+        marginRightPx: 24,
+        compactMarginLeftPx: 24,
+        compactMarginRightPx: 24,
+      },
+    });
+    const preservedCustom = await loadSettings({ ...mobileCtx, fs: customMobileFs });
+    expect(preservedCustom.voiceUiProfileVersion).toBe(4);
+    expect(preservedCustom.globalViewSettings).toMatchObject({
+      defaultFont: 'Serif',
+      serifFont: 'KingHwa_OldSong',
+      defaultCJKFont: 'Noto Serif SC',
+      defaultFontSize: 20,
+      lineHeight: 2.0,
+      marginLeftPx: 24,
+      marginRightPx: 24,
+      compactMarginLeftPx: 24,
+      compactMarginRightPx: 24,
+    });
   });
 });

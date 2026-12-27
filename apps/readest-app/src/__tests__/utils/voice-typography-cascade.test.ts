@@ -8,11 +8,13 @@ import { getDefaultViewSettings } from '@/services/settingsService';
 import {
   getBaseFontFamily,
   getBaseFontSize,
+  getFontFamilies,
   getOverlayerBlendMode,
   getStyles,
   getThemeCode,
   transformStylesheet,
 } from '@/utils/style';
+import type { ViewSettings } from '@/types/book';
 import type { FileSystem } from '@/types/system';
 
 async function extractStyleCssFromEpub(epubBlob: Blob): Promise<string> {
@@ -269,5 +271,52 @@ describe('Readest Voice typography cascade across real TXT, DOCX, and EPUB style
     expect(darkMode).toBe('screen');
     const darkHighlightedBg = blend(darkTheme.bg, highlightHex, 'screen');
     expect(tinycolor.readability(darkTheme.fg, darkHighlightedBg)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('emits unquoted generic sans-serif and scaled 18.75px body font for Android mobile Voice defaults', () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (Linux; Android 15; M098FE) AppleWebKit/537.36 Chrome/130.0 Mobile',
+      configurable: true,
+    });
+    Object.defineProperty(navigator, 'platform', {
+      value: 'Linux armv8l',
+      configurable: true,
+    });
+    try {
+      const mobileVs = getDefaultViewSettings({
+        fs: {} as FileSystem,
+        isMobile: true,
+        isAndroidApp: true,
+        isDesktopApp: false,
+        isEink: false,
+        isAppDataSandbox: true,
+      });
+      const css = getStyles(mobileVs, getThemeCode());
+      expect(getBaseFontFamily(mobileVs).startsWith('sans-serif, ')).toBe(true);
+      expect(css).toContain('--sans-serif: sans-serif, ');
+      expect(css).not.toContain('--sans-serif: "sans-serif"');
+      expect(css).toContain('font-size: 18.75px !important');
+      expect(css).toContain('font-family: var(--sans-serif) !important');
+    } finally {
+      if (originalPlatform) {
+        Object.defineProperty(navigator, 'platform', originalPlatform);
+      }
+    }
+  });
+
+  it('tolerates partial ViewSettings with missing font fields in getFontFamilies and getBaseFontFamily', () => {
+    const partialSettings = {
+      defaultFont: undefined,
+      serifFont: undefined,
+      sansSerifFont: 'sans-serif',
+      monospaceFont: '',
+      defaultCJKFont: undefined,
+    } as unknown as ViewSettings;
+
+    const families = getFontFamilies(partialSettings);
+    expect(families.serif).not.toContain('undefined');
+    expect(families.sans.startsWith('sans-serif, ')).toBe(true);
+    expect(getBaseFontFamily(partialSettings).startsWith('sans-serif, ')).toBe(true);
   });
 });

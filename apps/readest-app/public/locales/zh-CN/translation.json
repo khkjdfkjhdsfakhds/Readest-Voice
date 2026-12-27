@@ -3325,6 +3325,9 @@
   "MiniMax API key is invalid or expired — update it in settings": "MiniMax API Key 无效或已过期，请在设置中更新",
   "Configure API Key": "去配置 API Key",
   "Direct MiniMax API requires HTTPS (https://)": "直连 MiniMax 必须使用 HTTPS (https://)",
+  "System Heiti": "系统黑体",
+  "MiSans L3": "小米兰亭",
+  "Kaiti": "楷体",
   "你好，这是语音朗读试听效果。": "你好，这是语音朗读试听效果。",
   "No voices returned by service": "该语音服务未返回可用音色"
 }

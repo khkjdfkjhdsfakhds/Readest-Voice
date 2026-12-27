@@ -234,6 +234,7 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
     saveSettingsMock.mockClear();
     saveBookConfigMock.mockClear();
     appServiceMock.isMobile = false;
+    appServiceMock.isAndroidApp = false;
     delete window.__READEST_VOICE_APP_LOCAL;
     vi.unstubAllEnvs();
   });
@@ -270,17 +271,17 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
     );
 
     const voiceFooter = screen.getByRole('contentinfo', { name: 'Footer Bar' });
-    expect(voiceFooter.className).toContain('sm:h-auto');
-    expect(voiceFooter.className).toContain('sm:bg-transparent');
-    expect(voiceFooter.className).toContain('sm:border-none');
-    expect(voiceFooter.className).toContain('sm:shadow-none');
-    expect(voiceFooter.className).toContain('sm:pointer-events-none');
+    expect(voiceFooter.className).toContain('h-auto');
+    expect(voiceFooter.className).toContain('bg-transparent');
+    expect(voiceFooter.className).toContain('border-none');
+    expect(voiceFooter.className).toContain('shadow-none');
+    expect(voiceFooter.className).toContain('pointer-events-none');
 
     const dock = voiceFooter.querySelector('[data-voice-footer-dock]') as HTMLElement;
     expect(dock).not.toBeNull();
     expect(dock.className).toContain('pointer-events-auto');
-    // MobileFooterBar stays mounted alongside VoiceDesktopFooterBar for responsive resize
-    expect(voiceFooter.querySelector('.footerbar-font-mobile')).not.toBeNull();
+    // Voice builds unify around the WeRead dock/popover UX across both desktop and mobile.
+    expect(voiceFooter.querySelector('.footerbar-font-mobile')).toBeNull();
     expect(voiceFooter.querySelector('div.sm\\:flex.h-8')).toBeNull();
   });
 
@@ -1032,6 +1033,11 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
       'Kaiti SC',
       'Yuanti SC',
       'Heiti SC',
+      'System Heiti',
+      'MiSans L3',
+      'Source Han Serif CN',
+      'LXGW WenKai GB Screen',
+      'Kaiti',
       'Book Default',
       'Line Spacing',
       'Outer Margin',
@@ -1304,5 +1310,85 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
     fireEvent.click(pageTurnPopover.getByRole('radio', { name: 'Two Columns' }));
     expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.spreadMode).toBe('auto');
     expect(view.renderer.setAttribute).toHaveBeenCalledWith('spread', 'auto');
+  });
+
+  it('unifies mobile Voice builds around the 6-tab WeRead dock, Android font/margin presets, and portrait 2-mode layout', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    appServiceMock.isMobile = true;
+    appServiceMock.isAndroidApp = true;
+    Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+
+    setupStores({
+      viewSettingsOverrides: {
+        maxColumnCount: 1,
+        marginLeftPx: 18,
+        marginRightPx: 18,
+        compactMarginLeftPx: 18,
+        compactMarginRightPx: 18,
+        defaultFontSize: 15,
+        sansSerifFont: 'sans-serif',
+        defaultCJKFont: 'sans-serif',
+        overrideFont: true,
+      },
+    });
+    useReaderStore.setState({ bottomBarTab: 'font' });
+
+    const { container, rerender } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+
+    const footer = screen.getByRole('contentinfo', { name: 'Footer Bar' });
+    expect(footer.querySelector('.footerbar-font-mobile')).toBeNull();
+    const dock = footer.querySelector('[data-voice-footer-dock]') as HTMLElement;
+    expect(dock).not.toBeNull();
+
+    const fontPopover = within(
+      container.querySelector('[data-voice-footer-popover="font"]') as HTMLElement,
+    );
+    expect(fontPopover.getByRole('button', { name: 'System Heiti' })).toBeTruthy();
+    expect(fontPopover.getByRole('button', { name: 'MiSans L3' })).toBeTruthy();
+    expect(fontPopover.getByRole('button', { name: 'Source Han Serif CN' })).toBeTruthy();
+    expect(fontPopover.getByRole('button', { name: 'LXGW WenKai GB Screen' })).toBeTruthy();
+    expect(fontPopover.getByRole('button', { name: 'Kaiti' })).toBeTruthy();
+    expect(fontPopover.getByText('18px')).toBeTruthy();
+
+    fireEvent.click(fontPopover.getByRole('button', { name: 'Source Han Serif CN' }));
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.serifFont).toBe(
+      'Source Han Serif CN',
+    );
+
+    fireEvent.click(fontPopover.getByRole('button', { name: 'Restore Default Typography' }));
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)).toMatchObject({
+      defaultFont: 'Sans-serif',
+      sansSerifFont: 'sans-serif',
+      defaultCJKFont: 'sans-serif',
+      overrideFont: true,
+      defaultFontSize: 15,
+      compactMarginLeftPx: 18,
+    });
+
+    // Portrait mobile (<600px) PageTurn popover offers Single Column + Vertical Scroll without Two Columns.
+    useReaderStore.setState({ bottomBarTab: 'pageTurn' });
+    rerender(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const portraitPageTurn = within(
+      container.querySelector('[data-voice-footer-popover="pageTurn"]') as HTMLElement,
+    );
+    expect(portraitPageTurn.queryByRole('radio', { name: 'Two Columns' })).toBeNull();
+    expect(portraitPageTurn.getByRole('radio', { name: 'Single Column' })).toBeTruthy();
+    expect(portraitPageTurn.getByRole('radio', { name: 'Vertical Scroll' })).toBeTruthy();
+
+    // Wide Android tablet (>=600px) keeps Two Columns (even on rotation/resize).
+    act(() => {
+      Object.defineProperty(window, 'innerWidth', { value: 800, configurable: true });
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(
+      within(
+        container.querySelector('[data-voice-footer-popover="pageTurn"]') as HTMLElement,
+      ).getByRole('radio', { name: 'Two Columns' }),
+    ).toBeTruthy();
   });
 });

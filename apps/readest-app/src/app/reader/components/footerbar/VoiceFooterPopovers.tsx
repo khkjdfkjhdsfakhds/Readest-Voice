@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { PiGear, PiMoon, PiSun } from 'react-icons/pi';
 import { RiRestartLine } from 'react-icons/ri';
 import { TbCarouselVertical, TbColumns1, TbColumns2, TbSunMoon } from 'react-icons/tb';
@@ -9,7 +9,10 @@ import { useEnv } from '@/context/EnvContext';
 import { saveViewSettings, saveViewSettingsPatch } from '@/helpers/settings';
 import { getCurrentRendererLayout } from '@/hooks/useDuoPose';
 import { useTranslation } from '@/hooks/useTranslation';
-import { getVoiceDefaultTypographyPatch } from '@/services/settingsService';
+import {
+  getVoiceDefaultTypographyPatch,
+  getVoiceMobileTypographyPatch,
+} from '@/services/settingsService';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
@@ -26,7 +29,7 @@ interface VoiceFooterPopoversProps {
   onDismissHud: () => void;
 }
 
-const FONT_SIZE_MIN = 12;
+const FONT_SIZE_MIN = 10;
 const FONT_SIZE_MAX = 28;
 const LINE_HEIGHT_PRESETS = [1.5, 1.85, 2.1] as const;
 const MARGIN_PRESETS = [
@@ -35,12 +38,26 @@ const MARGIN_PRESETS = [
   { id: 'wide', labelKey: _('Wide'), px: 88 },
 ] as const;
 
+const MOBILE_MARGIN_PRESETS = [
+  { id: 'compact', labelKey: _('Compact'), px: 12 },
+  { id: 'comfortable', labelKey: _('Comfortable'), px: 18 },
+  { id: 'wide', labelKey: _('Wide'), px: 28 },
+] as const;
+
 const CJK_FONT_PRESETS = [
   { id: 'PingFang SC', labelKey: _('PingFang SC'), category: 'Sans-serif' as const },
   { id: 'Songti SC', labelKey: _('Songti SC'), category: 'Serif' as const },
   { id: 'Kaiti SC', labelKey: _('Kaiti SC'), category: 'Serif' as const },
   { id: 'Yuanti SC', labelKey: _('Yuanti SC'), category: 'Sans-serif' as const },
   { id: 'Heiti SC', labelKey: _('Heiti SC'), category: 'Sans-serif' as const },
+] as const;
+
+const MOBILE_CJK_FONT_PRESETS = [
+  { id: 'sans-serif', labelKey: _('System Heiti'), category: 'Sans-serif' as const },
+  { id: 'MiSans L3', labelKey: _('MiSans L3'), category: 'Sans-serif' as const },
+  { id: 'Source Han Serif CN', labelKey: _('Source Han Serif CN'), category: 'Serif' as const },
+  { id: 'LXGW WenKai GB Screen', labelKey: _('LXGW WenKai GB Screen'), category: 'Serif' as const },
+  { id: 'Kaiti', labelKey: _('Kaiti'), category: 'Serif' as const },
 ] as const;
 
 const PAGE_TURN_STYLES: ReadonlyArray<{ value: PageTurnStyle; labelKey: string }> = [
@@ -85,17 +102,24 @@ const FontPopoverContent: React.FC<{
   onDismissHud: () => void;
 }> = ({ bookKey, viewSettings, onDismissHud }) => {
   const _ = useTranslation();
-  const { envConfig } = useEnv();
+  const { envConfig, appService } = useEnv();
+  const isMobile = !!appService?.isMobile;
   const setSettingsDialogBookKey = useSettingsStore((s) => s.setSettingsDialogBookKey);
   const setSettingsDialogOpen = useSettingsStore((s) => s.setSettingsDialogOpen);
   const setRequestedPanel = useSettingsStore((s) => s.setRequestedPanel);
 
-  const fontSize = viewSettings?.defaultFontSize ?? 17;
+  const fontSize = viewSettings?.defaultFontSize ?? (isMobile ? 15 : 17);
   const lineHeight = viewSettings?.lineHeight ?? 1.85;
-  const outerMargin = viewSettings?.compactMarginLeftPx ?? viewSettings?.marginLeftPx ?? 64;
+  const outerMargin =
+    viewSettings?.compactMarginLeftPx ?? viewSettings?.marginLeftPx ?? (isMobile ? 18 : 64);
   const columnGap = viewSettings?.columnGapPx ?? 72;
   const paragraphMargin = viewSettings?.paragraphMargin ?? 0.85;
   const showDualColumnGutter = (viewSettings?.maxColumnCount ?? 2) > 1 && !viewSettings?.scrolled;
+  const fontPresets = isMobile ? MOBILE_CJK_FONT_PRESETS : CJK_FONT_PRESETS;
+  const marginPresets = isMobile ? MOBILE_MARGIN_PRESETS : MARGIN_PRESETS;
+  const marginMin = isMobile ? 8 : 24;
+  const marginMax = isMobile ? 48 : 96;
+  const marginStep = isMobile ? 2 : 4;
 
   const activeFontId = !viewSettings?.overrideFont
     ? 'bookDefault'
@@ -126,8 +150,10 @@ const FontPopoverContent: React.FC<{
   };
 
   const handleOuterMarginChange = (px: number) => {
-    const clamped = Math.max(24, Math.min(96, Math.round(px)));
-    const gapPercent = Math.max(6, Math.min(14, Math.round(clamped / 6.4)));
+    const clamped = Math.max(marginMin, Math.min(marginMax, Math.round(px)));
+    const gapPercent = isMobile
+      ? Math.max(2, Math.min(10, Math.round(clamped / 3.6)))
+      : Math.max(6, Math.min(14, Math.round(clamped / 6.4)));
     void saveViewSettingsPatch(
       envConfig,
       bookKey,
@@ -158,7 +184,7 @@ const FontPopoverContent: React.FC<{
 
   const handleRestoreDefaults = () => {
     void saveViewSettingsPatch(envConfig, bookKey, {
-      ...getVoiceDefaultTypographyPatch(),
+      ...(isMobile ? getVoiceMobileTypographyPatch() : getVoiceDefaultTypographyPatch()),
       useBookLayout: false,
     });
   };
@@ -214,7 +240,7 @@ const FontPopoverContent: React.FC<{
       <div className='flex flex-col gap-1.5'>
         <span className='font-medium text-base-content/80'>{_('Fonts')}</span>
         <div className='grid grid-cols-3 gap-1.5'>
-          {CJK_FONT_PRESETS.map(({ id, labelKey, category }) => {
+          {fontPresets.map(({ id, labelKey, category }) => {
             const active = activeFontId === id;
             return (
               <button
@@ -294,7 +320,7 @@ const FontPopoverContent: React.FC<{
         </div>
         <div className='flex items-center gap-2'>
           <div className='flex shrink-0 items-center gap-1'>
-            {MARGIN_PRESETS.map(({ id, labelKey, px }) => {
+            {marginPresets.map(({ id, labelKey, px }) => {
               const active = outerMargin === px;
               return (
                 <button
@@ -314,9 +340,9 @@ const FontPopoverContent: React.FC<{
           </div>
           <input
             type='range'
-            min={24}
-            max={96}
-            step={4}
+            min={marginMin}
+            max={marginMax}
+            step={marginStep}
             aria-label={_('Outer Margin')}
             value={outerMargin}
             onChange={(e) => handleOuterMarginChange(parseInt(e.target.value, 10))}
@@ -485,7 +511,7 @@ const PageTurnPopoverContent: React.FC<{
   viewSettings: ViewSettings | null;
 }> = ({ bookKey, viewSettings }) => {
   const _ = useTranslation();
-  const { envConfig } = useEnv();
+  const { envConfig, appService } = useEnv();
   const bookKeys = useReaderStore((s) => s.bookKeys);
   const getView = useReaderStore((s) => s.getView);
   const getViewSettings = useReaderStore((s) => s.getViewSettings);
@@ -622,8 +648,20 @@ const PageTurnPopoverContent: React.FC<{
     void saveViewSettingsPatch(envConfig, bookKey, patch, false, false);
   };
 
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1024,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  const isNarrowMobilePortrait = !!appService?.isMobile && viewportWidth < 600;
   const layoutOptions = [
-    { id: 'two' as const, label: _('Two Columns'), icon: <TbColumns2 className='h-4 w-4' /> },
+    ...(!isNarrowMobilePortrait
+      ? [{ id: 'two' as const, label: _('Two Columns'), icon: <TbColumns2 className='h-4 w-4' /> }]
+      : []),
     { id: 'single' as const, label: _('Single Column'), icon: <TbColumns1 className='h-4 w-4' /> },
     {
       id: 'scroll' as const,
@@ -643,7 +681,7 @@ const PageTurnPopoverContent: React.FC<{
         <div
           role='radiogroup'
           aria-label={_('Reading Layout')}
-          className='grid grid-cols-3 gap-1.5'
+          className={clsx('grid gap-1.5', isNarrowMobilePortrait ? 'grid-cols-2' : 'grid-cols-3')}
         >
           {layoutOptions.map(({ id, label, icon }) => {
             const active = activeLayoutMode === id;
@@ -760,8 +798,8 @@ const VoiceFooterPopovers: React.FC<VoiceFooterPopoversProps> = ({
     <div
       data-voice-footer-popover={actionTab}
       className={clsx(
-        'pointer-events-auto mb-2.5 w-[min(540px,calc(100%-2rem))] max-h-[min(68vh,540px)] overflow-y-auto',
-        'rounded-2xl border border-base-content/10 shadow-2xl p-4',
+        'pointer-events-auto mb-2.5 w-[min(540px,calc(100%-1rem))] sm:w-[min(540px,calc(100%-2rem))] max-h-[min(64vh,520px)] overflow-y-auto',
+        'rounded-2xl border border-base-content/10 shadow-2xl p-3 sm:p-4',
         'not-eink:bg-base-100/95 not-eink:backdrop-blur-md eink:bg-base-100 eink:border-base-content',
       )}
     >

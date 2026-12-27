@@ -80,15 +80,18 @@ export const getVoiceDefaultViewSettings = (): Partial<ViewSettings> => ({
 });
 
 /**
- * Mobile/Android ViewSettings defaults for standalone Readest Voice:
- * single-column narrow margins + outer 15% edge tap zones + zero-reflow overlay TTS.
+ * Mobile/Android typography patch aligned with macOS Readest Voice (clean Heiti,
+ * comfortable line height, narrow mobile margins, crisp font size under 1.25x scale).
  */
-export const getVoiceMobileViewSettings = (): Partial<ViewSettings> => ({
+export const getVoiceMobileTypographyPatch = (): Partial<ViewSettings> => ({
   defaultFont: 'Sans-serif',
-  overrideFont: false,
+  sansSerifFont: 'sans-serif',
+  serifFont: 'Source Han Serif CN',
+  defaultCJKFont: 'sans-serif',
+  overrideFont: true,
   overrideLayout: false,
-  defaultFontSize: 18,
-  lineHeight: 1.8,
+  defaultFontSize: 15,
+  lineHeight: 1.85,
   paragraphMargin: 0.85,
   textIndent: 2,
   fullJustification: true,
@@ -99,10 +102,18 @@ export const getVoiceMobileViewSettings = (): Partial<ViewSettings> => ({
   marginRightPx: 18,
   compactMarginTopPx: 16,
   compactMarginBottomPx: 16,
-  compactMarginLeftPx: 16,
-  compactMarginRightPx: 16,
+  compactMarginLeftPx: 18,
+  compactMarginRightPx: 18,
   gapPercent: 5,
   columnGapPx: 24,
+});
+
+/**
+ * Mobile/Android ViewSettings defaults for standalone Readest Voice:
+ * single-column narrow margins + outer 15% edge tap zones + zero-reflow overlay TTS.
+ */
+export const getVoiceMobileViewSettings = (): Partial<ViewSettings> => ({
+  ...getVoiceMobileTypographyPatch(),
   maxColumnCount: 1,
   spreadMode: 'none',
   animated: true,
@@ -114,7 +125,7 @@ export const getVoiceMobileViewSettings = (): Partial<ViewSettings> => ({
   ttsHighlightOptions: { style: 'highlight', color: '#3b82f6' },
 });
 
-export const VOICE_UI_PROFILE_VERSION = 3;
+export const VOICE_UI_PROFILE_VERSION = 4;
 
 const PHASE2_TO_PHASE3_SCALARS: ReadonlyArray<{
   key: keyof ViewSettings;
@@ -173,6 +184,48 @@ export function upgradeVoicePhase3Defaults(
   } else {
     view.animated = effectiveRawAnimated;
     view.pageTurnStyle = effectiveRawStyle;
+  }
+}
+
+const MOBILE_PRE_V4_SCALARS: ReadonlyArray<{
+  key: keyof ViewSettings;
+  legacyValues: readonly unknown[];
+}> = [
+  { key: 'overrideFont', legacyValues: [false] },
+  { key: 'sansSerifFont', legacyValues: ['Roboto'] },
+  { key: 'serifFont', legacyValues: ['Bitter'] },
+  { key: 'defaultCJKFont', legacyValues: ['LXGW WenKai GB Screen'] },
+  { key: 'defaultFontSize', legacyValues: [16, 18] },
+  { key: 'lineHeight', legacyValues: [1.6, 1.8] },
+  { key: 'compactMarginLeftPx', legacyValues: [16] },
+  { key: 'compactMarginRightPx', legacyValues: [16] },
+];
+
+/**
+ * Upgrade untouched mobile Voice v3 / upstream defaults to v4 (system Heiti font,
+ * overrideFont: true, 15px base font with 1.85 line height) while preserving
+ * any explicit user font, font size, or margin customizations.
+ */
+export function upgradeVoiceMobileDefaults(
+  settings: SystemSettings,
+  rawSavedViewSettings?: Partial<ViewSettings>,
+): void {
+  const view = settings.globalViewSettings;
+  const mobile = getVoiceMobileTypographyPatch();
+  const raw = rawSavedViewSettings;
+
+  for (const { key, legacyValues } of MOBILE_PRE_V4_SCALARS) {
+    const rawValue = raw?.[key];
+    if (rawValue === undefined || legacyValues.includes(rawValue)) {
+      (view as unknown as Record<string, unknown>)[key] = mobile[key];
+    }
+  }
+
+  if (
+    raw?.defaultFont === undefined ||
+    (raw.defaultFont === 'Serif' && (raw.serifFont === undefined || raw.serifFont === 'Bitter'))
+  ) {
+    view.defaultFont = mobile.defaultFont ?? 'Sans-serif';
   }
 }
 
@@ -343,11 +396,14 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
   let upgradedVoiceProfile = false;
   if (
     isVoiceAppLocal() &&
-    !ctx.isMobile &&
     hasSavedSettings &&
     savedVoiceUiProfileVersion < VOICE_UI_PROFILE_VERSION
   ) {
-    upgradeVoicePhase3Defaults(settings, rawSavedViewSettings);
+    if (ctx.isMobile) {
+      upgradeVoiceMobileDefaults(settings, rawSavedViewSettings);
+    } else if (savedVoiceUiProfileVersion < 3) {
+      upgradeVoicePhase3Defaults(settings, rawSavedViewSettings);
+    }
     settings.voiceUiProfileVersion = VOICE_UI_PROFILE_VERSION;
     upgradedVoiceProfile = true;
   }

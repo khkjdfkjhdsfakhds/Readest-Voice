@@ -377,8 +377,8 @@ const FooterBar: React.FC<FooterBarProps> = ({
 
   const containerClasses = clsx(
     'footer-bar bottom-0 start-0 z-10 flex w-full flex-col',
-    !forceMobileLayout && isVoiceMode
-      ? 'sm:h-auto sm:border-none sm:bg-transparent sm:shadow-none max-sm:shadow-xs max-sm:border-t max-sm:not-eink:border-base-300/50 max-sm:eink:border-base-content'
+    isVoiceMode
+      ? 'h-auto border-none bg-transparent shadow-none justify-end'
       : [
           'shadow-xs not-eink:border-base-300/50 eink:border-base-content border-t',
           !forceMobileLayout && 'sm:h-[52px] sm:bg-base-100 not-eink:sm:border-none',
@@ -392,14 +392,12 @@ const FooterBar: React.FC<FooterBarProps> = ({
       (isUiRtl ? 'rounded-window-bottom-right' : 'rounded-window-bottom-left'),
     isHoveredAnim && 'hover-bar-anim',
     !forceMobileLayout &&
-      (needHorizontalScroll
-        ? [HORIZONTAL_SCROLLBAR_LIFT, isVoiceMode ? 'sm:justify-end' : 'sm:h-10! sm:justify-end']
-        : isVoiceMode
-          ? 'sm:justify-end'
-          : 'sm:justify-center'),
+      !isVoiceMode &&
+      (needHorizontalScroll ? 'sm:h-10! sm:justify-end' : 'sm:justify-center'),
+    needHorizontalScroll && !isVoiceMode && HORIZONTAL_SCROLLBAR_LIFT,
     isVisible
-      ? isVoiceMode && !forceMobileLayout
-        ? 'pointer-events-auto sm:pointer-events-none translate-y-0 opacity-100'
+      ? isVoiceMode
+        ? 'pointer-events-none translate-y-0 opacity-100'
         : 'pointer-events-auto translate-y-0 opacity-100'
       : forceMobileLayout
         ? 'pointer-events-none translate-y-full opacity-0'
@@ -482,16 +480,15 @@ const FooterBar: React.FC<FooterBarProps> = ({
           }
         }}
       >
-        {showTools && (
-          <>
-            <MobileFooterBar {...commonProps} />
-            {isVoiceMode ? (
-              <VoiceDesktopFooterBar {...commonProps} />
-            ) : (
+        {showTools &&
+          (isVoiceMode ? (
+            <VoiceDesktopFooterBar {...commonProps} />
+          ) : (
+            <>
+              <MobileFooterBar {...commonProps} />
               <DesktopFooterBar {...commonProps} />
-            )}
-          </>
-        )}
+            </>
+          ))}
       </div>
       {isVisible && needHorizontalScroll && !isVoiceMode && (
         <div className='bg-base-100 pointer-events-none absolute bottom-0 start-0 hidden h-[17px] w-full sm:block' />

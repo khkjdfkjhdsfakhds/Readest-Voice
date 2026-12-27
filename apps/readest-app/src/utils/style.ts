@@ -35,6 +35,17 @@ import {
   SCROLL_WRAPPER_FIT_CLASS,
 } from './scrollable';
 
+export const GENERIC_FONT_FAMILIES = new Set(['serif', 'sans-serif', 'monospace', 'system-ui']);
+
+const quoteFontFamilyList = (fonts: Array<string | undefined | null>) =>
+  fonts
+    .filter((font): font is string => typeof font === 'string' && font.trim().length > 0)
+    .map((font) => {
+      const normalized = font.trim().toLowerCase();
+      return GENERIC_FONT_FAMILIES.has(normalized) ? normalized : `"${font}"`;
+    })
+    .join(', ');
+
 /**
  * Build the resolved CSS font-family lists (serif / sans-serif / monospace)
  * from the user's font settings. Each value is a ready-to-use `font-family`
@@ -43,37 +54,36 @@ import {
  * (which applies the body font directly to top-level UI such as the RSVP overlay).
  */
 const buildFontFamilyLists = (
-  serif: string,
-  sansSerif: string,
-  monospace: string,
-  defaultCJKFont: string,
+  serif?: string,
+  sansSerif?: string,
+  monospace?: string,
+  defaultCJKFont?: string,
 ) => {
   const lastSerifFonts = ['Georgia', 'Times New Roman'];
   const serifFonts = [
     serif,
-    ...(defaultCJKFont !== serif ? [defaultCJKFont] : []),
+    ...(defaultCJKFont && defaultCJKFont !== serif ? [defaultCJKFont] : []),
     ...SERIF_FONTS.filter(
       (font) => font !== serif && font !== defaultCJKFont && !lastSerifFonts.includes(font),
     ),
     ...CJK_SERIF_FONTS.filter((font) => font !== serif && font !== defaultCJKFont),
     ...lastSerifFonts.filter(
-      (font) => SERIF_FONTS.includes(font) && !lastSerifFonts.includes(defaultCJKFont),
+      (font) => SERIF_FONTS.includes(font) && !lastSerifFonts.includes(defaultCJKFont ?? ''),
     ),
     ...FALLBACK_FONTS,
   ];
   const sansSerifFonts = [
     sansSerif,
-    ...(defaultCJKFont !== sansSerif ? [defaultCJKFont] : []),
+    ...(defaultCJKFont && defaultCJKFont !== sansSerif ? [defaultCJKFont] : []),
     ...SANS_SERIF_FONTS.filter((font) => font !== sansSerif && font !== defaultCJKFont),
     ...CJK_SANS_SERIF_FONTS.filter((font) => font !== sansSerif && font !== defaultCJKFont),
     ...FALLBACK_FONTS,
   ];
   const monospaceFonts = [monospace, ...MONOSPACE_FONTS.filter((font) => font !== monospace)];
-  const quote = (fonts: string[]) => fonts.map((font) => `"${font}"`).join(', ');
   return {
-    serif: `${quote(serifFonts)}, serif`,
-    sansSerif: `${quote(sansSerifFonts)}, sans-serif`,
-    monospace: `${quote(monospaceFonts)}, monospace`,
+    serif: `${quoteFontFamilyList(serifFonts)}, serif`,
+    sansSerif: `${quoteFontFamilyList(sansSerifFonts)}, sans-serif`,
+    monospace: `${quoteFontFamilyList(monospaceFonts)}, monospace`,
   };
 };
 
@@ -86,12 +96,14 @@ const buildFontFamilyLists = (
  */
 export const getBaseFontFamily = (viewSettings: ViewSettings): string => {
   const families = buildFontFamilyLists(
-    viewSettings.serifFont!,
-    viewSettings.sansSerifFont!,
-    viewSettings.monospaceFont!,
-    viewSettings.defaultCJKFont!,
+    viewSettings.serifFont,
+    viewSettings.sansSerifFont,
+    viewSettings.monospaceFont,
+    viewSettings.defaultCJKFont,
   );
-  return viewSettings.defaultFont!.toLowerCase() === 'serif' ? families.serif : families.sansSerif;
+  return (viewSettings.defaultFont ?? '').toLowerCase() === 'serif'
+    ? families.serif
+    : families.sansSerif;
 };
 
 /**
@@ -100,10 +112,10 @@ export const getBaseFontFamily = (viewSettings: ViewSettings): string => {
  */
 export const getFontFamilies = (viewSettings: ViewSettings) => {
   const families = buildFontFamilyLists(
-    viewSettings.serifFont!,
-    viewSettings.sansSerifFont!,
-    viewSettings.monospaceFont!,
-    viewSettings.defaultCJKFont!,
+    viewSettings.serifFont,
+    viewSettings.sansSerifFont,
+    viewSettings.monospaceFont,
+    viewSettings.defaultCJKFont,
   );
   return { serif: families.serif, sans: families.sansSerif };
 };
@@ -134,7 +146,8 @@ const getFontStyles = (
   ignorePublisherFonts: string[],
 ) => {
   const families = buildFontFamilyLists(serif, sansSerif, monospace, defaultCJKFont);
-  const defaultFontFamily = defaultFont.toLowerCase() === 'serif' ? '--serif' : '--sans-serif';
+  const defaultFontFamily =
+    (defaultFont ?? '').toLowerCase() === 'serif' ? '--serif' : '--sans-serif';
   // Linux fonts such as DejaVu Sans carry black-and-white glyphs for emoji like
   // 😭, and Chromium draws them in place of the color emoji font when the font
   // stack reaches them first (#8690). `unicode` makes it skip fonts without
