@@ -13,6 +13,7 @@ import SidebarToggler from '../SidebarToggler';
 
 const SidebarHeader: React.FC<{
   bookKey: string;
+  tablet?: boolean;
   isPinned: boolean;
   isSearchBarVisible: boolean;
   showBookDetails?: boolean;
@@ -21,6 +22,7 @@ const SidebarHeader: React.FC<{
   onToggleSearchBar: () => void;
 }> = ({
   bookKey,
+  tablet,
   isPinned,
   isSearchBarVisible,
   showBookDetails,
@@ -51,15 +53,20 @@ const SidebarHeader: React.FC<{
         <button
           title={_('Close')}
           onClick={onClose}
-          className={'btn btn-ghost btn-circle flex h-6 min-h-6 w-6 hover:bg-transparent sm:hidden'}
+          className={clsx(
+            'btn btn-ghost btn-circle flex hover:bg-transparent',
+            tablet ? 'h-11 min-h-11 w-11' : 'h-6 min-h-6 w-6 sm:hidden',
+          )}
         >
           <MdArrowBackIosNew size={iconSize22} className={uiRtl ? 'rotate-180' : undefined} />
         </button>
         {/* ms-1.5 matches the px-1.5 of the header bar's tool scroller, so the
             toggler does not shift when the sidebar opens over it. */}
-        <div className='hidden sm:ms-1.5 sm:flex'>
-          <SidebarToggler bookKey={bookKey} />
-        </div>
+        {!tablet && (
+          <div className='hidden sm:ms-1.5 sm:flex'>
+            <SidebarToggler bookKey={bookKey} />
+          </div>
+        )}
       </div>
       <div className='flex min-w-24 max-w-32 items-center justify-between sm:size-[70%]'>
         <button
@@ -86,19 +93,21 @@ const SidebarHeader: React.FC<{
         >
           <BookMenu showBookDetails={showBookDetails} />
         </Dropdown>
-        <div className='end-0 hidden h-8 w-8 items-center justify-center sm:flex'>
-          <button
-            title={isPinned ? _('Unpin Sidebar') : _('Pin Sidebar')}
-            onClick={onTogglePin}
-            className={clsx(
-              'sidebar-pin-btn btn btn-ghost btn-circle hidden h-6 min-h-6 w-6 sm:flex',
-              isPinned ? 'bg-base-300' : 'bg-base-300/65',
-              'eink:bg-transparent',
-            )}
-          >
-            {isPinned ? <MdPushPin size={iconSize15} /> : <MdOutlinePushPin size={iconSize15} />}
-          </button>
-        </div>
+        {!tablet && (
+          <div className='end-0 hidden h-8 w-8 items-center justify-center sm:flex'>
+            <button
+              title={isPinned ? _('Unpin Sidebar') : _('Pin Sidebar')}
+              onClick={onTogglePin}
+              className={clsx(
+                'sidebar-pin-btn btn btn-ghost btn-circle hidden h-6 min-h-6 w-6 sm:flex',
+                isPinned ? 'bg-base-300' : 'bg-base-300/65',
+                'eink:bg-transparent',
+              )}
+            >
+              {isPinned ? <MdPushPin size={iconSize15} /> : <MdOutlinePushPin size={iconSize15} />}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

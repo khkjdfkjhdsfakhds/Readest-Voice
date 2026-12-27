@@ -29,6 +29,7 @@ import { stubTranslation as _ } from '@/utils/misc';
 import { getStyles } from '@/utils/style';
 import { getTabletPageMode, isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { getScrollGapAttr } from '@/utils/webtoon';
+import { ANDROID_BOTTOM_INSET } from './utils';
 
 interface VoiceFooterPopoversProps {
   bookKey: string;
@@ -829,6 +830,17 @@ const VoiceFooterPopovers: React.FC<VoiceFooterPopoversProps> = ({
   return (
     <div
       data-voice-footer-popover={actionTab}
+      style={
+        isVoiceAndroidTablet()
+          ? {
+              width: 'min(560px, calc(100% - 1rem))',
+              // Keep the dock and system bars reachable even in a short split window.
+              maxHeight: `min(560px, 68dvh, 100dvh - 160px - env(safe-area-inset-top) - ${ANDROID_BOTTOM_INSET})`,
+              overflowY: 'auto',
+              overscrollBehaviorY: 'contain',
+            }
+          : undefined
+      }
       className={clsx(
         'pointer-events-auto mb-2.5 w-[min(540px,calc(100%-1rem))] sm:w-[min(540px,calc(100%-2rem))] max-h-[min(64vh,520px)] overflow-y-auto',
         'rounded-2xl border border-base-content/10 shadow-2xl p-3 sm:p-4',
