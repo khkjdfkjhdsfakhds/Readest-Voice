@@ -12,6 +12,10 @@ describe('bookshelfColumns', () => {
     expect(widths.map((width) => bookshelfColumns(width, true, 6, true))).toEqual([2, 3, 3, 4]);
   });
 
+  it('caps automatic tablet columns at the largest shelf size when zoomed out', () => {
+    expect(bookshelfColumns(3200, true, 3, true)).toBe(12);
+  });
+
   it('honors the manual tablet setting across rotation and split windows', () => {
     for (const width of [480, 800, 1280]) {
       expect(bookshelfColumns(width, false, 7, true)).toBe(7);

@@ -1335,7 +1335,11 @@ describe('useTTSControl handleHighlightMark cross-section navigation', () => {
     return entry[1];
   };
 
-  it('keeps the spoken passage in view after tablet pagination changes without restarting', async () => {
+  it.each([
+    'playing',
+    'paused',
+  ])('keeps the spoken passage in view after tablet pagination changes while %s without restarting', async (state) => {
+    vi.useFakeTimers();
     tablet.enabled = true;
     try {
       await setupAndCaptureHighlightHandler();
@@ -1346,21 +1350,73 @@ describe('useTTSControl handleHighlightMark cross-section navigation', () => {
         isSoundingSentenceOnScreen: ReturnType<typeof vi.fn>;
         reapplyCurrentHighlight: ReturnType<typeof vi.fn>;
       };
-      controller.state = 'playing';
+      controller.state = state;
       controller.getCurrentPlaybackCfi.mockReturnValue('epubcfi(/6/4!/4/2)');
       controller.stop.mockClear();
       await act(async () => resizeObservers.forEach((callback) => callback()));
-      expect(mockView.goTo).toHaveBeenCalledWith('epubcfi(/6/4!/4/2)');
+      await act(async () => {
+        vi.advanceTimersByTime(100);
+      });
+      await act(async () => resizeObservers.forEach((callback) => callback()));
+      rendererEvents.dispatchEvent(new CustomEvent('relocate', { detail: { reason: 'anchor' } }));
+      await act(async () => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(mockView.goTo).not.toHaveBeenCalled();
+      controller.getCurrentPlaybackCfi.mockReturnValue('epubcfi(/6/4!/4/6)');
+      await act(async () => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(mockView.goTo).toHaveBeenCalledWith('epubcfi(/6/4!/4/6)');
 
       controller.isSoundingSentenceOnScreen.mockReturnValue(true);
       controller.reapplyCurrentHighlight.mockClear();
       await act(async () => resizeObservers.forEach((callback) => callback()));
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
       expect(controller.reapplyCurrentHighlight).toHaveBeenCalledOnce();
       expect(mockView.goTo).toHaveBeenCalledOnce();
       expect(controller.stop).not.toHaveBeenCalled();
       expect(ttsControllerInstances).toHaveLength(1);
     } finally {
+      vi.useRealTimers();
       tablet.enabled = false;
+    }
+  });
+
+  it.each([
+    'manual turn',
+    'comparison',
+    'pause',
+    'unmount',
+  ])('cancels pending tablet follow on %s', async (action) => {
+    vi.useFakeTimers();
+    tablet.enabled = true;
+    const { bookKeys } = useReaderStore.getState();
+    try {
+      await setupAndCaptureHighlightHandler();
+      const controller = ttsControllerInstances[0] as {
+        getCurrentPlaybackCfi: ReturnType<typeof vi.fn>;
+        state: string;
+      };
+      controller.state = 'playing';
+      controller.getCurrentPlaybackCfi.mockReturnValue('epubcfi(/6/4!/4/2)');
+      await act(async () => resizeObservers.forEach((callback) => callback()));
+      if (action === 'manual turn') {
+        rendererEvents.dispatchEvent(new CustomEvent('relocate', { detail: { reason: 'page' } }));
+      }
+      if (action === 'comparison') bookKeys.push('book-2');
+      if (action === 'pause') controller.state = 'paused';
+      if (action === 'unmount') cleanup();
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(mockView.goTo).not.toHaveBeenCalled();
+    } finally {
+      if (action === 'comparison') bookKeys.pop();
+      tablet.enabled = false;
+      vi.useRealTimers();
     }
   });
 

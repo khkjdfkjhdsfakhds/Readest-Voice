@@ -183,12 +183,27 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
   test('collapsed tablet controls stay at the page edge and can reopen playback', () => {
     window.__READEST_VOICE_APP_LOCAL = true;
     tablet.enabled = true;
+    viewSettingsOverride = { compactMarginRightPx: 18, compactMarginBottomPx: 16 };
     const onRevealMiniPlayer = vi.fn();
-    render(<TTSMiniPlayer {...makeProps({ visible: false, onRevealMiniPlayer })} />);
+    render(
+      <TTSMiniPlayer
+        {...makeProps({
+          visible: false,
+          onRevealMiniPlayer,
+          gridInsets: { ...gridInsets, bottom: 32 },
+        })}
+      />,
+    );
     const button = screen.getByRole('button', { name: 'Show Read Aloud controls' });
     const style = getComputedStyle(button);
-    expect(parseFloat(style.bottom)).toBeLessThanOrEqual(4);
-    expect(parseFloat(style.right)).toBeLessThanOrEqual(4);
+    expect(parseFloat(style.bottom)).toBeGreaterThanOrEqual(44);
+    expect(parseFloat(style.right)).toBe(0);
+    expect(parseFloat(style.width)).toBeGreaterThanOrEqual(44);
+    expect(parseFloat(style.height)).toBeGreaterThanOrEqual(44);
+    expect(style.backgroundColor).toMatch(/transparent|rgba\(0, 0, 0, 0\)/);
+    // The outer edge can be just a quarter of the 18px gutter in a spread.
+    const grip = button.querySelector('[aria-hidden="true"]')!;
+    expect(parseFloat(getComputedStyle(grip).width)).toBeLessThanOrEqual(4);
     fireEvent.click(button);
     expect(onRevealMiniPlayer).toHaveBeenCalledOnce();
   });

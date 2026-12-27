@@ -67,5 +67,6 @@ it('directs tablet readers to Page Turn instead of offering ineffective column l
   const panel = render(<LayoutPanel bookKey='book-1' onRegisterReset={() => {}} />);
   expect(panel.queryByText('Maximum Number of Columns') === null).toBe(true);
   expect(panel.queryByText('Maximum Column Width') === null).toBe(true);
+  expect(panel.getByText('Tips')).toBeTruthy();
   expect(panel.getByText(/Page Turn/)).toBeTruthy();
 });

@@ -20,6 +20,7 @@ import {
   getVoiceMobileTypographyPatch,
 } from '@/services/settingsService';
 import { useBookDataStore } from '@/store/bookDataStore';
+import { useReaderProgressStore } from '@/store/readerProgressStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useThemeStore } from '@/store/themeStore';
@@ -27,7 +28,8 @@ import { customThemeToTheme, themes, type ThemeMode } from '@/styles/themes';
 import type { PageTurnStyle, ViewSettings } from '@/types/book';
 import { stubTranslation as _ } from '@/utils/misc';
 import { getStyles } from '@/utils/style';
-import { getTabletPageMode, isVoiceAndroidTablet } from '@/utils/voiceTablet';
+import { getTabletPageMode, usesTabletLayout } from '@/utils/tabletLayout';
+import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { getScrollGapAttr } from '@/utils/webtoon';
 import { ANDROID_BOTTOM_INSET } from './utils';
 
@@ -120,9 +122,22 @@ const FontPopoverContent: React.FC<{
   const lineHeight = viewSettings?.lineHeight ?? 1.85;
   const outerMargin =
     viewSettings?.compactMarginLeftPx ?? viewSettings?.marginLeftPx ?? (isMobile ? 18 : 64);
-  const columnGap = viewSettings?.columnGapPx ?? 72;
+  const getView = useReaderStore((s) => s.getView);
+  const multiPane = useReaderStore((s) => s.bookKeys?.length > 1);
+  const fixed = useBookDataStore((s) => s.getBookData(bookKey)?.isFixedLayout);
+  const tablet = usesTabletLayout(viewSettings, {
+    tablet: isVoiceAndroidTablet(),
+    multiPane,
+    fixed,
+  });
+  // A relocation publishes the actual column count after rotation or a split.
+  const columns = useReaderProgressStore(() =>
+    tablet ? (getView(bookKey)?.renderer?.columnCount ?? 1) : (viewSettings?.maxColumnCount ?? 2),
+  );
+  const columnGapMin = tablet ? 24 : 32;
+  const columnGap = viewSettings?.columnGapPx ?? (tablet ? 24 : 72);
   const paragraphMargin = viewSettings?.paragraphMargin ?? 0.85;
-  const showDualColumnGutter = (viewSettings?.maxColumnCount ?? 2) > 1 && !viewSettings?.scrolled;
+  const showDualColumnGutter = columns > 1 && !viewSettings?.scrolled;
   const fontPresets = isMobile ? MOBILE_CJK_FONT_PRESETS : CJK_FONT_PRESETS;
   const marginPresets = isMobile ? MOBILE_MARGIN_PRESETS : MARGIN_PRESETS;
   const marginMin = isMobile ? 8 : 24;
@@ -178,7 +193,7 @@ const FontPopoverContent: React.FC<{
   };
 
   const handleColumnGapChange = (px: number) => {
-    const clamped = Math.max(32, Math.min(112, Math.round(px)));
+    const clamped = Math.max(columnGapMin, Math.min(112, Math.round(px)));
     void saveViewSettings(envConfig, bookKey, 'columnGapPx', clamped, false, false);
   };
 
@@ -367,7 +382,7 @@ const FontPopoverContent: React.FC<{
           </span>
           <input
             type='range'
-            min={32}
+            min={columnGapMin}
             max={112}
             step={4}
             aria-label={_('Column Spacing')}
@@ -529,8 +544,11 @@ const PageTurnPopoverContent: React.FC<{
   const isFixedLayout = !!getBookData(bookKey)?.isFixedLayout;
   const maxColumnCount = viewSettings?.maxColumnCount ?? 2;
   const spreadMode = viewSettings?.spreadMode ?? 'auto';
-  const tablet =
-    isVoiceAndroidTablet() && !isFixedLayout && !viewSettings?.vertical && bookKeys.length <= 1;
+  const tablet = usesTabletLayout(viewSettings, {
+    tablet: isVoiceAndroidTablet(),
+    fixed: isFixedLayout,
+    multiPane: bookKeys?.length > 1,
+  });
   const activeLayoutMode = isScrolled
     ? 'scroll'
     : tablet && viewSettings
@@ -835,7 +853,7 @@ const VoiceFooterPopovers: React.FC<VoiceFooterPopoversProps> = ({
           ? {
               width: 'min(560px, calc(100% - 1rem))',
               // Keep the dock and system bars reachable even in a short split window.
-              maxHeight: `min(560px, 68dvh, 100dvh - 160px - env(safe-area-inset-top) - ${ANDROID_BOTTOM_INSET})`,
+              maxHeight: `clamp(64px, 100dvh - 160px - env(safe-area-inset-top) - ${ANDROID_BOTTOM_INSET}, min(560px, 68dvh))`,
               overflowY: 'auto',
               overscrollBehaviorY: 'contain',
             }

@@ -1,14 +1,14 @@
-import type { ViewSettings } from '@/types/book';
 import { getOSPlatform } from '@/utils/misc';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
 
-// Screen size identifies the device even when the reading window is split.
-export const isVoiceAndroidTablet = (): boolean =>
-  typeof window !== 'undefined' &&
-  isVoiceAppLocal() &&
-  Math.min(window.screen.width, window.screen.height) >= 600 &&
-  getOSPlatform() === 'android';
+// Some WebViews shrink screen dimensions along with the split window.
+// Remember a confirmed tablet for this display only, never in synced settings.
+let tabletScreen: Screen | undefined;
 
-// Legacy mobile defaults used 1, while 2 was an explicit selection.
-export const getTabletPageMode = (settings: ViewSettings) =>
-  settings.tabletPageMode ?? (settings.maxColumnCount === 2 ? 'two' : 'auto');
+export const isVoiceAndroidTablet = (): boolean => {
+  if (typeof window === 'undefined' || !isVoiceAppLocal() || getOSPlatform() !== 'android')
+    return false;
+  const { screen } = window;
+  if (Math.min(screen.width, screen.height) >= 600) tabletScreen = screen;
+  return tabletScreen === screen;
+};

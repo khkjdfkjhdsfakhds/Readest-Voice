@@ -1,4 +1,8 @@
-import { getTabletPageMode, isVoiceAndroidTablet } from '@/utils/voiceTablet';
+import {
+  getTabletPageMode,
+  usesTabletLayout,
+  type TabletLayoutContext,
+} from '@/utils/tabletLayout';
 import type { ViewSettings } from '@/types/book';
 import type { DuoFoldState } from '@/utils/bridge';
 import { expectsColumnSpread, getMaxInlineSize } from '@/utils/config';
@@ -86,7 +90,7 @@ export const getRendererLayout = (
   pose: DuoPose,
   pageWidth: number,
   fold: DuoFoldState | null | undefined,
-  context: { multiPane?: boolean; fixed?: boolean; pageHeight?: number } = {},
+  context: TabletLayoutContext = {},
 ): RendererLayout => {
   const own: RendererLayout = {
     maxColumnCount: viewSettings.maxColumnCount,
@@ -94,21 +98,14 @@ export const getRendererLayout = (
     spreadMode: viewSettings.spreadMode,
     columnGapPx: viewSettings.columnGapPx,
   };
-  if (
-    pose === 'off' &&
-    isVoiceAndroidTablet() &&
-    !viewSettings.vertical &&
-    !context.fixed &&
-    !context.multiPane &&
-    pageWidth > 0
-  ) {
+  if (pose === 'off' && pageWidth > 0 && usesTabletLayout(viewSettings, context)) {
     const mode = getTabletPageMode(viewSettings);
     // Keep at least 400 CSS pixels per page before margins and gutter.
     const spread =
       !viewSettings.scrolled &&
       pageWidth >= 800 &&
       (mode === 'two' ||
-        (mode === 'auto' && pageWidth > (context.pageHeight || window.innerHeight)));
+        (mode === 'auto' && !!context.pageHeight && pageWidth > context.pageHeight));
     return {
       ...own,
       maxColumnCount: spread ? 2 : 1,

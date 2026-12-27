@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import SideBar from '@/app/reader/components/sidebar/SideBar';
 import { useSidebarStore } from '@/store/sidebarStore';
 import { useBookDataStore } from '@/store/bookDataStore';
+import { useThemeStore } from '@/store/themeStore';
 import { useSettingsStore } from '@/store/settingsStore';
 
 vi.mock(import('@/utils/voiceTablet'), async (importOriginal) => ({
@@ -46,10 +47,14 @@ it('opens over the page despite a saved desktop pin and closes without changing 
     },
   });
   useSidebarStore.setState({ sideBarBookKey: 'book-0' });
-  render(<SideBar />);
+  const theme = useThemeStore.getState();
+  useThemeStore.setState({ systemUIVisible: true, statusBarHeight: 32 });
+  const { container } = render(<SideBar />);
   expect(screen.queryByRole('navigation')).toBeNull();
   act(() => useSidebarStore.getState().setSideBarVisible(true));
   const drawer = screen.getByRole('navigation', { name: 'Sidebar' });
+  expect(parseFloat(drawer.style.paddingTop)).toBeGreaterThanOrEqual(32);
+  act(() => useThemeStore.setState(theme));
   expect(getComputedStyle(drawer).position).toBe('fixed');
   expect(drawer.getBoundingClientRect().width).toBeLessThanOrEqual(420);
   await page.viewport(390, 500);
@@ -58,6 +63,9 @@ it('opens over the page despite a saved desktop pin and closes without changing 
   expect(screen.queryByTitle('Pin Sidebar')).toBeNull();
   fireEvent.click(screen.getByTitle('Close'));
   expect(drawer.isConnected).toBe(false);
+  act(() => useSidebarStore.getState().setSideBarVisible(true));
+  fireEvent.click(container.querySelector('.overlay')!);
+  expect(screen.queryByRole('navigation')).toBeNull();
   expect(useSettingsStore.getState().settings.globalReadSettings.isSideBarPinned).toBe(true);
 });
 
@@ -103,6 +111,8 @@ it.each([
   container.style.setProperty('--cell-navigation-bar-bottom', '40px');
   expect(panel.getBoundingClientRect().height).toBeLessThanOrEqual(110);
   expect(panel.clientHeight).toBeGreaterThan(0);
+  await page.viewport(390, 210);
+  expect(panel.clientHeight).toBeGreaterThanOrEqual(48);
   panel.scrollTop = panel.scrollHeight;
   expect(panel.scrollTop + panel.clientHeight).toBeGreaterThanOrEqual(panel.scrollHeight - 1);
   fireEvent.keyDown(button, { key: 'Escape' });

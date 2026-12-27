@@ -668,6 +668,39 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
     setThemeColorSpy.mockRestore();
   });
 
+  it('shows 24px spacing for actual tablet spreads and hides it on returning to one column', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    vi.stubGlobal('screen', { width: 1440, height: 900 });
+    vi.stubGlobal('navigator', { userAgent: 'Android' });
+    appServiceMock.isAndroidApp = appServiceMock.isMobile = true;
+    const { view } = setupStores({
+      viewSettingsOverrides: {
+        tabletPageMode: 'auto',
+        maxColumnCount: 1,
+        scrolled: false,
+        columnGapPx: 48,
+      },
+    });
+    const { container } = render(
+      <FooterBar bookKey={BOOK_KEY} bookFormat='EPUB' isHoveredAnim={false} gridInsets={insets} />,
+    );
+    const panel = within(container);
+    fireEvent.click(panel.getByRole('button', { name: 'Typography' }));
+    const spacing = panel.getByRole('slider', { name: 'Column Spacing' });
+    expect(spacing.getAttribute('min')).toBe('24');
+    fireEvent.change(spacing, { target: { value: '24' } });
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.columnGapPx).toBe(24);
+    view.renderer.columnCount = 1;
+    act(() =>
+      setBookProgress(BOOK_KEY, {
+        ...useReaderStore.getState().getProgress(BOOK_KEY)!,
+        fraction: 0.26,
+      }),
+    );
+    expect(panel.queryByRole('slider', { name: 'Column Spacing' })).toBeNull();
+    expect(useReaderStore.getState().getViewSettings(BOOK_KEY)?.maxColumnCount).toBe(1);
+  });
+
   it('reopens tablet layout choices from saved settings without exporting computed columns', () => {
     vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
     vi.stubGlobal('screen', { width: 1440, height: 900 });

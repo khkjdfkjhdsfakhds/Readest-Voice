@@ -596,6 +596,21 @@ describe('VoiceControlDashboard', () => {
     expect(mocks.routerPush).toHaveBeenCalled();
   });
 
+  it('keeps tablet voice filters and choices in one scrollable region', async () => {
+    vi.stubGlobal('__READEST_VOICE_APP_LOCAL', true);
+    vi.stubGlobal('screen', { width: 1280, height: 800 });
+    vi.stubGlobal('navigator', { userAgent: 'Android' });
+    try {
+      render(<VoiceControlDashboard {...makeProps({ initialView: 'voices' })} />);
+      await screen.findAllByText('少女音色');
+      const picker = screen.getByRole('region', { name: 'Choose Voice & Model' });
+      expect(within(picker).getByLabelText('Filter voices')).toBeTruthy();
+      expect(within(picker).getAllByText('少女音色').length).toBeGreaterThan(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('P2-5: constrains wrapped VoiceServiceTabs height and sets minimum height on VoiceList container', async () => {
     const props = makeProps({ initialView: 'voices' });
     render(<VoiceControlDashboard {...props} />);

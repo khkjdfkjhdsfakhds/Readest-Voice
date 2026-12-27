@@ -22,6 +22,7 @@ import { RiForward30Line, RiReplay15Line, RiVoiceAiFill } from 'react-icons/ri';
 import { BookCoverImage } from '@/components/BookCoverImage';
 import { Insets } from '@/types/misc';
 import type { TTSVoicesGroup } from '@/services/tts/types';
+import { ANDROID_BOTTOM_INSET } from '../footerbar/utils';
 import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { useEnv } from '@/context/EnvContext';
@@ -903,36 +904,57 @@ const TTSMiniPlayer = ({
           onClick={onRevealMiniPlayer}
           className={clsx(
             viewSettings?.paragraphMode?.enabled ? 'fixed' : 'absolute in-data-under-toolbar:z-0',
-            'z-40 right-4 sm:right-6 flex h-10 w-10 items-center justify-center rounded-full',
-            'eink-bordered not-eink:bg-base-100/90 not-eink:backdrop-blur-md not-eink:border-base-content/15 not-eink:border shadow-lg',
-            'transition-all hover:scale-105 active:scale-95 focus-visible:ring-primary/40 focus-visible:outline-hidden focus-visible:ring-2',
+            'z-40 flex items-center focus-visible:ring-primary/40 focus-visible:outline-hidden focus-visible:ring-2',
+            dockAtEdge
+              ? 'justify-end'
+              : 'right-4 sm:right-6 h-10 w-10 justify-center rounded-full eink-bordered not-eink:bg-base-100/90 not-eink:backdrop-blur-md not-eink:border-base-content/15 not-eink:border shadow-lg transition-all hover:scale-105 active:scale-95',
           )}
           style={{
-            bottom: dockAtEdge ? 4 + gridInsets.bottom - safeAreaMargin : collapsedBottomOffset,
-            marginBottom:
-              hasNavigationButtons && hoveredBookKey && !barVisible
+            ...(dockAtEdge && { width: 44, height: 44, backgroundColor: 'transparent' }),
+            bottom: dockAtEdge ? 12 + gridInsets.bottom : collapsedBottomOffset,
+            marginBottom: dockAtEdge
+              ? `max(0px, ${ANDROID_BOTTOM_INSET} - ${gridInsets.bottom}px)`
+              : hasNavigationButtons && hoveredBookKey && !barVisible
                 ? `max(${safeAreaMargin}px, var(--cell-navigation-bar-bottom))`
                 : `${safeAreaMargin}px`,
             right: dockAtEdge
-              ? 4 + gridInsets.right
+              ? gridInsets.right
               : gridInsets.right > 0
                 ? 16 + gridInsets.right
                 : undefined,
           }}
         >
-          {buffering ? (
-            <PiSpinner className='text-primary h-5 w-5 animate-spin' aria-hidden='true' />
-          ) : (
-            <RiVoiceAiFill
-              className={clsx('h-5 w-5', isPlaying ? 'text-primary' : 'text-base-content/65')}
-              aria-hidden='true'
-            />
-          )}
-          {isPlaying && !buffering && (
+          {dockAtEdge ? (
+            // A two-column page can leave only a quarter of the gutter at the
+            // outer edge. Keep the touch target clear and paint just the grip.
             <span
               aria-hidden='true'
-              className='bg-primary not-eink:animate-pulse absolute right-1.5 top-1.5 h-2 w-2 rounded-full'
+              className={clsx(
+                'h-8 rounded-l-full',
+                isPlaying ? 'bg-primary' : 'bg-base-content/65',
+                buffering && 'not-eink:animate-pulse',
+              )}
+              style={{
+                width: Math.max(2, Math.min(4, (viewSettings?.compactMarginRightPx ?? 18) / 4)),
+              }}
             />
+          ) : (
+            <>
+              {buffering ? (
+                <PiSpinner className='text-primary h-5 w-5 animate-spin' aria-hidden='true' />
+              ) : (
+                <RiVoiceAiFill
+                  className={clsx('h-5 w-5', isPlaying ? 'text-primary' : 'text-base-content/65')}
+                  aria-hidden='true'
+                />
+              )}
+              {isPlaying && !buffering && (
+                <span
+                  aria-hidden='true'
+                  className='bg-primary not-eink:animate-pulse absolute right-1.5 top-1.5 h-2 w-2 rounded-full'
+                />
+              )}
+            </>
           )}
         </button>
       )}

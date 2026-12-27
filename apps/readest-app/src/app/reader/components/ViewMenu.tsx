@@ -37,6 +37,8 @@ import { navigateToLogin } from '@/utils/nav';
 import { getScrollGapAttr } from '@/utils/webtoon';
 import { applyPageTurnAttributes } from '@/app/reader/hooks/useCapturedTurn';
 import { eventDispatcher } from '@/utils/event';
+import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
+import { usesTabletLayout } from '@/utils/tabletLayout';
 import { getCurrentRendererLayout, useDuoPose } from '@/hooks/useDuoPose';
 import { nextThemeMode } from '@/utils/ambientLight';
 import { saveViewSettings } from '@/helpers/settings';
@@ -248,19 +250,24 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
     if (isScrolledMode === viewSettings!.scrolled) return;
     viewSettings!.scrolled = isScrolledMode;
     if (!isScrolledMode && webtoonMode) setWebtoonMode(false);
-    getView(bookKey)?.renderer.setAttribute('flow', isScrolledMode ? 'scrolled' : 'paginated');
-    const layout = getCurrentRendererLayout(viewSettings!, getView(bookKey), {
+    const view = getView(bookKey);
+    const context = {
+      tablet: isVoiceAndroidTablet(),
       multiPane: bookKeys?.length > 1,
       fixed: bookData.isFixedLayout,
-    });
-    getView(bookKey)?.renderer.setAttribute('max-inline-size', `${layout.maxInlineSize}px`);
-    getView(bookKey)?.renderer.setStyles?.(getStyles(viewSettings!));
+    };
+    view?.renderer.setAttribute('flow', isScrolledMode ? 'scrolled' : 'paginated');
+    const layout = getCurrentRendererLayout(viewSettings!, view, context);
+    if (usesTabletLayout(viewSettings, context)) {
+      view?.renderer.setAttribute('max-column-count', String(layout.maxColumnCount));
+    }
+    view?.renderer.setAttribute('max-inline-size', `${layout.maxInlineSize}px`);
+    view?.renderer.setStyles?.(getStyles(viewSettings!));
     // `scrolled` decides which engine owns a swipe: leaving it stale keeps the
     // paginator's `turn-style` / cleared `no-swipe` from scroll flow, so the
     // paginator animates the swipe itself while the touch interceptor — which
     // recomputes eligibility live — runs a captured turn over the top, and
     // three pages slide at once.
-    const view = getView(bookKey);
     if (view) applyPageTurnAttributes(view, viewSettings!, !!bookData?.isFixedLayout);
     setViewSettings(bookKey, viewSettings!);
     // eslint-disable-next-line react-hooks/exhaustive-deps

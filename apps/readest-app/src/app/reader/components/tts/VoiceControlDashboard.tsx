@@ -938,12 +938,20 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
 
             {/* Spacious Picker Body: Wrapped Service Tabs (height-capped) + Compact Search + Scrollable VoiceList */}
             <div
+              role={tablet ? 'region' : undefined}
+              aria-label={tablet ? _('Choose Voice & Model') : undefined}
               className={clsx(
                 'flex min-h-0 flex-1 flex-col gap-1.5 px-3 py-1.5 sm:px-4',
                 tablet ? 'overflow-y-auto' : 'overflow-hidden',
               )}
             >
-              <div className='max-h-24 shrink-0 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden'>
+              <div
+                className={
+                  tablet
+                    ? 'shrink-0'
+                    : 'max-h-24 shrink-0 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden'
+                }
+              >
                 <VoiceServiceTabs
                   groups={offeredGroups}
                   activeSection={activeSection}
@@ -986,7 +994,11 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
                   </button>
                 )}
               </div>
-              <div className='min-h-[160px] flex-1 overflow-y-auto pe-1.5'>
+              <div
+                className={
+                  tablet ? 'shrink-0 pe-1.5' : 'min-h-[160px] flex-1 overflow-y-auto pe-1.5'
+                }
+              >
                 <VoiceList
                   compact
                   groups={shownGroups}

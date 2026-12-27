@@ -74,7 +74,7 @@ export const bookshelfColumns = (width: number, auto: boolean, fixed: number, ta
   if (!auto) return Math.max(1, Math.min(24, Math.floor(fixed || 3)));
   if (tablet && width >= 640) {
     // Allow 16px for the shelf edges and 32px per tile around a 128px cover.
-    return Math.round((width - 16) / 160);
+    return Math.min(12, Math.round((width - 16) / 160));
   }
   if (width >= 1536) return 12;
   if (width >= 1280) return 8;
@@ -441,7 +441,12 @@ export default function BookshelfStream({
     measure();
     return () => observer.disconnect();
   }, []);
-  const columns = bookshelfColumns(width / scale, autoColumns, fixedColumns, isVoiceAndroidTablet());
+  const columns = bookshelfColumns(
+    width / scale,
+    autoColumns,
+    fixedColumns,
+    isVoiceAndroidTablet(),
+  );
   // E-ink paging needs the rows of the next and the previous page mounted before it turns.
   const overscan = pageNavigation ? Math.max(400, height) : 400;
   const includeImport = !!importTile;

@@ -12,6 +12,7 @@ import { useResetViewSettings } from '@/hooks/useResetSettings';
 import { isCJKEnv } from '@/utils/misc';
 import { applyViewportUnits, getStyles } from '@/utils/style';
 import { getDirection } from '@/libs/document';
+import { usesTabletLayout } from '@/utils/tabletLayout';
 import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { getMaxInlineSize } from '@/utils/config';
 import { saveViewSettings } from '@/helpers/settings';
@@ -21,6 +22,7 @@ import { isHexColor } from '@/app/reader/utils/headerFooterStyle';
 import { SettingsPanelPanelProp } from './SettingsDialog';
 import {
   BoxedList,
+  Tips,
   SettingLabel,
   SettingsRow,
   SettingsSelect,
@@ -41,11 +43,11 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
 
   const view = getView(bookKey);
   const bookData = getBookData(bookKey);
-  const tabletLayout =
-    isVoiceAndroidTablet() &&
-    !bookData?.isFixedLayout &&
-    !viewSettings.vertical &&
-    (bookKeys?.length ?? 0) <= 1;
+  const tabletLayout = usesTabletLayout(viewSettings, {
+    tablet: isVoiceAndroidTablet(),
+    fixed: bookData?.isFixedLayout,
+    multiPane: bookKeys?.length > 1,
+  });
   const gridInsets = getGridInsets(bookKey) || { top: 0, bottom: 0, left: 0, right: 0 };
 
   const [paragraphMargin, setParagraphMargin] = useState(viewSettings.paragraphMargin);
@@ -780,9 +782,7 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
           data-setting-id='settings.layout.columnGap'
         />
         {tabletLayout ? (
-          <p className='px-4 py-3 text-sm text-base-content/70'>
-            {_('Choose columns in Page Turn. Column width adjusts to the reading area.')}
-          </p>
+          <Tips>{_('Choose columns in Page Turn. Column width adjusts to the reading area.')}</Tips>
         ) : (
           <>
             <NumberInput

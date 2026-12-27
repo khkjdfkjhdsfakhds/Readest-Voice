@@ -265,6 +265,25 @@ describe('ViewMenu gapless scrolling (#7219)', () => {
     currentViewSettings.webtoonMode = false;
   });
 
+  it('restores both tablet columns when leaving scrolled mode in landscape', () => {
+    vi.stubGlobal('__READEST_VOICE_APP_LOCAL', true);
+    vi.stubGlobal('navigator', { userAgent: 'Android' });
+    vi.stubGlobal('screen', { width: 1280, height: 800 });
+    vi.stubGlobal('innerWidth', 1280);
+    vi.stubGlobal('innerHeight', 800);
+    mockBookData.isFixedLayout = false;
+    try {
+      render(<ViewMenu bookKey='book-1' />);
+      fireEvent.click(screen.getByText('Scrolled Mode'));
+      expect(mockView.renderer.setAttribute).toHaveBeenCalledWith('flow', 'paginated');
+      expect(mockView.renderer.setAttribute).toHaveBeenCalledWith('max-column-count', '2');
+      expect(mockView.renderer.setAttribute).toHaveBeenCalledWith('max-inline-size', '640px');
+    } finally {
+      mockBookData.isFixedLayout = true;
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('removes the page gap without changing horizontal scrolling', () => {
     render(<ViewMenu bookKey='book-1' />);
 

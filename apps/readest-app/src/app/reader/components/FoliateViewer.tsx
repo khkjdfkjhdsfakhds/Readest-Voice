@@ -157,6 +157,7 @@ import ImageContextMenu from './ImageContextMenu';
 import TableViewer from './TableViewer';
 import ExternalLinkConfirm from './ExternalLinkConfirm';
 import { getTTSPageReservationClearance } from '../utils/ttsMiniPlayerPosition';
+import { TABLET_LAYOUT_DELAY_MS } from '@/utils/tabletLayout';
 import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
 
@@ -609,7 +610,10 @@ const FoliateViewer: React.FC<{
           if (entry && !getBookData(bookKey)?.isFixedLayout) {
             if (isVoiceAndroidTablet()) {
               clearTimeout(layoutTimer);
-              layoutTimer = setTimeout(() => applyMarginAndGapRef.current(), 150);
+              layoutTimer = setTimeout(
+                () => applyMarginAndGapRef.current(),
+                TABLET_LAYOUT_DELAY_MS,
+              );
             }
             const { width, height } = entry.contentRect;
             for (const { doc } of el.renderer.getContents()) {
@@ -1908,7 +1912,9 @@ const FoliateViewer: React.FC<{
   useEffect(() => {
     const renderer = viewRef.current?.renderer;
     if (!renderer || !viewSettings || bookDoc.rendition?.layout === 'pre-paginated') return;
-    renderer.setAttribute('max-inline-size', `${resolveLayout(viewSettings).maxInlineSize}px`);
+    // The tablet margin effect already updates both columns and width on axis changes.
+    if (!isVoiceAndroidTablet())
+      renderer.setAttribute('max-inline-size', `${resolveLayout(viewSettings).maxInlineSize}px`);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewSettings?.vertical]);
 
@@ -1920,6 +1926,8 @@ const FoliateViewer: React.FC<{
   // resolved once it settles. Settings are read when it fires, not captured.
   useEffect(() => {
     if (bookDoc.rendition?.layout === 'pre-paginated') return;
+    // Tablet pane observation above covers window resizes as well as split view.
+    if (isVoiceAndroidTablet() && typeof ResizeObserver !== 'undefined') return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const handleResize = () => {
       clearTimeout(timer);

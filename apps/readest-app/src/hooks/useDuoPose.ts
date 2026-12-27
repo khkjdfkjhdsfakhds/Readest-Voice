@@ -40,14 +40,16 @@ export const getCurrentRendererLayout = (
   { multiPane, fixed }: { multiPane?: boolean; fixed?: boolean } = {},
 ): RendererLayout => {
   const { isIPhoneDuo, duoFold } = useThemeStore.getState();
-  const area = isVoiceAndroidTablet() ? pane : null;
+  const tablet = isVoiceAndroidTablet();
+  const area = tablet ? pane : null;
   return getRendererLayout(
     viewSettings,
     readPose(isIPhoneDuo),
     area?.clientWidth || readPageWidth(),
     duoFold,
     {
-      pageHeight: area?.clientHeight,
+      tablet,
+      pageHeight: area?.clientHeight || window.innerHeight,
       multiPane,
       fixed,
     },

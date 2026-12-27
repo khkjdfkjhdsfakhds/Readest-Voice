@@ -30,6 +30,7 @@ import { eventDispatcher } from '@/utils/event';
 import { MEDIA_HIGHLIGHT_KEY } from '@/utils/shortcutKeys';
 import { genSSMLRaw, parseSSMLLang } from '@/utils/ssml';
 import { throttle } from '@/utils/throttle';
+import { TABLET_LAYOUT_DELAY_MS, usesTabletLayout } from '@/utils/tabletLayout';
 import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { isCfiInLocation, startInNextText } from '@/utils/cfi';
 import { getLocale } from '@/utils/misc';
@@ -130,6 +131,13 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   // followInScrolledView).
   const jumpNextFollowRef = useRef(false);
   const pageFollowTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const repaginatingRef = useRef(false);
+  const stopPageFollow = () => {
+    if (pageFollowTimerRef.current === null) return;
+    clearInterval(pageFollowTimerRef.current);
+    pageFollowTimerRef.current = null;
+  };
+
   const lastFollowMarkRef = useRef<{ cfi: string; sentenceCfi?: string } | null>(null);
   const resumePageFollowRef = useRef<() => void>(() => {});
   const previousSectionLabelRef = useRef<string | undefined>(undefined);
@@ -689,12 +697,6 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       emitPlaybackState('paused');
     };
 
-    const stopPageFollow = () => {
-      if (pageFollowTimerRef.current === null) return;
-      clearInterval(pageFollowTimerRef.current);
-      pageFollowTimerRef.current = null;
-    };
-
     // A sentence can be laid out across a page break, and its mark fires only
     // once, at the start. Word-reporting engines follow each word onto the next
     // page; a recorded narration is timed per phrase, so between two marks there
@@ -787,7 +789,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       if (!preview) {
         lastFollowMarkRef.current = { cfi, sentenceCfi };
         setTTSLocation(bookKey, cfi);
-        if (isTypingNote()) return;
+        if (repaginatingRef.current || isTypingNote()) return;
       }
 
       const hlContents = view.renderer.getContents();
@@ -863,7 +865,14 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     const handleHighlightWord = (e: Event) => {
       const { cfi } = (e as CustomEvent<{ cfi: string }>).detail;
       const view = getView(bookKey);
-      if (!cfi || !view || !followingTTSLocationRef.current || isTypingNote()) return;
+      if (
+        !cfi ||
+        !view ||
+        repaginatingRef.current ||
+        !followingTTSLocationRef.current ||
+        isTypingNote()
+      )
+        return;
 
       const hlContents = view.renderer.getContents();
       if (!hlContents.length) return;
@@ -1061,6 +1070,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     if (!ttsController) return;
     // A page turn can render a section afresh, without the A-B tint.
     ttsController.drawLoopRange();
+    // The old page anchor can temporarily leave the voice off screen.
+    if (repaginatingRef.current) return;
 
     const viewSettings = getViewSettings(bookKey);
     const ttsLocation = viewSettings?.ttsLocation;
@@ -1148,30 +1159,67 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     if (!ttsController || !view) return;
     const { renderer } = view;
     let measured = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let frame = 0;
+    const cancel = () => {
+      clearTimeout(timer);
+      if (frame) cancelAnimationFrame(frame);
+      repaginatingRef.current = false;
+    };
+    const canFollowPages = () =>
+      followingTTSLocationRef.current &&
+      (ttsController.state === 'playing' || ttsController.state === 'paused') &&
+      !renderer.scrolled &&
+      usesTabletLayout(getViewSettings(bookKey), {
+        tablet: isVoiceAndroidTablet(),
+        fixed:
+          view.book.rendition?.layout === 'pre-paginated' || getBookData(bookKey)?.isFixedLayout,
+        multiPane: useReaderStore.getState().bookKeys.length > 1,
+      });
+    const correctPage = (state: TTSController['state']) => {
+      repaginatingRef.current = false;
+      if (
+        ttsController.state !== state ||
+        !canFollowPages() ||
+        getView(bookKey) !== view ||
+        !ttsController.getCurrentPlaybackCfi()
+      )
+        return;
+      if (
+        isTypingNote() ||
+        renderer.getContents().some(({ doc }) => doc.getSelection()?.toString())
+      )
+        return;
+      reengageFollow();
+    };
+    const onRelocate = (event: Event) => {
+      // Foliate preserves the anchor on reflow. A turn or navigation belongs to the reader.
+      if (repaginatingRef.current && (event as CustomEvent).detail?.reason !== 'anchor') cancel();
+    };
     const observer = new ResizeObserver(() => {
       const resized = measured;
       measured = true;
+      cancel();
       const viewSettings = getViewSettings(bookKey);
       const cfi = ttsController.getCurrentPlaybackCfi();
-      if (!followingTTSLocationRef.current) return;
-      // Rotation can push the spoken text onto another page when columns change.
-      // Ignore the observer's initial measurement and leave manual browsing alone.
-      const followPages =
-        resized &&
-        !renderer.scrolled &&
-        !viewSettings?.vertical &&
-        view.book.rendition?.layout !== 'pre-paginated' &&
-        ttsController.state === 'playing' &&
-        isVoiceAndroidTablet();
-      if (!followPages && !placesScrolledFollow(view)) return;
-      if (!cfi || !viewSettings) return;
+      if (!followingTTSLocationRef.current || !cfi || !viewSettings) return;
       const contents = renderer.getContents();
       if (contents.some(({ doc }) => (doc.getSelection()?.toString().length ?? 0) > 0)) return;
       if (isTypingNote()) return;
-      if (followPages) {
-        reengageFollow();
+      if (resized && canFollowPages()) {
+        stopPageFollow();
+        const state = ttsController.state;
+        repaginatingRef.current = true;
+        // Observe the same pane as FoliateViewer. Let its debounced column writes
+        // and the resulting anchor relocation paint before checking visibility.
+        timer = setTimeout(() => {
+          frame = requestAnimationFrame(() => {
+            frame = requestAnimationFrame(() => correctPage(state));
+          });
+        }, TABLET_LAYOUT_DELAY_MS);
         return;
       }
+      if (!placesScrolledFollow(view)) return;
       const { anchor, index } = view.resolveCFI(cfi);
       // At a chapter's top, the chapter named as shown can be the one before,
       // and text is measured from that one: go to the voice, as its mark does.
@@ -1195,8 +1243,13 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         );
       }
     });
-    observer.observe(renderer);
-    return () => observer.disconnect();
+    renderer.addEventListener('relocate', onRelocate);
+    observer.observe(isVoiceAndroidTablet() && !renderer.scrolled ? view : renderer);
+    return () => {
+      cancel();
+      renderer.removeEventListener('relocate', onRelocate);
+      observer.disconnect();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsController, bookKey, viewInited]);
 
