@@ -93,13 +93,17 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
         // Maximum bounds belong to the display, not the current task.
         if (packageName == "com.readest.voice.local" &&
             WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            val tablet = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val shortEdge = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val bounds = windowManager.maximumWindowMetrics.bounds
-                minOf(bounds.width(), bounds.height()) >= 600 * resources.displayMetrics.density
+                minOf(bounds.width(), bounds.height())
             } else {
-                resources.configuration.smallestScreenWidthDp >= 600
+                // On API 26–29 the configuration can also reflect the split.
+                val size = android.graphics.Point()
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay.getRealSize(size)
+                minOf(size.x, size.y)
             }
-            if (tablet) {
+            if (shortEdge >= 600 * resources.displayMetrics.density) {
                 WebViewCompat.addDocumentStartJavaScript(
                     webView, "if (window === window.top) window.__READEST_VOICE_TABLET = true;",
                     setOf("http://tauri.localhost", "https://tauri.localhost")
