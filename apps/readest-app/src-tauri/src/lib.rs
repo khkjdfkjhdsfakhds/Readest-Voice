@@ -458,12 +458,10 @@ fn updater_disabled() -> bool {
     }
 }
 
-#[cfg(desktop)]
 const VOICE_LOCAL_BUNDLE_ID: &str = "com.readest.voice.local";
 
 // Pure build/config decision for disabling the upstream auto-updater even when
-// the packaged app is launched directly from Finder with no shell env vars.
-#[cfg(desktop)]
+// the packaged app is launched directly from Finder/launcher with no shell env vars.
 fn updater_disabled_by_build_or_config(
     build_voice_local: bool,
     build_disable_updater: bool,
@@ -476,13 +474,11 @@ fn updater_disabled_by_build_or_config(
         || matches!(updater_endpoints, Some([]))
 }
 
-#[cfg(desktop)]
 fn is_voice_app_local_config(config: &tauri::Config) -> bool {
     option_env!("READEST_VOICE_APP_LOCAL") == Some("true")
         || config.identifier == VOICE_LOCAL_BUNDLE_ID
 }
 
-#[cfg(desktop)]
 pub(crate) fn updater_disabled_for_config(config: &tauri::Config) -> bool {
     let endpoints = config
         .plugins
@@ -491,12 +487,20 @@ pub(crate) fn updater_disabled_for_config(config: &tauri::Config) -> bool {
         .and_then(|v| v.get("endpoints"))
         .and_then(|v| v.as_array())
         .map(Vec::as_slice);
-    updater_disabled_by_build_or_config(
+    let disabled_by_build_or_config = updater_disabled_by_build_or_config(
         option_env!("READEST_VOICE_APP_LOCAL") == Some("true"),
         option_env!("READEST_BUILD_DISABLE_UPDATER") == Some("true"),
         &config.identifier,
         endpoints,
-    ) || updater_disabled()
+    );
+    #[cfg(desktop)]
+    {
+        disabled_by_build_or_config || updater_disabled()
+    }
+    #[cfg(not(desktop))]
+    {
+        disabled_by_build_or_config
+    }
 }
 
 // Authoritative source of truth for the frontend `hasUpdater` capability.
@@ -993,15 +997,8 @@ pub fn run() {
             // `is_updater_disabled` command that `NativeAppService.init()` reads
             // authoritatively; the injected global below is only a best-effort
             // fast path.
-            #[cfg(desktop)]
             let updater_disabled = updater_disabled_for_config(app.config());
-            #[cfg(not(desktop))]
-            let updater_disabled = false;
-
-            #[cfg(desktop)]
             let voice_app_local = is_voice_app_local_config(app.config());
-            #[cfg(not(desktop))]
-            let voice_app_local = false;
 
             // One id per app run. The OS keeps re-delivering the URL the app was
             // launched with — Android re-reads the sticky `activity.intent`

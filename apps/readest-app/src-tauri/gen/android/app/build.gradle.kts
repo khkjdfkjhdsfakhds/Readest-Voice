@@ -18,11 +18,17 @@ val tauriProperties = Properties().apply {
 android {
     compileSdk = 36
     namespace = "com.bilingify.readest"
+    val isVoiceAppLocal =
+        project.findProperty("voiceAppLocal")?.toString()?.equals("true", ignoreCase = true) == true
     if (project.findProperty("penFlavor") == "booxPen") {
         // The BOOX Pen SDK and its mmkv dependency both bundle libc++_shared.
         packaging.jniLibs.pickFirsts.add("lib/*/libc++_shared.so")
     }
-    val keystorePropertiesFile = rootProject.file("keystore.properties")
+    val externalKeystoreFile = System.getenv("READEST_VOICE_KEYSTORE_PROPERTIES")
+        ?.takeIf { it.isNotBlank() }
+        ?.let { File(it) }
+        ?.takeIf { it.exists() }
+    val keystorePropertiesFile = externalKeystoreFile ?: rootProject.file("keystore.properties")
     val keystoreProperties = Properties()
     if (keystorePropertiesFile.exists()) {
         keystoreProperties.load(FileInputStream(keystorePropertiesFile))
@@ -35,19 +41,23 @@ android {
         manifestPlaceholders["usesCleartextTraffic"] = "true"
         // Sentry DSN precedence: environment (CI secret / shell export) wins,
         // else the gitignored .env.local, else .env at the app root (../../../
-        // from this module). Empty => Sentry auto-init no-ops.
-        manifestPlaceholders["sentryDsn"] = System.getenv("SENTRY_DSN")?.takeIf { it.isNotBlank() }
-            ?: listOf("../../../.env.local", "../../../.env")
-                .map { rootProject.file(it) }
-                .filter { it.exists() }
-                .firstNotNullOfOrNull { f ->
-                    f.readLines()
-                        .map { it.trim() }
-                        .firstOrNull { it.startsWith("SENTRY_DSN=") }
-                        ?.substringAfter("=")?.trim()?.trim('"', '\'')?.takeIf { it.isNotEmpty() }
-                }
-            ?: ""
-        applicationId = "com.bilingify.readest"
+        // from this module). Empty => Sentry auto-init no-ops. Disabled on Readest Voice.
+        manifestPlaceholders["sentryDsn"] = if (isVoiceAppLocal) {
+            ""
+        } else {
+            System.getenv("SENTRY_DSN")?.takeIf { it.isNotBlank() }
+                ?: listOf("../../../.env.local", "../../../.env")
+                    .map { rootProject.file(it) }
+                    .filter { it.exists() }
+                    .firstNotNullOfOrNull { f ->
+                        f.readLines()
+                            .map { it.trim() }
+                            .firstOrNull { it.startsWith("SENTRY_DSN=") }
+                            ?.substringAfter("=")?.trim()?.trim('"', '\'')?.takeIf { it.isNotEmpty() }
+                    }
+                ?: ""
+        }
+        applicationId = if (isVoiceAppLocal) "com.readest.voice.local" else "com.bilingify.readest"
         minSdk = 26
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()

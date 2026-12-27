@@ -36,6 +36,7 @@ import { ensureDeviceIdentity } from './deviceIdentity';
 export interface Context {
   fs: FileSystem;
   isMobile: boolean;
+  isAndroidApp?: boolean;
   isDesktopApp?: boolean;
   isEink: boolean;
   isAppDataSandbox: boolean;
@@ -73,6 +74,41 @@ export const getVoiceDefaultViewSettings = (): Partial<ViewSettings> => ({
   animated: true,
   pageTurnStyle: 'slide',
   clickTurnZone: 'edge',
+  ttsPlayerStyle: 'minimal',
+  ttsHighlightGranularity: 'sentence',
+  ttsHighlightOptions: { style: 'highlight', color: '#3b82f6' },
+});
+
+/**
+ * Mobile/Android ViewSettings defaults for standalone Readest Voice:
+ * single-column narrow margins + outer 15% edge tap zones + zero-reflow overlay TTS.
+ */
+export const getVoiceMobileViewSettings = (): Partial<ViewSettings> => ({
+  defaultFont: 'Sans-serif',
+  overrideFont: false,
+  overrideLayout: false,
+  defaultFontSize: 18,
+  lineHeight: 1.8,
+  paragraphMargin: 0.85,
+  textIndent: 2,
+  fullJustification: true,
+  maxInlineSize: 640,
+  marginTopPx: 44,
+  marginBottomPx: 44,
+  marginLeftPx: 18,
+  marginRightPx: 18,
+  compactMarginTopPx: 16,
+  compactMarginBottomPx: 16,
+  compactMarginLeftPx: 16,
+  compactMarginRightPx: 16,
+  gapPercent: 5,
+  columnGapPx: 24,
+  maxColumnCount: 1,
+  spreadMode: 'none',
+  animated: true,
+  pageTurnStyle: 'slide',
+  clickTurnZone: 'edge',
+  disableDoubleClick: true,
   ttsPlayerStyle: 'minimal',
   ttsHighlightGranularity: 'sentence',
   ttsHighlightOptions: { style: 'highlight', color: '#3b82f6' },
@@ -155,9 +191,13 @@ export function getDefaultViewSettings(ctx: Context): ViewSettings {
     ...DEFAULT_VIEW_SETTINGS_CONFIG,
     spreadMode: ctx.isDesktopApp ? 'auto' : 'none',
     ...(ctx.isMobile ? DEFAULT_MOBILE_VIEW_SETTINGS : {}),
-    ...(ctx.isEink ? DEFAULT_EINK_VIEW_SETTINGS : {}),
     ...(isCJKEnv() ? DEFAULT_CJK_VIEW_SETTINGS : {}),
-    ...(isVoiceAppLocal() ? getVoiceDefaultViewSettings() : {}),
+    ...(isVoiceAppLocal()
+      ? ctx.isMobile
+        ? getVoiceMobileViewSettings()
+        : getVoiceDefaultViewSettings()
+      : {}),
+    ...(ctx.isEink ? DEFAULT_EINK_VIEW_SETTINGS : {}),
     ...{ ...DEFAULT_TRANSLATOR_CONFIG, translateTargetLang: getTargetLang() },
   };
 }
@@ -303,6 +343,7 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
   let upgradedVoiceProfile = false;
   if (
     isVoiceAppLocal() &&
+    !ctx.isMobile &&
     hasSavedSettings &&
     savedVoiceUiProfileVersion < VOICE_UI_PROFILE_VERSION
   ) {
@@ -354,7 +395,9 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
     settings.replicaDeviceId ||= uuidv4();
   }
 
-  if (seedVoiceCustomTTSPresets(settings)) {
+  if (
+    seedVoiceCustomTTSPresets(settings, { isMobile: ctx.isMobile, isAndroidApp: ctx.isAndroidApp })
+  ) {
     needsSave = true;
   }
 

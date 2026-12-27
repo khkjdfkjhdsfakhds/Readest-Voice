@@ -42,6 +42,8 @@ interface TTSVoicesPageProps {
   // Runs just before the page leaves for sign-in or the plans page (a locked
   // voice, or a Readest Voice preview signed out), with the engine on show.
   onLeave: (section: string) => void;
+  // Opens the Custom TTS Service editor directly when a BYOK service needs an API key.
+  onConfigureService?: (serviceId: string) => void;
 }
 
 // Voices for one language, each previewable, one of them chosen as the voice
@@ -55,6 +57,7 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
   onDefaultChange,
   initialSection,
   onLeave,
+  onConfigureService,
 }) => {
   const _ = useTranslation();
   const router = useAppRouter();
@@ -274,6 +277,7 @@ const TTSVoicesPage: React.FC<TTSVoicesPageProps> = ({
             preview={preview}
             onRefresh={library?.refreshVoices ? () => void handleRefreshVoices() : undefined}
             refreshing={refreshing}
+            onConfigureService={onConfigureService}
           />
         ) : (
           <div className='flex justify-center py-8' aria-busy='true'>

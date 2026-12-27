@@ -14,6 +14,7 @@ import {
   assertLocalOnlyDispatchUrl,
   getAmbiguousBillingFailure,
   getCustomTTSCatalogGeneration,
+  isDirectMiniMaxService,
   isLocalOnlyCustomService,
   isLocalOnlyServiceId,
   isLocalTTSHubService,
@@ -27,6 +28,13 @@ import {
   type TTSFatalErrorCode,
   TTSVoiceFatalError,
 } from '../localVoicePrivacy';
+import {
+  assertDirectMiniMaxHttps,
+  buildDirectMiniMaxSpeechBody,
+  decodeDirectMiniMaxSpeechResponse,
+  minimaxSpeechEndpoint,
+  requestDirectMiniMaxVoices,
+} from './minimaxDirect';
 import { TTSUtils } from '../TTSUtils';
 import { MULTILINGUAL_LANG, type TTSVoice, type TTSVoicesGroup } from '../types';
 import { computeTTSCacheKey } from './cache';
@@ -38,6 +46,7 @@ import {
   type SpeechSynthesisResult,
 } from './types';
 
+export { isDirectMiniMaxService };
 export const CUSTOM_TTS_PROVIDER_ID = 'custom-tts';
 export const LOOPBACK_MAX_LOOKAHEAD_SENTENCES = 2;
 export const MINIMAX_MAX_LOOKAHEAD_SENTENCES = 1;
@@ -58,6 +67,7 @@ export const OPENAI_TTS_VOICES = [
 
 // How long a service gets to list its voices before the standard names stand in.
 const VOICE_LIST_TIMEOUT_MS = 5000;
+const DIRECT_MINIMAX_VOICE_LIST_TIMEOUT_MS = 8000;
 
 // Xiaomi MiMo has no /audio/voices endpoint; its preset voices are fixed.
 // https://github.com/XiaomiMiMo/MiMo-Skills/tree/main/skills/mimo-v2-5-tts
@@ -117,13 +127,17 @@ export const customVoiceId = (serviceId: string, voice: string) => `${serviceId}
 const endpoint = (service: CustomTTSService, path: string) =>
   `${service.baseUrl.replace(/(\/audio\/(speech|voices))?\/*$/, '')}${path}`;
 
-// MiMo's, Fish's and ElevenLabs' endpoints are known, so the path typed into
-// their base URL is ignored. ElevenLabs names the voice in the path.
+// MiMo's, Fish's, ElevenLabs', and direct MiniMax's endpoints are known, so
+// the path typed into their base URL is ignored. ElevenLabs names the voice in
+// the path.
 export const speechEndpoint = (service: CustomTTSService, voice = '{voice_id}') => {
   if (isMiMoService(service)) return new URL('/v1/chat/completions', service.baseUrl).href;
   if (isFishService(service)) return new URL('/v1/tts/stream/with-timestamp', service.baseUrl).href;
   if (isElevenLabsService(service)) {
     return `${new URL(service.baseUrl).origin}/v1/text-to-speech/${voice}/with-timestamps`;
+  }
+  if (isDirectMiniMaxService(service)) {
+    return minimaxSpeechEndpoint(service.baseUrl);
   }
   return endpoint(service, '/audio/speech');
 };
@@ -292,7 +306,10 @@ const requestVoiceList = async (
 // offers that service's own voices, the reader's choice among them, rather
 // than OpenAI's (#7974).
 const SAVED_VOICES_KEY = 'readest-custom-tts-voices';
-type SavedVoices = Record<string, { baseUrl: string; voices: ListedVoice[] }>;
+type SavedVoices = Record<
+  string,
+  { baseUrl: string; updatedAt?: number; hasKey?: boolean; voices: ListedVoice[] }
+>;
 
 export { getCustomTTSCatalogGeneration, subscribeCustomTTSVoicesRefreshed };
 
@@ -310,16 +327,43 @@ const readSavedVoices = (): SavedVoices => {
 
 const savedVoices = (service: CustomTTSService): ListedVoice[] | null => {
   const saved = readSavedVoices()[service.id];
-  return saved?.baseUrl === service.baseUrl ? saved.voices : null;
+  if (!saved || saved.baseUrl !== service.baseUrl) return null;
+  if (
+    saved.updatedAt !== undefined &&
+    service.updatedAt !== undefined &&
+    saved.updatedAt !== service.updatedAt
+  ) {
+    return null;
+  }
+  if (saved.hasKey !== undefined && saved.hasKey !== Boolean(service.apiKey?.trim())) {
+    return null;
+  }
+  return saved.voices;
 };
 
 const saveVoices = (service: CustomTTSService, voices: ListedVoice[]) => {
   try {
     const saved = readSavedVoices();
-    saved[service.id] = { baseUrl: service.baseUrl, voices };
+    saved[service.id] = {
+      baseUrl: service.baseUrl,
+      ...(service.updatedAt !== undefined ? { updatedAt: service.updatedAt } : {}),
+      hasKey: Boolean(service.apiKey?.trim()),
+      voices,
+    };
     localStorage.setItem(SAVED_VOICES_KEY, JSON.stringify(saved));
   } catch {
     // No storage here: the list just isn't remembered.
+  }
+};
+
+const clearSavedVoices = (service: Pick<CustomTTSService, 'id'>) => {
+  try {
+    const saved = readSavedVoices();
+    if (!(service.id in saved)) return;
+    delete saved[service.id];
+    localStorage.setItem(SAVED_VOICES_KEY, JSON.stringify(saved));
+  } catch {
+    // No storage here.
   }
 };
 
@@ -480,6 +524,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
   // standing in for the whole session.
   #lists = new Map<string, ListedVoice[]>();
   #offlineKeys = new Set<string>();
+  #authStateByKey = new Map<string, 'missing_key' | 'invalid_key'>();
   #catalogGeneration = getCustomTTSCatalogGeneration();
 
   #syncCatalogGeneration(): boolean {
@@ -487,6 +532,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     if (this.#catalogGeneration === current) return false;
     this.#lists.clear();
     this.#offlineKeys.clear();
+    this.#authStateByKey.clear();
     this.#catalogGeneration = current;
     return true;
   }
@@ -502,6 +548,59 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     if (isMiMoService(service)) return MIMO_VOICES;
     if (isFishService(service)) return FISH_VOICES;
     const key = `${service.id} ${service.baseUrl}`;
+
+    if (isDirectMiniMaxService(service)) {
+      if (!service.apiKey?.trim()) {
+        this.#authStateByKey.set(key, 'missing_key');
+        this.#offlineKeys.delete(key);
+        this.#lists.delete(key);
+        clearSavedVoices(service);
+        return [];
+      }
+      if (!force) {
+        const known = this.#lists.get(key);
+        const hasAuthError = this.#authStateByKey.has(key);
+        if (known && !this.#offlineKeys.has(key) && !hasAuthError) return known;
+        if (preferSavedAfterSync) {
+          const synced = savedVoices(service);
+          if (synced !== null && synced.length > 0) {
+            this.#authStateByKey.delete(key);
+            this.#offlineKeys.delete(key);
+            this.#lists.set(key, synced);
+            return synced;
+          }
+        }
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), DIRECT_MINIMAX_VOICE_LIST_TIMEOUT_MS);
+      const result = await requestDirectMiniMaxVoices(service, controller.signal).finally(() =>
+        clearTimeout(timer),
+      );
+      if (result.status === 'missing_key' || result.status === 'invalid_key') {
+        this.#authStateByKey.set(key, result.status);
+        this.#offlineKeys.delete(key);
+        this.#lists.delete(key);
+        clearSavedVoices(service);
+        return [];
+      }
+      if (result.status === 'ok') {
+        this.#authStateByKey.delete(key);
+        this.#offlineKeys.delete(key);
+        saveVoices(service, result.voices);
+        this.#lists.set(key, result.voices);
+        return result.voices;
+      }
+      this.#authStateByKey.delete(key);
+      this.#offlineKeys.add(key);
+      const cached = savedVoices(service);
+      if (cached !== null) {
+        this.#lists.set(key, cached);
+        return cached;
+      }
+      this.#lists.delete(key);
+      return [];
+    }
+
     if (!force) {
       const known = this.#lists.get(key);
       if (known && !this.#offlineKeys.has(key)) return known;
@@ -562,6 +661,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     if (force) {
       this.#lists.clear();
       this.#offlineKeys.clear();
+      this.#authStateByKey.clear();
     }
     const services = this.getServices();
     const lists = await Promise.all(
@@ -576,12 +676,16 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
   groupVoices(voices: TTSVoice[]): Omit<TTSVoicesGroup, 'disabled'>[] {
     return this.getServices().map((service) => {
       const key = `${service.id} ${service.baseUrl}`;
+      const authState = this.#authStateByKey.get(key);
       return {
         id: `${this.id}:${service.id}`,
         name: service.name,
         literalName: true,
+        customServiceId: service.id,
         voices: voices.filter((voice) => voice.id.startsWith(`${service.id}:`)),
         ...(this.#offlineKeys.has(key) ? { offline: true } : {}),
+        ...(authState === 'missing_key' ? { missingApiKey: true } : {}),
+        ...(authState === 'invalid_key' ? { invalidApiKey: true } : {}),
       };
     });
   }
@@ -694,9 +798,17 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     const isLocalOnly =
       isLocalOnlyCustomService(service) || !!TTSUtils.isRememberedLocalOnlyService?.(service.id);
     const isMiniMax = isMiniMaxCustomService(service);
+    const isDirectMiniMax = isDirectMiniMaxService(service);
     const isMiMo = isMiMoService(service);
     const isFish = isFishService(service);
     const isElevenLabs = isElevenLabsService(service);
+    if (isDirectMiniMax && !service.apiKey?.trim()) {
+      throw new TTSVoiceFatalError(
+        'minimax_credentials_missing',
+        `${service.name}: MiniMax API key is not configured`,
+        { serviceId: service.id, voiceId: req.voice, localOnly: false },
+      );
+    }
     const synthesisKey = isMiniMax
       ? computeTTSCacheKey(`${this.id}#${this.cacheScope(req)}`, req)
       : null;
@@ -757,6 +869,8 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
       const targetUrl = speechEndpoint(service, encodeURIComponent(voice));
       if (isLocalOnly) {
         assertLocalOnlyDispatchUrl(service, targetUrl, req.voice);
+      } else if (isDirectMiniMax) {
+        assertDirectMiniMaxHttps(service.baseUrl);
       }
       let res: Response;
       try {
@@ -773,10 +887,12 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
               ? { text, reference_id: voice, format: 'mp3' }
               : isElevenLabs
                 ? { text, model_id: service.model }
-                : body,
+                : isDirectMiniMax
+                  ? buildDirectMiniMaxSpeechBody(service, voice, req.text)
+                  : body,
           ),
           signal: controller.signal,
-          ...(isLocalOnly
+          ...(isLocalOnly || isDirectMiniMax
             ? ({ redirect: 'error' as RequestRedirect, maxRedirections: 0 } as RequestInit)
             : {}),
         });
@@ -812,6 +928,13 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           'local_privacy_blocked',
           `${service.name}: blocked HTTP ${res.status} redirect on local-only TTS service`,
           { serviceId: service.id, voiceId: req.voice, status: res.status, localOnly: true },
+        );
+      }
+      if (isDirectMiniMax && res.status >= 300 && res.status < 400) {
+        throwAmbiguousMiniMaxError(
+          'service_error',
+          `${service.name}: blocked HTTP ${res.status} redirect on direct MiniMax request`,
+          { status: res.status },
         );
       }
       if (isLocalOnly && res.url) {
@@ -853,6 +976,19 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           });
         }
         if (FATAL_STATUSES.has(res.status)) {
+          if (isDirectMiniMax && (res.status === 401 || res.status === 403)) {
+            const serviceKey = `${service.id} ${service.baseUrl}`;
+            this.#authStateByKey.set(serviceKey, 'invalid_key');
+            this.#lists.delete(serviceKey);
+            clearSavedVoices(service);
+            notifyCustomTTSVoicesRefreshed();
+            throw new TTSVoiceFatalError('minimax_credentials_invalid', message, {
+              serviceId: service.id,
+              voiceId: req.voice,
+              status: res.status,
+              localOnly: false,
+            });
+          }
           if (isLocalOnly) {
             throw new TTSVoiceFatalError('service_error', message, {
               serviceId: service.id,
@@ -881,6 +1017,30 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
       }
       if (isFish) return await decodeFishStream(res, text);
       if (isElevenLabs) return await decodeElevenLabs(res, text);
+      if (isDirectMiniMax) {
+        try {
+          const jsonBody = await res.json();
+          const audio = decodeDirectMiniMaxSpeechResponse(jsonBody, service, req.voice);
+          return { audio, boundaries: [] };
+        } catch (err) {
+          if (err instanceof TTSVoiceFatalError) {
+            if (err.code === 'minimax_credentials_invalid') {
+              const serviceKey = `${service.id} ${service.baseUrl}`;
+              this.#authStateByKey.set(serviceKey, 'invalid_key');
+              this.#lists.delete(serviceKey);
+              clearSavedVoices(service);
+              notifyCustomTTSVoicesRefreshed();
+            }
+            throw err;
+          }
+          if (signal.aborted) throw abortError();
+          throwAmbiguousMiniMaxError(
+            'upstream_timeout',
+            `${service.name}: MiniMax response stream interrupted or invalid`,
+            { status: res.status, cause: err },
+          );
+        }
+      }
       try {
         const rawAudio = isMiMo ? await decodeMiMoAudio(res) : await res.arrayBuffer();
         const declaredLength = Number(res.headers?.get?.('content-length') ?? '');

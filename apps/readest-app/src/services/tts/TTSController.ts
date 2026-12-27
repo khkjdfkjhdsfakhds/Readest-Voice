@@ -4534,6 +4534,9 @@ export class TTSController extends EventTarget {
     // Services the user set up themselves come next, hidden when unavailable.
     // A service whose list failed to load as Read Aloud started is asked again;
     // explicit forceRefresh re-queries local hubs with `?refresh=1`.
+    if (!this.ttsCustomClient.initialized && this.#customTTSServices().length > 0) {
+      await withinEngineTimeout(this.ttsCustomClient.init(), false);
+    }
     if (this.ttsCustomClient.initialized) {
       this.ttsCustomVoices = await this.ttsCustomClient.refreshVoices(
         options?.forceRefresh ?? false,
@@ -4543,7 +4546,11 @@ export class TTSController extends EventTarget {
     }
     const ttsCustomVoices = this.ttsCustomClient.initialized
       ? (await this.ttsCustomClient.getVoices(lang)).filter(
-          (group) => group.voices.length > 0 || group.offline === true,
+          (group) =>
+            group.voices.length > 0 ||
+            group.offline === true ||
+            group.missingApiKey === true ||
+            group.invalidApiKey === true,
         )
       : [];
 

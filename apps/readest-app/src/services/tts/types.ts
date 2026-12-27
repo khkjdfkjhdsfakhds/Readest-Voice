@@ -43,6 +43,12 @@ export type TTSVoicesGroup = {
   disabled?: boolean;
   // Local hub service was unreachable and is showing cached/empty state.
   offline?: boolean;
+  // Remote BYOK service has no API key configured yet.
+  missingApiKey?: boolean;
+  // Remote BYOK service rejected the configured API key.
+  invalidApiKey?: boolean;
+  // Backing CustomTTSService ID when group represents a user-configured service.
+  customServiceId?: string;
   // Named by the user (their own service): shown as is, like a voice's literalName.
   literalName?: boolean;
   // The client that speaks these voices (its persisted name), so a picker can

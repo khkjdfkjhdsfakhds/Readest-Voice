@@ -45,13 +45,33 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   const router = useAppRouter();
   const { token, user } = useAuth();
   const hasPremium = isCustomTTSAllowed(token);
-  const [showCustomServices, setShowCustomServices] = useState(false);
+  const { settings, setSettings, saveSettings, requestedSubPage, setRequestedSubPage } =
+    useSettingsStore();
+  const initialCustomTarget =
+    typeof requestedSubPage === 'string' && requestedSubPage.startsWith('custom-tts') && hasPremium
+      ? requestedSubPage.slice('custom-tts'.length).replace(/^:/, '') || null
+      : undefined;
+  const [showCustomServices, setShowCustomServices] = useState(initialCustomTarget !== undefined);
+  const [initialCustomServiceId, setInitialCustomServiceId] = useState<string | null>(
+    initialCustomTarget ?? null,
+  );
   const [returnTo, setReturnTo] = useState(() => returnToVoices);
   const [showVoices, setShowVoices] = useState(returnTo !== null);
   // Spent on this mount: a later open of Settings starts on this panel again.
   useEffect(() => {
     returnToVoices = null;
   }, []);
+  useEffect(() => {
+    if (typeof requestedSubPage !== 'string' || !requestedSubPage.startsWith('custom-tts')) return;
+    if (hasPremium) {
+      setInitialCustomServiceId(
+        requestedSubPage.slice('custom-tts'.length).replace(/^:/, '') || null,
+      );
+      setShowVoices(false);
+      setShowCustomServices(true);
+    }
+    setRequestedSubPage?.(null);
+  }, [requestedSubPage, hasPremium, setRequestedSubPage]);
   const [voiceLibrary, setVoiceLibrary] = useState<VoiceLibrary | null>(null);
   const [defaultVoiceName, setDefaultVoiceName] = useState<string | null>(null);
   const { getBookData } = useBookDataStore();
@@ -59,7 +79,6 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   const voiceLang =
     (bookKey && getBookData(bookKey)?.book?.primaryLanguage) || getLocale().split('-')[0]!;
   const { getViewSettings } = useReaderStore();
-  const { settings, setSettings, saveSettings } = useSettingsStore();
   const viewSettings = getViewSettings(bookKey) || settings.globalViewSettings;
   const showInlineReadings = ['ja', 'ko'].includes(getLocale().toLowerCase().split('-')[0]!);
 
@@ -247,6 +266,16 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
           onLeave={(section) => {
             returnToVoices = section;
           }}
+          onConfigureService={
+            hasPremium
+              ? (serviceId) => {
+                  setReturnTo(null);
+                  setShowVoices(false);
+                  setInitialCustomServiceId(serviceId);
+                  setShowCustomServices(true);
+                }
+              : undefined
+          }
         />
       </div>
     );
@@ -255,7 +284,13 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   if (showCustomServices) {
     return (
       <div className='w-full'>
-        <CustomTTSServices onBack={() => setShowCustomServices(false)} />
+        <CustomTTSServices
+          initialServiceId={initialCustomServiceId}
+          onBack={() => {
+            setInitialCustomServiceId(null);
+            setShowCustomServices(false);
+          }}
+        />
       </div>
     );
   }

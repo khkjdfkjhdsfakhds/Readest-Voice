@@ -34,6 +34,7 @@ import { getEnabledCustomTTSServices } from '@/store/customTTSStore';
 import { navigateToLogin, navigateToProfile } from '@/utils/nav';
 import { TTSVoice, TTSVoicesGroup } from '@/services/tts';
 import {
+  CLOUD_MINIMAX_TURBO_SERVICE_ID,
   formatLocalTTSError,
   isLocalOnlyServiceId,
   isLocalVoicePrivacyLocked,
@@ -133,7 +134,12 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
   const { user } = useAuth();
   const getViewSettings = useReaderStore((s) => s.getViewSettings);
   const setViewSettings = useReaderStore((s) => s.setViewSettings);
-  const { setSettingsDialogBookKey, setRequestedPanel, setSettingsDialogOpen } = useSettingsStore();
+  const {
+    setSettingsDialogBookKey,
+    setRequestedPanel,
+    setRequestedSubPage,
+    setSettingsDialogOpen,
+  } = useSettingsStore();
 
   const viewSettings = getViewSettings(bookKey);
   const [activeView, setActiveView] = useState<'controls' | 'voices'>(initialView);
@@ -321,6 +327,15 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
     setSettingsDialogOpen(true);
   };
 
+  const handleConfigureCustomService = (serviceId: string) => {
+    voicePreview.stop();
+    onClose();
+    setSettingsDialogBookKey(bookKey);
+    setRequestedPanel('TTS');
+    setRequestedSubPage(`custom-tts:${serviceId}`);
+    setSettingsDialogOpen(true);
+  };
+
   const handleUpgrade = () => {
     voicePreview.stop();
     onClose();
@@ -338,7 +353,14 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
   };
 
   const offeredGroups = useMemo(
-    () => voiceGroups.filter((group) => group.voices.length > 0 || group.offline === true),
+    () =>
+      voiceGroups.filter(
+        (group) =>
+          group.voices.length > 0 ||
+          group.offline === true ||
+          group.missingApiKey === true ||
+          group.invalidApiKey === true,
+      ),
     [voiceGroups],
   );
   const activeSection = resolveActiveVoiceSection(voiceSection, offeredGroups);
@@ -467,6 +489,18 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
           {formatLocalTTSError(ttsError, _)}
         </span>
         <div className='flex shrink-0 items-center gap-1.5'>
+          {(ttsError.code === 'minimax_credentials_missing' ||
+            ttsError.code === 'minimax_credentials_invalid') && (
+            <button
+              type='button'
+              onClick={() =>
+                handleConfigureCustomService(ttsError.serviceId || CLOUD_MINIMAX_TURBO_SERVICE_ID)
+              }
+              className='btn btn-xs btn-contrast shrink-0'
+            >
+              {_('Configure API Key')}
+            </button>
+          )}
           {onRetry && (
             <button type='button' onClick={onRetry} className='btn btn-xs btn-contrast shrink-0'>
               {_('Retry')}
@@ -494,7 +528,7 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
           onClose();
         }
       }}
-      className='fixed inset-0 z-50 flex items-center justify-center bg-black/15 p-3 sm:p-4'
+      className='fixed inset-0 z-50 flex items-center justify-center bg-black/15 p-3 max-sm:p-2 sm:p-4'
     >
       <div
         role='dialog'
@@ -507,14 +541,14 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
           'eink-bordered bg-base-100 text-base-content border-base-content/15',
           'flex flex-col rounded-2xl border font-sans shadow-2xl',
           activeView === 'voices'
-            ? 'h-[min(86vh,720px)] sm:h-[min(88vh,740px)] sm:max-h-[min(88vh,740px)] w-[min(640px,calc(100vw-2rem))] overflow-hidden'
-            : 'max-h-[min(88vh,680px)] w-[min(460px,calc(100vw-2rem))] overflow-y-auto',
+            ? 'h-[min(86vh,720px)] max-sm:h-[min(86dvh,720px)] sm:h-[min(88vh,740px)] sm:max-h-[min(88vh,740px)] w-[min(640px,calc(100vw-2rem))] max-sm:w-[min(640px,calc(100vw-1rem))] overflow-hidden'
+            : 'max-h-[min(88vh,680px)] max-sm:max-h-[min(88dvh,680px)] w-[min(460px,calc(100vw-2rem))] max-sm:w-[min(460px,calc(100vw-1rem))] overflow-y-auto',
         )}
       >
         {activeView === 'controls' ? (
           <>
             {/* Controls Header: Title + Read from Current Page + Settings + Close */}
-            <div className='border-base-content/10 flex shrink-0 items-center justify-between gap-2 border-b px-4 py-2.5'>
+            <div className='border-base-content/10 flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2.5 sm:px-4'>
               <span className='shrink-0 text-base font-semibold'>{_('Read Aloud')}</span>
               <div className='flex shrink-0 items-center gap-1'>
                 <button
@@ -732,7 +766,9 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
               {/* Speed Control */}
               <div className='flex flex-col gap-1.5'>
                 <div className='flex items-center gap-3'>
-                  <span className='w-12 shrink-0 text-sm font-medium'>{_('Speed')}</span>
+                  <span className='min-w-[4.75rem] shrink-0 whitespace-nowrap text-sm font-medium'>
+                    {_('Speed')}
+                  </span>
                   <input
                     type='range'
                     data-testid='dashboard-speed-slider'
@@ -751,7 +787,7 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
                     {formatRate(rate)}
                   </span>
                 </div>
-                <div className='flex flex-wrap items-center gap-1.5 ps-15'>
+                <div className='flex flex-wrap items-center gap-1.5 ps-[5.5rem]'>
                   {SPEED_PRESETS.map((preset) => {
                     const active = Math.abs(rate - preset) < 0.01;
                     return (
@@ -781,7 +817,7 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
                   onClick={handleMuteToggle}
                   aria-label={volume > 0 ? _('Mute') : _('Unmute')}
                   title={volume > 0 ? _('Mute') : _('Unmute')}
-                  className='text-base-content/80 hover:text-base-content flex w-12 shrink-0 items-center gap-1 text-sm font-medium'
+                  className='text-base-content/80 hover:text-base-content flex min-w-[4.75rem] shrink-0 items-center gap-1 text-sm font-medium whitespace-nowrap'
                 >
                   {volume <= 0 ? (
                     <MdVolumeOff className='h-4 w-4 shrink-0' />
@@ -810,8 +846,8 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
               </div>
 
               {/* Sleep Timer Chips */}
-              <div className='flex flex-wrap items-center gap-2'>
-                <span className='text-base-content/80 flex w-12 shrink-0 items-center gap-1 text-sm font-medium'>
+              <div className='flex flex-wrap items-center gap-x-3 gap-y-2'>
+                <span className='text-base-content/80 flex min-w-[4.75rem] shrink-0 items-center gap-1 text-sm font-medium whitespace-nowrap'>
                   <MdAlarm className='h-4 w-4 shrink-0' aria-hidden='true' />
                   <span>{_('Timer')}</span>
                 </span>
@@ -894,7 +930,7 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
             {renderErrorAlert()}
 
             {/* Spacious Picker Body: Wrapped Service Tabs (height-capped) + Compact Search + Scrollable VoiceList */}
-            <div className='flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden px-4 py-1.5'>
+            <div className='flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden px-3 py-1.5 sm:px-4'>
               <div className='max-h-24 shrink-0 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden'>
                 <VoiceServiceTabs
                   groups={offeredGroups}
@@ -946,6 +982,7 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
                   favoritesOnly={isFavoritesSection}
                   onRefresh={onRefreshVoices ? () => void handleRefreshVoicesClick() : undefined}
                   refreshing={refreshingVoices}
+                  onConfigureService={handleConfigureCustomService}
                   selected={{ voiceId: localSelectedVoice }}
                   defaultVoice={globalDefault}
                   onSetDefault={handleSetDefaultVoice}

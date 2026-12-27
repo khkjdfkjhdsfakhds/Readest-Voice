@@ -6,6 +6,7 @@ import { MULTILINGUAL_LANG, type TTSVoice } from './types';
 import { getSampleText } from './voicePreviewText';
 
 export const LOCAL_TTS_HUB_ORIGIN = 'http://127.0.0.1:18765';
+export const DEFAULT_MINIMAX_API_BASE_URL = 'https://api.minimax.cn';
 export const LOCAL_VOXCPM2_SERVICE_ID = 'local-voxcpm2';
 export const LOCAL_QWEN3_SERVICE_ID = 'local-qwen3';
 export const CLOUD_MINIMAX_TURBO_SERVICE_ID = 'cloud-minimax-turbo';
@@ -23,6 +24,9 @@ export const LOCAL_ONLY_SERVICE_IDS: ReadonlySet<string> = new Set([
   LOCAL_QWEN3_SERVICE_ID,
 ]);
 
+export const isSharedMiniMaxPresetId = (serviceId: string | null | undefined): boolean =>
+  serviceId === CLOUD_MINIMAX_TURBO_SERVICE_ID || serviceId === CLOUD_MINIMAX_HD_SERVICE_ID;
+
 export const CANONICAL_LOCAL_ONLY_BASE_URLS: Readonly<Record<string, string>> = {
   [LOCAL_VOXCPM2_SERVICE_ID]: `${LOCAL_TTS_HUB_ORIGIN}/engines/voxcpm2/v1`,
   [LOCAL_QWEN3_SERVICE_ID]: `${LOCAL_TTS_HUB_ORIGIN}/engines/qwen3/v1`,
@@ -32,7 +36,6 @@ export const getCanonicalLocalOnlyBaseUrl = (
   serviceId: string | null | undefined,
 ): string | null => (serviceId ? (CANONICAL_LOCAL_ONLY_BASE_URLS[serviceId] ?? null) : null);
 
-const LOCAL_HUB_PRESET_ID_SET: ReadonlySet<string> = new Set(VOICE_LOCAL_TTS_PRESET_IDS);
 const SEEDED_BASELINE_TS = 1;
 
 export type TTSFatalErrorCode =
@@ -43,6 +46,8 @@ export type TTSFatalErrorCode =
   | 'local_language_mismatch'
   | 'local_privacy_blocked'
   | 'upstream_timeout'
+  | 'minimax_credentials_missing'
+  | 'minimax_credentials_invalid'
   | 'service_error';
 
 export interface TTSPlaybackError {
@@ -88,6 +93,10 @@ export const formatLocalTTSError = (
       return _(
         'Cloud TTS request timed out. Playback paused to avoid duplicate charges — tap Retry to try again.',
       );
+    case 'minimax_credentials_missing':
+      return _('MiniMax API key is not configured. Open Settings to add your API key.');
+    case 'minimax_credentials_invalid':
+      return _('MiniMax API key was rejected or expired. Update your API key in Settings.');
     default:
       return error.message;
   }
@@ -184,6 +193,33 @@ export const getVoiceLocalTTSPresets = (): CustomTTSService[] => [
   },
 ];
 
+/**
+ * Mobile/Android preset list for standalone Option A (device -> MiniMax cloud
+ * directly, zero 127.0.0.1 loopback dependencies).
+ */
+export const getVoiceAndroidTTSPresets = (): CustomTTSService[] => [
+  {
+    id: CLOUD_MINIMAX_TURBO_SERVICE_ID,
+    name: '云端 · MiniMax 2.8 Turbo (省额度)',
+    baseUrl: DEFAULT_MINIMAX_API_BASE_URL,
+    apiKey: '',
+    model: 'speech-2.8-turbo',
+    responseFormat: 'mp3',
+    addedAt: SEEDED_BASELINE_TS,
+    updatedAt: SEEDED_BASELINE_TS,
+  },
+  {
+    id: CLOUD_MINIMAX_HD_SERVICE_ID,
+    name: '云端 · MiniMax 2.8 HD (高音质)',
+    baseUrl: DEFAULT_MINIMAX_API_BASE_URL,
+    apiKey: '',
+    model: 'speech-2.8-hd',
+    responseFormat: 'mp3',
+    addedAt: SEEDED_BASELINE_TS,
+    updatedAt: SEEDED_BASELINE_TS,
+  },
+];
+
 export const parseCustomVoiceId = (
   voiceId: string | null | undefined,
 ): { serviceId: string; voice: string } | null => {
@@ -213,15 +249,34 @@ export const isLoopbackUrl = (baseUrl: string | null | undefined): boolean => {
 };
 
 /**
+ * Whether `service` points directly at an official remote MiniMax API host
+ * (`api.minimax.cn`, `api.minimax.io`, `api.minimaxi.com`) rather than a
+ * loopback hub proxy.
+ */
+export const isDirectMiniMaxService = (
+  service: Pick<CustomTTSService, 'baseUrl'> | null | undefined,
+): boolean => {
+  if (!service?.baseUrl) return false;
+  try {
+    const parsed = new URL(service.baseUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (isLoopbackHost(parsed.hostname)) return false;
+    return /(^|\.)(minimax\.io|minimaxi\.com|minimax\.cn)$/i.test(parsed.hostname);
+  } catch {
+    return false;
+  }
+};
+
+/**
  * Whether `service` points at the local multi-engine TTS hub (including both
- * local MLX engines and the local MiniMax bridge routes). Such services never
- * fall back to OpenAI's 11 hardcoded English voices and support `?refresh=1`.
+ * local MLX engines and the local MiniMax bridge routes). Direct remote MiniMax
+ * presets (e.g. Android `https://api.minimax.cn`) return `false`.
  */
 export const isLocalTTSHubService = (
   service: Pick<CustomTTSService, 'id' | 'baseUrl'> | null | undefined,
 ): boolean => {
   if (!service) return false;
-  if (LOCAL_HUB_PRESET_ID_SET.has(service.id)) return true;
+  if (LOCAL_ONLY_SERVICE_IDS.has(service.id)) return true;
   if (!isLoopbackUrl(service.baseUrl)) return false;
   try {
     const parsed = new URL(service.baseUrl);
@@ -452,16 +507,23 @@ export const resolveVoicePreviewText = ({
  * recording every seeded preset ID in `settings.seededCustomTTSPresetIds` so
  * user deletions never resurrect. Returns `true` when `settings` was mutated.
  */
-export const seedVoiceCustomTTSPresets = (settings: SystemSettings): boolean => {
+export const seedVoiceCustomTTSPresets = (
+  settings: SystemSettings,
+  options?: { isMobile?: boolean; isAndroidApp?: boolean },
+): boolean => {
   if (!isVoiceAppLocal()) return false;
 
   const seeded = new Set(settings.seededCustomTTSPresetIds ?? []);
   const existing = settings.customTTSServices ? [...settings.customTTSServices] : [];
   const existingIds = new Set(existing.map((s) => s.id));
   const deletedIds = settings.customTTSDeletedIds ?? {};
+  const presets =
+    options?.isAndroidApp || options?.isMobile
+      ? getVoiceAndroidTTSPresets()
+      : getVoiceLocalTTSPresets();
   let changed = false;
 
-  for (const preset of getVoiceLocalTTSPresets()) {
+  for (const preset of presets) {
     if (seeded.has(preset.id)) continue;
     seeded.add(preset.id);
     changed = true;

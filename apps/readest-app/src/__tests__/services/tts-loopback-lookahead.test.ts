@@ -117,8 +117,15 @@ const flush = async (times = 15) => {
 
 const spokenInputs = (): string[] =>
   fetchMock.mock.calls
-    .filter(([rawUrl]) => String(rawUrl).includes('/audio/speech'))
-    .map(([, init]) => String(JSON.parse(String(init?.body ?? '{}')).input ?? '').trim());
+    .filter(([rawUrl]) => {
+      const url = String(rawUrl);
+      return url.includes('/audio/speech') || url.includes('/v1/t2a_v2');
+    })
+    .map(([rawUrl, init]) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input?: unknown; text?: unknown };
+      const rawText = String(rawUrl).includes('/v1/t2a_v2') ? body.text : body.input;
+      return String(rawText ?? '').trim();
+    });
 
 const makeLoopbackService = (id: string, baseUrl: string, voiceId: string): CustomTTSService => ({
   id,
@@ -139,7 +146,16 @@ const setupController = async (
   lang = 'en',
 ) => {
   const { TTSController } = await import('@/services/tts/TTSController');
-  fetchMock.mockImplementation(async () => {
+  fetchMock.mockImplementation(async (rawUrl: unknown) => {
+    if (String(rawUrl).includes('/v1/t2a_v2')) {
+      return new Response(
+        JSON.stringify({
+          base_resp: { status_code: 0, status_msg: 'success' },
+          data: { audio: '00'.repeat(24000) },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
     // 1 second of audio at 24kHz
     return new Response(new ArrayBuffer(24000), {
       status: 200,

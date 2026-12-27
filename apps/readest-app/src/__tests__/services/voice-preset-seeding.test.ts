@@ -132,6 +132,40 @@ describe('Voice build custom TTS preset seeding and multi-window safety', () => 
     expect(loaded.seededCustomTTSPresetIds).toBeUndefined();
   });
 
+  it('seeds only direct cloud MiniMax presets on Android/mobile builds without 127.0.0.1 loopback services', async () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    const { fs } = makeFs();
+    const mobileCtx: Context = {
+      fs,
+      isMobile: true,
+      isAndroidApp: true,
+      isDesktopApp: false,
+      isEink: false,
+      isAppDataSandbox: true,
+    };
+
+    const loaded = await loadSettings(mobileCtx);
+
+    expect(loaded.seededCustomTTSPresetIds).toEqual(['cloud-minimax-turbo', 'cloud-minimax-hd']);
+    expect(loaded.customTTSServices).toHaveLength(2);
+    expect(loaded.customTTSServices).toEqual([
+      expect.objectContaining({
+        id: 'cloud-minimax-turbo',
+        baseUrl: 'https://api.minimax.cn',
+        apiKey: '',
+        model: 'speech-2.8-turbo',
+        responseFormat: 'mp3',
+      }),
+      expect.objectContaining({
+        id: 'cloud-minimax-hd',
+        baseUrl: 'https://api.minimax.cn',
+        apiKey: '',
+        model: 'speech-2.8-hd',
+        responseFormat: 'mp3',
+      }),
+    ]);
+  });
+
   it('never resurrects a user-deleted or disabled seeded preset across restarts', async () => {
     window.__READEST_VOICE_APP_LOCAL = true;
     const { fs, ctx } = makeFs();

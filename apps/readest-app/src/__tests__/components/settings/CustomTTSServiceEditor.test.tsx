@@ -6,12 +6,16 @@ const { fetchMock } = vi.hoisted(() => ({ fetchMock: vi.fn() }));
 vi.mock('@/services/ai/utils/httpFetch', () => ({ getAIFetch: () => fetchMock }));
 
 const store = vi.hoisted(() => ({
+  services: [] as CustomTTSService[],
   updateService: vi.fn(),
   addService: vi.fn(),
   saveCustomTTSServices: vi.fn(),
 }));
 vi.mock('@/store/customTTSStore', () => ({
-  useCustomTTSStore: { getState: () => store },
+  useCustomTTSStore: Object.assign(
+    (selector?: (s: typeof store) => unknown) => (selector ? selector(store) : store),
+    { getState: () => store },
+  ),
 }));
 vi.mock('@/hooks/useTranslation', () => ({
   useTranslation: () => (s: string) => s,
@@ -122,5 +126,108 @@ describe('CustomTTSServiceEditor', () => {
     expect((await screen.findByText(/HTTP 404/)).textContent).toContain(
       'https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/with-timestamps',
     );
+  });
+
+  it('hides Instructions and syncs API key & URL to sibling MiniMax HD/Turbo by default', () => {
+    store.updateService.mockReset();
+    store.saveCustomTTSServices.mockReset();
+    const turbo: CustomTTSService = {
+      id: 'cloud-minimax-turbo',
+      name: '云端 · MiniMax 2.8 Turbo (省额度)',
+      baseUrl: 'https://api.minimax.cn',
+      apiKey: '',
+      model: 'speech-2.8-turbo',
+      responseFormat: 'mp3',
+      addedAt: 1,
+      updatedAt: 1,
+    };
+    const hd: CustomTTSService = {
+      id: 'cloud-minimax-hd',
+      name: '云端 · MiniMax 2.8 HD (高音质)',
+      baseUrl: 'https://api.minimax.cn',
+      apiKey: '',
+      model: 'speech-2.8-hd',
+      responseFormat: 'mp3',
+      addedAt: 1,
+      updatedAt: 1,
+    };
+    store.services = [turbo, hd];
+
+    render(<CustomTTSServiceEditor service={turbo} onBack={vi.fn()} />);
+    expect(screen.queryByLabelText('Instructions')).toBeNull();
+    const syncToggle = screen.getByLabelText(
+      'Apply API key & URL to both MiniMax Turbo and HD',
+    ) as HTMLInputElement;
+    expect(syncToggle.checked).toBe(true);
+
+    fireEvent.change(screen.getByLabelText('Base URL'), {
+      target: { value: 'https://api.minimax.io' },
+    });
+    fireEvent.change(screen.getByLabelText('API Key'), {
+      target: { value: 'mm-shared-key' },
+    });
+    fireEvent.click(screen.getByText('Save'));
+
+    expect(store.updateService).toHaveBeenCalledWith(
+      'cloud-minimax-turbo',
+      expect.objectContaining({ apiKey: 'mm-shared-key', baseUrl: 'https://api.minimax.io' }),
+    );
+    expect(store.updateService).toHaveBeenCalledWith('cloud-minimax-hd', {
+      apiKey: 'mm-shared-key',
+      baseUrl: 'https://api.minimax.io',
+    });
+
+    // Toggling off updates only the active service.
+    store.updateService.mockReset();
+    fireEvent.click(syncToggle);
+    expect(syncToggle.checked).toBe(false);
+    fireEvent.click(screen.getByText('Save'));
+    expect(store.updateService).toHaveBeenCalledTimes(1);
+    expect(store.updateService).toHaveBeenCalledWith(
+      'cloud-minimax-turbo',
+      expect.objectContaining({ apiKey: 'mm-shared-key' }),
+    );
+  });
+
+  it('blocks saving/syncing plaintext http:// MiniMax URLs and keeps OpenAI defaults on upstream non-Voice builds', () => {
+    store.updateService.mockReset();
+    render(<CustomTTSServiceEditor onBack={vi.fn()} />);
+    expect((screen.getByLabelText('Base URL') as HTMLInputElement).value).toBe(
+      'https://api.openai.com/v1',
+    );
+    expect((screen.getByLabelText('Model') as HTMLInputElement).value).toBe('gpt-4o-mini-tts');
+    cleanup();
+
+    const turbo: CustomTTSService = {
+      id: 'cloud-minimax-turbo',
+      name: '云端 · MiniMax 2.8 Turbo (省额度)',
+      baseUrl: 'https://api.minimax.cn',
+      apiKey: 'mm-key',
+      model: 'speech-2.8-turbo',
+      responseFormat: 'mp3',
+      addedAt: 1,
+      updatedAt: 1,
+    };
+    const hd: CustomTTSService = {
+      id: 'cloud-minimax-hd',
+      name: '云端 · MiniMax 2.8 HD (高音质)',
+      baseUrl: 'https://api.minimax.cn',
+      apiKey: 'mm-key',
+      model: 'speech-2.8-hd',
+      responseFormat: 'mp3',
+      addedAt: 1,
+      updatedAt: 1,
+    };
+    store.services = [turbo, hd];
+
+    render(<CustomTTSServiceEditor service={turbo} onBack={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText('Base URL'), {
+      target: { value: 'http://api.minimax.cn' },
+    });
+    expect(screen.getByText('Direct MiniMax API requires HTTPS (https://)')).toBeTruthy();
+    expect((screen.getByText('Save') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByLabelText('Apply API key & URL to both MiniMax Turbo and HD')).toBeNull();
+    fireEvent.click(screen.getByText('Save'));
+    expect(store.updateService).not.toHaveBeenCalled();
   });
 });

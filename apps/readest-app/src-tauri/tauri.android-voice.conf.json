@@ -1,0 +1,18 @@
+{
+  "productName": "Readest Voice",
+  "build": {
+    "beforeBuildCommand": "pnpm build:voice-frontend"
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "deep-link": {
+      "mobile": []
+    },
+    "updater": {
+      "pubkey": "",
+      "endpoints": []
+    }
+  }
+}

@@ -16,6 +16,7 @@
     "build-tauri": "dotenv -e .env.tauri -- next build",
     "build:voice-frontend": "dotenv -v NEXT_PUBLIC_VOICE_APP_LOCAL=true -v NEXT_PUBLIC_DISABLE_UPDATER=true -e .env.tauri -- next build",
     "build:macos-voice": "dotenv -v NEXT_PUBLIC_VOICE_APP_LOCAL=true -v NEXT_PUBLIC_DISABLE_UPDATER=true -v READEST_DISABLE_UPDATER=1 -v CARGO_PROFILE_RELEASE_STRIP=none -e .env.tauri -- tauri build --bundles app --config src-tauri/tauri.macos-voice.conf.json",
+    "build:android-voice": "bash scripts/build-android-voice.sh",
     "build-browser-ext": "pnpm --filter @readest/send-to-readest-extension build",
     "upload-sourcemaps": "node scripts/upload-sourcemaps.mjs",
     "dev-android": "dotenv -v KEEP_SOURCEMAPS=1 -e .env.tauri -- tauri android build -t aarch64 -- --features devtools && adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk",

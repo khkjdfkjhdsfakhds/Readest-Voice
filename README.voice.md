@@ -1,6 +1,6 @@
-# Readest Voice（基于 Readest 的 macOS AI 语音阅读定制版）
+# Readest Voice（基于 Readest 的 macOS / Android AI 语音阅读定制版）
 
-**Readest Voice** 是在开源电子书阅读器 [readest/readest](https://github.com/readest/readest) 基础上定制的 macOS 桌面端分支，核心目标是把 **成熟电子书排版阅读能力（EPUB / TXT / DOCX 含插画）** 与 **多引擎 AI 语音朗读控制** 融合成一套顺手、护眼、切换零卡顿的听书阅读器。
+**Readest Voice** 是在开源电子书阅读器 [readest/readest](https://github.com/readest/readest) 基础上定制的跨端语音阅读分支，核心目标是把 **成熟电子书排版阅读能力（EPUB / TXT / DOCX 含插画）** 与 **多引擎 AI 语音朗读控制** 融合成一套顺手、护眼、切换零卡顿的听书阅读器。
 
 > 上游项目说明请见 [README.md](README.md)（本仓库沿用上游 AGPL-3.0 开源协议，详见 [LICENSE](LICENSE)）。
 
@@ -41,6 +41,17 @@
 10. **桌面底部悬浮控制坞栏与多样式翻页动画**
     - 单击中央唤出底部统一浮层坞栏（`目录`、`排版`、`主题`、`翻页`、`朗读`、`更多`），内嵌字号/行距/边距、浅暗色 12 主题、单双栏/滚动切换、真机 `slide` / `curl` / `flip` / `push` 翻页动画、热区切换及完整简体中文（`zh-CN`）本地化。
 
+### Android 独立版（方案 A：手机端直连 MiniMax + 系统语音 + Edge）
+11. **独立包名并存安装 & 禁用自动更新 / Sentry**
+    - 使用独立应用 ID `com.readest.voice.local`（应用名 `Readest Voice`），可与上游原版 Readest（`com.bilingify.readest`）同一台安卓手机并存安装；构建与运行期均关闭自动更新与 Sentry 上报。
+    - 持久化个人签名证书与配置保存在仓库外（`~/.local/share/readest-voice/`），日常一键构建命令：`pnpm --filter @readest/readest-app build:android-voice`，产出签名的 `target/android-voice/Readest-Voice-arm64.apk`。
+12. **设备端直连 MiniMax 2.8 Turbo / HD（零桌面本地服务依赖）**
+    - 移动端自动只预置云端直连 `MiniMax 2.8 Turbo (省额度)` 与 `MiniMax 2.8 HD (高音质)`（不预置仅桌面可用的 `127.0.0.1` MLX 本地音色），可搭配安卓系统语音（`System TTS`）与 `Edge TTS` 使用。
+    - 新增直连适配器 `minimaxDirect.ts`（调用官方 HTTPS `/v1/get_voice` 中文音色与 `/v1/t2a_v2` 音频合成，固定 `speed: 1` 由客户端实时变速，十六进制解码）：强制仅限 HTTPS、禁止明文 `http://` 与 `307/308` 重定向、云端异常超时不做重复扣费重试、`401/1004/2049` 鉴权失效即时清理本地缓存音色。
+    - 未配置或过期密钥时在音色列表直接展示「需配置密钥 / 密钥无效」提示卡，支持一键点击「去配置 API Key」直达编辑页，并默认开启 Turbo / HD 双档 Key 与接口地址一键同步保存。
+13. **手机端阅读排版与点击翻页体验**
+    - 手机端默认启用适合窄屏单栏的 18px 左右窄边距、18px 字号与无强制字体覆盖，默认采用最外 15% 左右翻页 + 中央 70% 呼出菜单的零误触热区，同样支持朗读浮层零重排、智能拆句高亮和划词连续往下读。
+
 ## 关键目录与本机运行位置
 
 - **代码仓库**：当前项目根目录（主集成开发分支 `feat/readest-voice-fast-tts`）
@@ -52,5 +63,5 @@
 
 ## 隐私与安全约定
 
-- API 密钥仅保存在本机 `~/.local/share/koodo-local-tts/credentials.json`（模板见 `tools/local-tts-hub/credentials.json.example`），严禁写入代码或提交至 Git。
+- 桌面本地服务 API 密钥仅保存在本机 `~/.local/share/koodo-local-tts/credentials.json`（模板见 `tools/local-tts-hub/credentials.json.example`），Android 端用户配置保存在本机应用私有配置中且仅通过 HTTPS 发送，发布签名密钥存放在 `~/.local/share/readest-voice/`，严禁写入代码或提交至 Git。
 - 含真实书籍正文的截图仅存放在 `.gitignore` 忽略的 `local-references/` 目录供本地开发对照，严禁提交到远程仓库。

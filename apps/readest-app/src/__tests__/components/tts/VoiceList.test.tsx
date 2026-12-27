@@ -236,4 +236,56 @@ describe('VoiceList favorites', () => {
     expect(stickyBar.className).toContain('z-10');
     expect(stickyBar.className).toContain('bg-base-100/95');
   });
+
+  it('gives mobile voice names full unobstructed width above single gender/tier badges and wraps API key prompt', () => {
+    const groups: TTSVoicesGroup[] = [
+      {
+        id: 'readest-tts',
+        name: 'Readest Voice',
+        engine: 'readest-tts',
+        voices: [
+          {
+            id: 'zh-CN-LongNameVoice',
+            name: 'ZhishengVeryLongVoiceName',
+            lang: 'zh-CN',
+            gender: 'male',
+            tier: 'pro',
+          },
+        ],
+      },
+      {
+        id: 'custom-tts:cloud-minimax-turbo',
+        name: 'MiniMax 2.8 Turbo',
+        literalName: true,
+        engine: 'custom-tts',
+        customServiceId: 'cloud-minimax-turbo',
+        missingApiKey: true,
+        voices: [],
+      },
+    ];
+    const onConfigureService = vi.fn();
+
+    render(
+      <VoiceList
+        groups={groups}
+        selected={null}
+        onSelect={vi.fn()}
+        onUpgrade={vi.fn()}
+        onConfigureService={onConfigureService}
+        preview={{ toggle: vi.fn(), statusOf: () => null }}
+        compact
+      />,
+    );
+
+    const nameEl = screen.getByText('ZhishengVeryLongVoiceName');
+    const row = nameEl.closest('[class*="min-h-"]') as HTMLElement;
+    expect(nameEl.className).toContain('truncate');
+    expect(within(row).getAllByText('Male')).toHaveLength(1);
+    expect(within(row).getAllByText('Pro')).toHaveLength(1);
+
+    const configButton = screen.getByRole('button', { name: 'Configure API Key' });
+    expect(configButton.parentElement?.className).toContain('flex-wrap');
+    fireEvent.click(configButton);
+    expect(onConfigureService).toHaveBeenCalledWith('cloud-minimax-turbo');
+  });
 });
