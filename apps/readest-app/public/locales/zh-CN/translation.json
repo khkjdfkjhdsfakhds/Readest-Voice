@@ -3306,6 +3306,8 @@
   "Light": "日间",
   "Dark": "夜间",
   "Reading Layout": "阅读版式",
+  "Auto uses two columns in landscape and one in portrait. Narrow windows always use one column.": "自动模式下横屏双栏，竖屏单栏。窗口较窄时，双栏也会临时切为单栏。",
+  "Choose columns in Page Turn. Column width adjusts to the reading area.": "在阅读页的「翻页」中选择栏数，栏宽会随阅读区域自动调整。",
   "Two Columns": "双栏",
   "Single Column": "单栏",
   "Vertical Scroll": "上下滚动",

@@ -157,6 +157,7 @@ import ImageContextMenu from './ImageContextMenu';
 import TableViewer from './TableViewer';
 import ExternalLinkConfirm from './ExternalLinkConfirm';
 import { getTTSPageReservationClearance } from '../utils/ttsMiniPlayerPosition';
+import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
 
 declare global {
@@ -257,6 +258,12 @@ const FoliateViewer: React.FC<{
 
   const viewRef = useRef<FoliateView | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const multiPane = useReaderStore((s) => s.bookKeys?.length > 1);
+  const resolveLayout = (settings: ViewSettings) =>
+    getCurrentRendererLayout(settings, viewRef.current, {
+      multiPane,
+      fixed: bookDoc.rendition?.layout === 'pre-paginated',
+    });
   const doubleClickDisabled = useRef(!!viewSettings?.disableDoubleClick);
   const [toastMessage, setToastMessage] = useState('');
   const [loading, setLoading] = useState(false);
@@ -585,6 +592,7 @@ const FoliateViewer: React.FC<{
   // appears asynchronously, so attach through a rAF retry.
   useEffect(() => {
     let observer: ResizeObserver | undefined;
+    let layoutTimer: ReturnType<typeof setTimeout> | undefined;
     let raf = 0;
     const attach = () => {
       // jsdom (unit tests) has no ResizeObserver; without it the calibration
@@ -599,6 +607,10 @@ const FoliateViewer: React.FC<{
         observer = new ResizeObserver(([entry]) => {
           invalidateChapterScreens();
           if (entry && !getBookData(bookKey)?.isFixedLayout) {
+            if (isVoiceAndroidTablet()) {
+              clearTimeout(layoutTimer);
+              layoutTimer = setTimeout(() => applyMarginAndGapRef.current(), 150);
+            }
             const { width, height } = entry.contentRect;
             for (const { doc } of el.renderer.getContents()) {
               const vertical = !!doc.body && getDirection(doc).vertical;
@@ -617,6 +629,7 @@ const FoliateViewer: React.FC<{
     attach();
     return () => {
       cancelAnimationFrame(raf);
+      clearTimeout(layoutTimer);
       observer?.disconnect();
     };
   }, [bookKey, invalidateChapterScreens]);
@@ -1268,7 +1281,7 @@ const FoliateViewer: React.FC<{
 
       if (bookDoc.rendition?.layout === 'pre-paginated' && bookDoc.sections) {
         // iPhone Duo's book pose picks the spread (see utils/duo).
-        bookDoc.rendition.spread = getCurrentRendererLayout(viewSettings).spreadMode;
+        bookDoc.rendition.spread = resolveLayout(viewSettings).spreadMode;
         setCoverSpread(bookDoc, viewSettings.keepCoverSpread);
       }
 
@@ -1389,7 +1402,7 @@ const FoliateViewer: React.FC<{
       applyEinkMode(eink);
       // Resolved after the awaits above: the Duo's pose can arrive while the
       // book opens, before the re-layout effect has a renderer to apply it to.
-      const rendererLayout = getCurrentRendererLayout(viewSettings);
+      const rendererLayout = resolveLayout(viewSettings);
       const { maxColumnCount, maxInlineSize } = rendererLayout;
       if (bookDoc?.rendition?.layout === 'pre-paginated') {
         bookDoc.rendition.spread = rendererLayout.spreadMode;
@@ -1632,7 +1645,7 @@ const FoliateViewer: React.FC<{
     // ResizeObserver sees them - margins don't resize the observed element.
     // Keyed on the applied signature so re-applying the same values (this
     // runs on many triggers) keeps the current snapshot intact.
-    const rendererLayout = getCurrentRendererLayout(viewSettings);
+    const rendererLayout = resolveLayout(viewSettings);
     const { columnGapPx, maxColumnCount, maxInlineSize } = rendererLayout;
     const isFixedLayout = bookDoc.rendition?.layout === 'pre-paginated';
     const layoutSignature = `${topMargin}|${rightMargin}|${bottomMargin}|${leftMargin}|${viewSettings.gapPercent}|${columnGapPx}|${isFixedLayout ? '' : `${maxColumnCount}|${maxInlineSize}`}`;
@@ -1895,10 +1908,7 @@ const FoliateViewer: React.FC<{
   useEffect(() => {
     const renderer = viewRef.current?.renderer;
     if (!renderer || !viewSettings || bookDoc.rendition?.layout === 'pre-paginated') return;
-    renderer.setAttribute(
-      'max-inline-size',
-      `${getCurrentRendererLayout(viewSettings).maxInlineSize}px`,
-    );
+    renderer.setAttribute('max-inline-size', `${resolveLayout(viewSettings).maxInlineSize}px`);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewSettings?.vertical]);
 
@@ -1917,7 +1927,7 @@ const FoliateViewer: React.FC<{
         const renderer = viewRef.current?.renderer;
         const viewSettings = getViewSettings(bookKey);
         if (!renderer || !viewSettings) return;
-        applyRendererLayout(renderer, getCurrentRendererLayout(viewSettings), bookDoc.rendition);
+        applyRendererLayout(renderer, resolveLayout(viewSettings), bookDoc.rendition);
       }, 150);
     };
     window.addEventListener('resize', handleResize);
@@ -1926,7 +1936,7 @@ const FoliateViewer: React.FC<{
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bookKey, bookDoc]);
+  }, [bookKey, bookDoc, multiPane]);
 
   // iPhone Duo: folding, unfolding, turning the device or flipping book mode
   // changes how many pages the display shows. The paginator keeps the
@@ -1941,7 +1951,7 @@ const FoliateViewer: React.FC<{
     const timer = setTimeout(() => {
       const renderer = viewRef.current?.renderer;
       if (!renderer || !viewSettings) return;
-      const layout = getCurrentRendererLayout(viewSettings);
+      const layout = resolveLayout(viewSettings);
       applyRendererLayout(renderer, layout, bookDoc.rendition);
       const columnGap = layout.columnGapPx > 0 ? `${layout.columnGapPx}px` : null;
       if (renderer.getAttribute('column-gap') !== columnGap) applyMarginAndGapRef.current();
@@ -2002,6 +2012,8 @@ const FoliateViewer: React.FC<{
     viewSettings?.columnGapPx,
     viewSettings?.maxColumnCount,
     viewSettings?.maxInlineSize,
+    viewSettings?.tabletPageMode,
+    multiPane,
     viewSettings?.scrolled,
     viewSettings?.scrolledDirection,
     viewSettings?.noContinuousScroll,

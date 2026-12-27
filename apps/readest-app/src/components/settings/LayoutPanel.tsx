@@ -12,6 +12,7 @@ import { useResetViewSettings } from '@/hooks/useResetSettings';
 import { isCJKEnv } from '@/utils/misc';
 import { applyViewportUnits, getStyles } from '@/utils/style';
 import { getDirection } from '@/libs/document';
+import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { getMaxInlineSize } from '@/utils/config';
 import { saveViewSettings } from '@/helpers/settings';
 import { getBookDirFromWritingMode, getBookLangCode } from '@/utils/book';
@@ -33,13 +34,18 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   const _ = useTranslation();
   const { envConfig } = useEnv();
   const { settings } = useSettingsStore();
-  const { getView, getViewSettings, getGridInsets } = useReaderStore();
+  const { bookKeys, getView, getViewSettings, getGridInsets } = useReaderStore();
   const { setViewSettings, recreateViewer } = useReaderStore();
   const { getBookData } = useBookDataStore();
   const viewSettings = getViewSettings(bookKey) || settings.globalViewSettings;
 
   const view = getView(bookKey);
   const bookData = getBookData(bookKey);
+  const tabletLayout =
+    isVoiceAndroidTablet() &&
+    !bookData?.isFixedLayout &&
+    !viewSettings.vertical &&
+    (bookKeys?.length ?? 0) <= 1;
   const gridInsets = getGridInsets(bookKey) || { top: 0, bottom: 0, left: 0, right: 0 };
 
   const [paragraphMargin, setParagraphMargin] = useState(viewSettings.paragraphMargin);
@@ -322,7 +328,7 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   }, [columnGapPx]);
 
   useEffect(() => {
-    if (maxColumnCount === viewSettings.maxColumnCount) return;
+    if (tabletLayout || maxColumnCount === viewSettings.maxColumnCount) return;
     saveViewSettings(envConfig, bookKey, 'maxColumnCount', maxColumnCount, false, false);
     const newViewSettings = getViewSettings(bookKey)!;
     view?.renderer.setAttribute('max-column-count', maxColumnCount);
@@ -331,7 +337,7 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
   }, [maxColumnCount]);
 
   useEffect(() => {
-    if (maxInlineSize === viewSettings.maxInlineSize) return;
+    if (tabletLayout || maxInlineSize === viewSettings.maxInlineSize) return;
     saveViewSettings(envConfig, bookKey, 'maxInlineSize', maxInlineSize, false, false);
     const newViewSettings = getViewSettings(bookKey)!;
     view?.renderer.setAttribute('max-inline-size', `${getMaxInlineSize(newViewSettings)}px`);
@@ -773,24 +779,32 @@ const LayoutPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRese
           disabled={isVertical}
           data-setting-id='settings.layout.columnGap'
         />
-        <NumberInput
-          label={_('Maximum Number of Columns')}
-          value={maxColumnCount}
-          onChange={setMaxColumnCount}
-          min={1}
-          max={4}
-          data-setting-id='settings.layout.maxColumnCount'
-        />
-        <NumberInput
-          label={viewSettings.vertical ? _('Maximum Column Height') : _('Maximum Column Width')}
-          value={maxInlineSize}
-          onChange={setMaxInlineSize}
-          disabled={false}
-          min={200}
-          max={9999}
-          step={50}
-          data-setting-id='settings.layout.maxInlineSize'
-        />
+        {tabletLayout ? (
+          <p className='px-4 py-3 text-sm text-base-content/70'>
+            {_('Choose columns in Page Turn. Column width adjusts to the reading area.')}
+          </p>
+        ) : (
+          <>
+            <NumberInput
+              label={_('Maximum Number of Columns')}
+              value={maxColumnCount}
+              onChange={setMaxColumnCount}
+              min={1}
+              max={4}
+              data-setting-id='settings.layout.maxColumnCount'
+            />
+            <NumberInput
+              label={viewSettings.vertical ? _('Maximum Column Height') : _('Maximum Column Width')}
+              value={maxInlineSize}
+              onChange={setMaxInlineSize}
+              disabled={false}
+              min={200}
+              max={9999}
+              step={50}
+              data-setting-id='settings.layout.maxInlineSize'
+            />
+          </>
+        )}
         <NumberInput
           label={viewSettings.vertical ? _('Maximum Column Width') : _('Maximum Column Height')}
           value={maxBlockSize}

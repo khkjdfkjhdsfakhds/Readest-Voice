@@ -61,8 +61,15 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
   const { user } = useAuth();
   const { envConfig, appService } = useEnv();
   const { setSettingsDialogOpen, setSettingsDialogBookKey } = useSettingsStore();
-  const { getView, getViewSettings, getViewState, getProgress, setViewSettings, recreateViewer } =
-    useReaderStore();
+  const {
+    bookKeys,
+    getView,
+    getViewSettings,
+    getViewState,
+    getProgress,
+    setViewSettings,
+    recreateViewer,
+  } = useReaderStore();
   const config = useBookConfig(bookKey)!;
   const bookData = useBookData(bookKey)!;
   const trimKey = bookData.book?.format === 'PDF' ? 'trimPDFMargins' : 'trimComicMargins';
@@ -242,10 +249,11 @@ const ViewMenu: React.FC<ViewMenuProps> = ({
     viewSettings!.scrolled = isScrolledMode;
     if (!isScrolledMode && webtoonMode) setWebtoonMode(false);
     getView(bookKey)?.renderer.setAttribute('flow', isScrolledMode ? 'scrolled' : 'paginated');
-    getView(bookKey)?.renderer.setAttribute(
-      'max-inline-size',
-      `${getCurrentRendererLayout(viewSettings!).maxInlineSize}px`,
-    );
+    const layout = getCurrentRendererLayout(viewSettings!, getView(bookKey), {
+      multiPane: bookKeys?.length > 1,
+      fixed: bookData.isFixedLayout,
+    });
+    getView(bookKey)?.renderer.setAttribute('max-inline-size', `${layout.maxInlineSize}px`);
     getView(bookKey)?.renderer.setStyles?.(getStyles(viewSettings!));
     // `scrolled` decides which engine owns a swipe: leaving it stale keeps the
     // paginator's `turn-style` / cleared `no-swipe` from scroll flow, so the

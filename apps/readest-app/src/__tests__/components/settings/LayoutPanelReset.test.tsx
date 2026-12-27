@@ -37,6 +37,7 @@ vi.mock('@/helpers/settings', () => ({ saveViewSettings: vi.fn() }));
 import LayoutPanel from '@/components/settings/LayoutPanel';
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   cleanup();
   resetToDefaults.mockClear();
 });
@@ -57,4 +58,14 @@ describe('LayoutPanel reset', () => {
     const setters = resetToDefaults.mock.calls[0]![0] as Record<string, unknown>;
     expect(setters['columnGapPx']).toBeTypeOf('function');
   });
+});
+
+it('directs tablet readers to Page Turn instead of offering ineffective column limits', () => {
+  vi.stubGlobal('__READEST_VOICE_APP_LOCAL', true);
+  vi.stubGlobal('screen', { width: 1280, height: 800 });
+  vi.stubGlobal('navigator', { userAgent: 'Android' });
+  const panel = render(<LayoutPanel bookKey='book-1' onRegisterReset={() => {}} />);
+  expect(panel.queryByText('Maximum Number of Columns') === null).toBe(true);
+  expect(panel.queryByText('Maximum Column Width') === null).toBe(true);
+  expect(panel.getByText(/Page Turn/)).toBeTruthy();
 });
