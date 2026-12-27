@@ -9,6 +9,7 @@ import { useSidebarStore } from '@/store/sidebarStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { eventDispatcher } from '@/utils/event';
 import { getBookDirFromLanguage } from '@/utils/book';
+import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { getDirFromUILanguage } from '@/utils/rtl';
 import { getPanelHorizontalInsetStyle, getPanelTopInset } from '@/utils/insets';
 import { useEnv } from '@/context/EnvContext';
@@ -46,7 +47,8 @@ const SideBar = ({}) => {
   const searchNavState = sideBarBookKey ? getSearchNavState(sideBarBookKey) : null;
   const { searchResults = null, searchTerm = '' } = searchNavState || {};
   const { getView, getViewSettings } = useReaderStore();
-  const isMobile = window.innerWidth < 640;
+  const tablet = isVoiceAndroidTablet();
+  const isMobile = !tablet && window.innerWidth < 640;
   const [isFullHeightInMobile, setIsFullHeightInMobile] = useState(isMobile);
   // A phone in landscape leaves the TOC little height, so the book card gives
   // way and the Book Menu offers Book Details instead (#8351).
@@ -63,7 +65,7 @@ const SideBar = ({}) => {
     handleSideBarTogglePin,
   } = useSidebar(
     settings.globalReadSettings.sideBarWidth,
-    isMobile ? false : settings.globalReadSettings.isSideBarPinned,
+    isMobile || tablet ? false : settings.globalReadSettings.isSideBarPinned,
   );
 
   const onSearchEvent = async (event: CustomEvent) => {
@@ -259,9 +261,15 @@ const SideBar = ({}) => {
         aria-label={_('Sidebar')}
         dir={viewSettings?.rtl && languageDir === 'rtl' ? 'rtl' : 'ltr'}
         style={{
-          width: isMobile ? '100%' : `${sideBarWidth}`,
-          maxWidth: isMobile ? '100%' : `${MAX_SIDEBAR_WIDTH * 100}%`,
-          position: isMobile ? 'fixed' : isSideBarPinned ? 'relative' : 'absolute',
+          width: tablet ? 'clamp(300px, 32vw, 420px)' : isMobile ? '100%' : sideBarWidth,
+          minWidth: tablet ? 0 : undefined,
+          ...(tablet && { top: 0, [uiRtl ? 'right' : 'left']: 0 }),
+          maxWidth: tablet
+            ? 'calc(100vw - 48px)'
+            : isMobile
+              ? '100%'
+              : `${MAX_SIDEBAR_WIDTH * 100}%`,
+          position: tablet || isMobile ? 'fixed' : isSideBarPinned ? 'relative' : 'absolute',
           paddingTop: `${getPanelTopInset({
             isMobile,
             isFullHeightInMobile,
@@ -294,10 +302,10 @@ const SideBar = ({}) => {
           className={clsx(
             'drag-bar absolute top-0 h-full w-0.5 cursor-col-resize bg-transparent p-1',
             uiRtl ? '-left-2' : '-right-2',
-            isMobile && 'hidden',
+            (tablet || isMobile) && 'hidden',
           )}
           role='slider'
-          tabIndex={0}
+          tabIndex={tablet ? -1 : 0}
           aria-label={_('Resize Sidebar')}
           aria-orientation='horizontal'
           aria-valuenow={parseFloat(sideBarWidth)}
@@ -321,6 +329,7 @@ const SideBar = ({}) => {
             </div>
           )}
           <SidebarHeader
+            tablet={tablet}
             bookKey={sideBarBookKey!}
             isPinned={isSideBarPinned}
             isSearchBarVisible={isSearchBarVisible}
