@@ -23,6 +23,7 @@ import type { BookshelfDefinition } from '@/types/bookshelf';
 import { bookshelfName } from '@/services/bookshelves/definitions';
 import { useTranslation } from '@/hooks/useTranslation';
 import { getDirFromUILanguage } from '@/utils/rtl';
+import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { useLibraryPagination } from '../hooks/useLibraryPagination';
 import BookshelfMasonry from './BookshelfMasonry';
 
@@ -69,20 +70,18 @@ type StreamRow = {
   items?: (Book | BooksGroup)[];
   hasImport?: boolean;
 };
-export const bookshelfColumns = (width: number, auto: boolean, fixed: number) =>
-  auto
-    ? width >= 1536
-      ? 12
-      : width >= 1280
-        ? 8
-        : width >= 768
-          ? 6
-          : width >= 640
-            ? 4
-            : width >= 360
-              ? 3
-              : 2
-    : Math.max(1, Math.min(24, Math.floor(fixed || 3)));
+export const bookshelfColumns = (width: number, auto: boolean, fixed: number, tablet = false) => {
+  if (!auto) return Math.max(1, Math.min(24, Math.floor(fixed || 3)));
+  if (tablet && width >= 640) {
+    // Allow 16px for the shelf edges and 32px per tile around a 128px cover.
+    return Math.round((width - 16) / 160);
+  }
+  if (width >= 1536) return 12;
+  if (width >= 1280) return 8;
+  if (width >= 768) return 6;
+  if (width >= 640) return 4;
+  return width >= 360 ? 3 : 2;
+};
 export const buildBookshelfRows = (
   sections: ShelfSection[],
   columns: number,
@@ -442,7 +441,7 @@ export default function BookshelfStream({
     measure();
     return () => observer.disconnect();
   }, []);
-  const columns = bookshelfColumns(width / scale, autoColumns, fixedColumns);
+  const columns = bookshelfColumns(width / scale, autoColumns, fixedColumns, isVoiceAndroidTablet());
   // E-ink paging needs the rows of the next and the previous page mounted before it turns.
   const overscan = pageNavigation ? Math.max(400, height) : 400;
   const includeImport = !!importTile;
