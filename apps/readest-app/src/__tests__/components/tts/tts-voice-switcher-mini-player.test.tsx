@@ -4,6 +4,9 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { TTSVoicesGroup } from '@/services/tts/types';
 
+const tablet = vi.hoisted(() => ({ enabled: false }));
+vi.mock('@/utils/voiceTablet', () => ({ isVoiceAndroidTablet: () => tablet.enabled }));
+
 vi.mock('@/hooks/useTranslation', () => ({
   useTranslation: () => (key: string, opts?: Record<string, unknown>) =>
     opts ? Object.entries(opts).reduce((s, [k, v]) => s.replace(`{{${k}}}`, String(v)), key) : key,
@@ -159,6 +162,7 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
   });
 
   afterEach(() => {
+    tablet.enabled = false;
     delete window.__READEST_VOICE_APP_LOCAL;
     Object.defineProperty(window, 'innerWidth', {
       configurable: true,
@@ -174,6 +178,19 @@ describe('TTSMiniPlayer one-click voice switcher pill', () => {
     vi.clearAllMocks();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  test('collapsed tablet controls stay at the page edge and can reopen playback', () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    tablet.enabled = true;
+    const onRevealMiniPlayer = vi.fn();
+    render(<TTSMiniPlayer {...makeProps({ visible: false, onRevealMiniPlayer })} />);
+    const button = screen.getByRole('button', { name: 'Show Read Aloud controls' });
+    const style = getComputedStyle(button);
+    expect(parseFloat(style.bottom)).toBeLessThanOrEqual(4);
+    expect(parseFloat(style.right)).toBeLessThanOrEqual(4);
+    fireEvent.click(button);
+    expect(onRevealMiniPlayer).toHaveBeenCalledOnce();
   });
 
   test('standard build keeps upstream minimal and full layouts completely free of the Voice pill', () => {

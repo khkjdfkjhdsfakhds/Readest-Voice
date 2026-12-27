@@ -3,6 +3,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { useReducer, type ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const tablet = vi.hoisted(() => ({ enabled: false }));
+vi.mock('@/utils/voiceTablet', () => ({ isVoiceAndroidTablet: () => tablet.enabled }));
+
 // --- Dependency mocks (must be set up before importing the hook) ---
 
 vi.mock('@/context/EnvContext', () => ({
@@ -1331,6 +1334,35 @@ describe('useTTSControl handleHighlightMark cross-section navigation', () => {
     if (!entry) throw new Error(`${eventName} listener was not registered`);
     return entry[1];
   };
+
+  it('keeps the spoken passage in view after tablet pagination changes without restarting', async () => {
+    tablet.enabled = true;
+    try {
+      await setupAndCaptureHighlightHandler();
+      const controller = ttsControllerInstances[0] as {
+        getCurrentPlaybackCfi: ReturnType<typeof vi.fn>;
+        state: string;
+        stop: ReturnType<typeof vi.fn>;
+        isSoundingSentenceOnScreen: ReturnType<typeof vi.fn>;
+        reapplyCurrentHighlight: ReturnType<typeof vi.fn>;
+      };
+      controller.state = 'playing';
+      controller.getCurrentPlaybackCfi.mockReturnValue('epubcfi(/6/4!/4/2)');
+      controller.stop.mockClear();
+      await act(async () => resizeObservers.forEach((callback) => callback()));
+      expect(mockView.goTo).toHaveBeenCalledWith('epubcfi(/6/4!/4/2)');
+
+      controller.isSoundingSentenceOnScreen.mockReturnValue(true);
+      controller.reapplyCurrentHighlight.mockClear();
+      await act(async () => resizeObservers.forEach((callback) => callback()));
+      expect(controller.reapplyCurrentHighlight).toHaveBeenCalledOnce();
+      expect(mockView.goTo).toHaveBeenCalledOnce();
+      expect(controller.stop).not.toHaveBeenCalled();
+      expect(ttsControllerInstances).toHaveLength(1);
+    } finally {
+      tablet.enabled = false;
+    }
+  });
 
   it('navigates to the cfi via view.goTo when TTS crosses into a new section', async () => {
     const handler = await setupAndCaptureHighlightHandler();

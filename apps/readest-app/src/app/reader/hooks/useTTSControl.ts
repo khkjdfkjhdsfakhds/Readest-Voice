@@ -30,6 +30,7 @@ import { eventDispatcher } from '@/utils/event';
 import { MEDIA_HIGHLIGHT_KEY } from '@/utils/shortcutKeys';
 import { genSSMLRaw, parseSSMLLang } from '@/utils/ssml';
 import { throttle } from '@/utils/throttle';
+import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { isCfiInLocation, startInNextText } from '@/utils/cfi';
 import { getLocale } from '@/utils/misc';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
@@ -1146,14 +1147,31 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     const view = getView(bookKey);
     if (!ttsController || !view) return;
     const { renderer } = view;
+    let measured = false;
     const observer = new ResizeObserver(() => {
+      const resized = measured;
+      measured = true;
       const viewSettings = getViewSettings(bookKey);
       const cfi = ttsController.getCurrentPlaybackCfi();
-      if (!placesScrolledFollow(view) || !followingTTSLocationRef.current) return;
+      if (!followingTTSLocationRef.current) return;
+      // Rotation can push the spoken text onto another page when columns change.
+      // Ignore the observer's initial measurement and leave manual browsing alone.
+      const followPages =
+        resized &&
+        !renderer.scrolled &&
+        !viewSettings?.vertical &&
+        view.book.rendition?.layout !== 'pre-paginated' &&
+        ttsController.state === 'playing' &&
+        isVoiceAndroidTablet();
+      if (!followPages && !placesScrolledFollow(view)) return;
       if (!cfi || !viewSettings) return;
       const contents = renderer.getContents();
       if (contents.some(({ doc }) => (doc.getSelection()?.toString().length ?? 0) > 0)) return;
       if (isTypingNote()) return;
+      if (followPages) {
+        reengageFollow();
+        return;
+      }
       const { anchor, index } = view.resolveCFI(cfi);
       // At a chapter's top, the chapter named as shown can be the one before,
       // and text is measured from that one: go to the voice, as its mark does.

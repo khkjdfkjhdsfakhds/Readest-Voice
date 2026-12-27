@@ -22,6 +22,7 @@ import { RiForward30Line, RiReplay15Line, RiVoiceAiFill } from 'react-icons/ri';
 import { BookCoverImage } from '@/components/BookCoverImage';
 import { Insets } from '@/types/misc';
 import type { TTSVoicesGroup } from '@/services/tts/types';
+import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
@@ -357,6 +358,8 @@ const TTSMiniPlayer = ({
         : 48;
   const showCollapsedPill =
     isVoiceBuild && !effectiveVisible && !hideForVoicePopover && !!onRevealMiniPlayer;
+  const dockAtEdge =
+    showCollapsedPill && !barVisible && !paragraphBarOffset && isVoiceAndroidTablet();
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -905,12 +908,16 @@ const TTSMiniPlayer = ({
             'transition-all hover:scale-105 active:scale-95 focus-visible:ring-primary/40 focus-visible:outline-hidden focus-visible:ring-2',
           )}
           style={{
-            bottom: `${collapsedBottomOffset}px`,
+            bottom: dockAtEdge ? 4 + gridInsets.bottom - safeAreaMargin : collapsedBottomOffset,
             marginBottom:
               hasNavigationButtons && hoveredBookKey && !barVisible
                 ? `max(${safeAreaMargin}px, var(--cell-navigation-bar-bottom))`
                 : `${safeAreaMargin}px`,
-            ...(gridInsets.right > 0 ? { right: `${16 + gridInsets.right}px` } : {}),
+            right: dockAtEdge
+              ? 4 + gridInsets.right
+              : gridInsets.right > 0
+                ? 16 + gridInsets.right
+                : undefined,
           }}
         >
           {buffering ? (
