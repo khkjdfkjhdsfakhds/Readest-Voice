@@ -2,7 +2,13 @@ import clsx from 'clsx';
 import React, { useEffect, useMemo, useState } from 'react';
 import { PiGear, PiMoon, PiSun } from 'react-icons/pi';
 import { RiRestartLine } from 'react-icons/ri';
-import { TbCarouselVertical, TbColumns1, TbColumns2, TbSunMoon } from 'react-icons/tb';
+import {
+  TbLayoutColumns,
+  TbCarouselVertical,
+  TbColumns1,
+  TbColumns2,
+  TbSunMoon,
+} from 'react-icons/tb';
 import { useBookViewState } from '@/app/reader/hooks/useBookViewState';
 import { applyPageTurnAttributes } from '@/app/reader/hooks/useCapturedTurn';
 import { useEnv } from '@/context/EnvContext';
@@ -21,6 +27,7 @@ import { customThemeToTheme, themes, type ThemeMode } from '@/styles/themes';
 import type { PageTurnStyle, ViewSettings } from '@/types/book';
 import { stubTranslation as _ } from '@/utils/misc';
 import { getStyles } from '@/utils/style';
+import { getTabletPageMode, isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { getScrollGapAttr } from '@/utils/webtoon';
 
 interface VoiceFooterPopoversProps {
@@ -521,15 +528,19 @@ const PageTurnPopoverContent: React.FC<{
   const isFixedLayout = !!getBookData(bookKey)?.isFixedLayout;
   const maxColumnCount = viewSettings?.maxColumnCount ?? 2;
   const spreadMode = viewSettings?.spreadMode ?? 'auto';
+  const tablet =
+    isVoiceAndroidTablet() && !isFixedLayout && !viewSettings?.vertical && bookKeys.length <= 1;
   const activeLayoutMode = isScrolled
     ? 'scroll'
-    : isFixedLayout
-      ? spreadMode === 'none'
-        ? 'single'
-        : 'two'
-      : maxColumnCount === 1
-        ? 'single'
-        : 'two';
+    : tablet && viewSettings
+      ? getTabletPageMode(viewSettings)
+      : isFixedLayout
+        ? spreadMode === 'none'
+          ? 'single'
+          : 'two'
+        : maxColumnCount === 1
+          ? 'single'
+          : 'two';
   const isEink = !!viewSettings?.isEink;
   const animated = !!viewSettings?.animated;
   const pageTurnStyle: PageTurnStyle = viewSettings?.pageTurnStyle || 'push';
@@ -566,7 +577,7 @@ const PageTurnPopoverContent: React.FC<{
     }
   };
 
-  const handleLayoutChange = (mode: 'two' | 'single' | 'scroll') => {
+  const handleLayoutChange = (mode: 'auto' | 'two' | 'single' | 'scroll') => {
     const nextScrolled = mode === 'scroll';
     const targetKeys = getTargetPaneKeys();
     const anyFixedLayout = targetKeys.some((key) => !!getBookData(key)?.isFixedLayout);
@@ -578,29 +589,31 @@ const PageTurnPopoverContent: React.FC<{
       ? { scrolled: true, scrolledDirection: 'vertical' }
       : {
           scrolled: false,
-          maxColumnCount: mode === 'single' ? 1 : 2,
+          ...(tablet ? { tabletPageMode: mode } : { maxColumnCount: mode === 'single' ? 1 : 2 }),
           ...(anyFixedLayout ? { spreadMode: mode === 'single' ? 'none' : 'auto' } : {}),
           ...(anyTargetWebtoon ? { webtoonMode: false } : {}),
         };
     const savePromise = saveViewSettingsPatch(envConfig, bookKey, patch, false, false);
     syncTargetPanes((targetView, freshSettings, targetIsFixedLayout, targetKey) => {
+      const layout = getCurrentRendererLayout(freshSettings, targetView, {
+        multiPane: bookKeys.length > 1,
+        fixed: targetIsFixedLayout,
+      });
       targetView.renderer.setAttribute('flow', nextScrolled ? 'scrolled' : 'paginated');
+      if (!targetIsFixedLayout && (tablet || !nextScrolled)) {
+        targetView.renderer.setAttribute('max-column-count', String(layout.maxColumnCount));
+      }
       if (nextScrolled) {
         targetView.renderer.setAttribute('scroll-direction', 'vertical');
       } else {
         if (targetIsFixedLayout) {
-          targetView.renderer.setAttribute(
-            'spread',
-            getCurrentRendererLayout(freshSettings).spreadMode,
-          );
-        } else {
-          targetView.renderer.setAttribute('max-column-count', `${freshSettings.maxColumnCount}`);
+          targetView.renderer.setAttribute('spread', layout.spreadMode);
         }
         if (webtoonByKey.get(targetKey)) {
           targetView.renderer.setAttribute('scroll-gap', getScrollGapAttr(false));
         }
       }
-      const nextInlineSize = getCurrentRendererLayout(freshSettings).maxInlineSize;
+      const nextInlineSize = layout.maxInlineSize;
       targetView.renderer.setAttribute('max-inline-size', `${nextInlineSize}px`);
       targetView.renderer.setStyles?.(getStyles(freshSettings));
       applyPageTurnAttributes(targetView, freshSettings, targetIsFixedLayout);
@@ -659,7 +672,10 @@ const PageTurnPopoverContent: React.FC<{
   }, []);
   const isNarrowMobilePortrait = !!appService?.isMobile && viewportWidth < 600;
   const layoutOptions = [
-    ...(!isNarrowMobilePortrait
+    ...(tablet
+      ? [{ id: 'auto' as const, label: _('Auto'), icon: <TbLayoutColumns className='h-4 w-4' /> }]
+      : []),
+    ...(tablet || !isNarrowMobilePortrait
       ? [{ id: 'two' as const, label: _('Two Columns'), icon: <TbColumns2 className='h-4 w-4' /> }]
       : []),
     { id: 'single' as const, label: _('Single Column'), icon: <TbColumns1 className='h-4 w-4' /> },
@@ -681,7 +697,16 @@ const PageTurnPopoverContent: React.FC<{
         <div
           role='radiogroup'
           aria-label={_('Reading Layout')}
-          className={clsx('grid gap-1.5', isNarrowMobilePortrait ? 'grid-cols-2' : 'grid-cols-3')}
+          className={clsx(
+            'grid gap-1.5',
+            tablet
+              ? viewportWidth < 600
+                ? 'grid-cols-2'
+                : 'grid-cols-4'
+              : isNarrowMobilePortrait
+                ? 'grid-cols-2'
+                : 'grid-cols-3',
+          )}
         >
           {layoutOptions.map(({ id, label, icon }) => {
             const active = activeLayoutMode === id;
@@ -704,6 +729,13 @@ const PageTurnPopoverContent: React.FC<{
             );
           })}
         </div>
+        {tablet && (
+          <span className='text-base-content/60'>
+            {_(
+              'Auto uses two columns in landscape and one in portrait. Narrow windows always use one column.',
+            )}
+          </span>
+        )}
       </div>
 
       {/* Page-turn animation */}

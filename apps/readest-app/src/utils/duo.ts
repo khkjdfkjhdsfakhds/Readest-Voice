@@ -1,3 +1,4 @@
+import { getTabletPageMode, isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import type { ViewSettings } from '@/types/book';
 import type { DuoFoldState } from '@/utils/bridge';
 import { expectsColumnSpread, getMaxInlineSize } from '@/utils/config';
@@ -78,14 +79,14 @@ export interface RendererLayout {
 
 /**
  * The column count, max inline size, fixed-layout spread and centre gap to
- * hand the renderer. Off the book pose every value is the reader's own
- * setting, so no other device or pose changes.
+ * hand the renderer. Device-specific overrides never mutate saved settings.
  */
 export const getRendererLayout = (
   viewSettings: ViewSettings,
   pose: DuoPose,
   pageWidth: number,
   fold: DuoFoldState | null | undefined,
+  context: { multiPane?: boolean; fixed?: boolean; pageHeight?: number } = {},
 ): RendererLayout => {
   const own: RendererLayout = {
     maxColumnCount: viewSettings.maxColumnCount,
@@ -93,6 +94,27 @@ export const getRendererLayout = (
     spreadMode: viewSettings.spreadMode,
     columnGapPx: viewSettings.columnGapPx,
   };
+  if (
+    pose === 'off' &&
+    isVoiceAndroidTablet() &&
+    !viewSettings.vertical &&
+    !context.fixed &&
+    !context.multiPane &&
+    pageWidth > 0
+  ) {
+    const mode = getTabletPageMode(viewSettings);
+    // Keep at least 400 CSS pixels per page before margins and gutter.
+    const spread =
+      !viewSettings.scrolled &&
+      pageWidth >= 800 &&
+      (mode === 'two' ||
+        (mode === 'auto' && pageWidth > (context.pageHeight || window.innerHeight)));
+    return {
+      ...own,
+      maxColumnCount: spread ? 2 : 1,
+      maxInlineSize: Math.ceil(pageWidth / (spread ? 2 : 1)),
+    };
+  }
   // Scrolled flow is a single column and never a two-page spread.
   if (pose !== 'inner-landscape' || viewSettings.vertical || viewSettings.scrolled) return own;
   const bookMode = viewSettings.duoBookMode ?? true;

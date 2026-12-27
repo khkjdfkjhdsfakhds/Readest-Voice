@@ -240,6 +240,7 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     cleanup();
     clearBookProgress(BOOK_KEY);
     vi.unstubAllEnvs();
@@ -665,6 +666,52 @@ describe('VoiceDesktopFooterBar & FooterBar routing', () => {
 
     setThemeModeSpy.mockRestore();
     setThemeColorSpy.mockRestore();
+  });
+
+  it('reopens tablet layout choices from saved settings without exporting computed columns', () => {
+    vi.stubEnv('NEXT_PUBLIC_VOICE_APP_LOCAL', 'true');
+    vi.stubGlobal('screen', { width: 1440, height: 900 });
+    vi.stubGlobal('navigator', { userAgent: 'Android' });
+    appServiceMock.isAndroidApp = appServiceMock.isMobile = true;
+    const open = (saved: Partial<ViewSettings>) => {
+      const { view } = setupStores({ viewSettingsOverrides: saved });
+      const { container, unmount } = render(
+        <FooterBar
+          bookKey={BOOK_KEY}
+          bookFormat='EPUB'
+          isHoveredAnim={false}
+          gridInsets={insets}
+        />,
+      );
+      const dock = within(container.querySelector('[data-voice-footer-dock]') as HTMLElement);
+      fireEvent.click(dock.getByRole('button', { name: 'Page Turn' }));
+      return {
+        view,
+        unmount,
+        radio: (name: string) => within(container).getByRole('radio', { name }),
+      };
+    };
+    let panel = open({ maxColumnCount: 1, scrolled: true });
+    expect(panel.radio('Vertical Scroll').getAttribute('aria-checked')).toBe('true');
+    for (const [name, columns] of [
+      ['Auto', 2],
+      ['Single Column', 1],
+      ['Two Columns', 2],
+      ['Vertical Scroll', 1],
+    ] as const) {
+      fireEvent.click(panel.radio(name));
+      expect(panel.view.renderer.setAttribute).toHaveBeenCalledWith(
+        'max-column-count',
+        String(columns),
+      );
+      const saved = JSON.parse(
+        JSON.stringify(saveSettingsMock.mock.lastCall![1].globalViewSettings),
+      );
+      expect(saved.maxColumnCount).toBe(1);
+      panel.unmount();
+      panel = open(saved);
+      expect(panel.radio(name).getAttribute('aria-checked')).toBe('true');
+    }
   });
 
   it('updates reading layout, animation style, and click zones in Page Turn popover with renderer/turn sync', () => {

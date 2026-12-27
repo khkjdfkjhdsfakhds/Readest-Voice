@@ -323,6 +323,7 @@ export interface BookLayout {
   imageViewerGesture?: ImageViewerGesture;
   volumeKeysToFlip: boolean;
   maxColumnCount: number;
+  tabletPageMode?: 'auto' | 'single' | 'two';
   maxInlineSize: number;
   maxBlockSize: number;
   writingMode: WritingMode;

@@ -3,6 +3,7 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { useThemeStore } from '@/store/themeStore';
 import { ViewSettings } from '@/types/book';
 import { DuoPose, getDuoPose, getRendererLayout, RendererLayout } from '@/utils/duo';
+import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import { getReadingScreenInsets, getRecordedScreenInsets } from '@/utils/insets';
 
 const readPose = (isIPhoneDuo: boolean): DuoPose =>
@@ -30,12 +31,27 @@ const readPageWidth = () => {
 };
 
 /**
- * The renderer layout for the current iPhone Duo pose, read at call time for
- * imperative callers. Off the Duo it is the reader's own settings.
+ * Measure the actual tablet reading pane when mounted. The Duo uses the
+ * viewport minus its symmetric safe area.
  */
-export const getCurrentRendererLayout = (viewSettings: ViewSettings): RendererLayout => {
+export const getCurrentRendererLayout = (
+  viewSettings: ViewSettings,
+  pane?: Element | null,
+  { multiPane, fixed }: { multiPane?: boolean; fixed?: boolean } = {},
+): RendererLayout => {
   const { isIPhoneDuo, duoFold } = useThemeStore.getState();
-  return getRendererLayout(viewSettings, readPose(isIPhoneDuo), readPageWidth(), duoFold);
+  const area = isVoiceAndroidTablet() ? pane : null;
+  return getRendererLayout(
+    viewSettings,
+    readPose(isIPhoneDuo),
+    area?.clientWidth || readPageWidth(),
+    duoFold,
+    {
+      pageHeight: area?.clientHeight,
+      multiPane,
+      fixed,
+    },
+  );
 };
 
 /**

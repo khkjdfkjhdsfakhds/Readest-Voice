@@ -103,6 +103,7 @@ vi.mock('@/types/view', () => ({
       // Records the attributes the reader writes; everything else is a no-op.
       renderer: new Proxy(
         {
+          getContents: () => [],
           setAttribute: (name: string, value: unknown) => {
             attrLog.setCalls.push([name, String(value)]);
             attrs.set(name, String(value));
@@ -174,6 +175,7 @@ vi.mock('@/app/reader/components/ImageViewer', () => ({ default: () => null }));
 vi.mock('@/app/reader/components/TableViewer', () => ({ default: () => null }));
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   delete window.__READEST_VOICE_APP_LOCAL;
   rendererCaps.hasGetAttribute = true;
   attrLog.setCalls = [];
@@ -475,4 +477,44 @@ it('synchronizes live updates to margins, gapPercent, columnGapPx, maxColumnCoun
   );
   await waitFor(() => expect(attrs.get('margin-top')).toBe('32px'));
   expect(attrs.get('margin-bottom')).toBe('32px');
+});
+
+it('reflows the same tablet book when only its reading pane shrinks and expands', async () => {
+  window.__READEST_VOICE_APP_LOCAL = true;
+  vi.stubGlobal('screen', { width: 1280, height: 800 });
+  vi.stubGlobal('navigator', { userAgent: 'Android' });
+  vi.stubGlobal('innerWidth', 1280);
+  vi.stubGlobal('innerHeight', 800);
+  let width = 1280;
+  let resize: (() => void) | undefined;
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(el: HTMLElement) {
+        if (el.localName !== 'foliate-view') return;
+        Object.defineProperty(el, 'clientWidth', { get: () => width });
+        Object.defineProperty(el, 'clientHeight', { value: 800 });
+        resize = () =>
+          this.callback([{ contentRect: { width, height: 800 } } as ResizeObserverEntry], this);
+      }
+      disconnect() {}
+      unobserve() {}
+    },
+  );
+  attrs.clear();
+  openGate.pending = Promise.resolve();
+  Object.assign(viewSettings, { maxColumnCount: 1, maxInlineSize: 640 });
+  const { container } = render(<FoliateViewer {...props(0)} />);
+  await waitFor(() => expect(resize).toBeDefined());
+  const original = container.querySelector('foliate-view');
+  await waitFor(() => expect(attrs.get('max-column-count')).toBe('2'));
+  width = 600;
+  resize!();
+  await waitFor(() => expect(attrs.get('max-column-count')).toBe('1'));
+  width = 1080;
+  resize!();
+  await waitFor(() => expect(attrs.get('max-column-count')).toBe('2'));
+  expect(attrs.get('max-inline-size')).toBe('540px');
+  expect(container.querySelector('foliate-view')).toBe(original);
 });
