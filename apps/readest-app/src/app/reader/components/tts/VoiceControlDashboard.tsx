@@ -1,3 +1,4 @@
+import { isVoiceAndroidTablet } from '@/utils/voiceTablet';
 import clsx from 'clsx';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -519,6 +520,7 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
       </div>
     ) : null;
 
+  const tablet = isVoiceAndroidTablet();
   return (
     <div
       data-testid='voice-control-dashboard-backdrop'
@@ -548,7 +550,12 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
         {activeView === 'controls' ? (
           <>
             {/* Controls Header: Title + Read from Current Page + Settings + Close */}
-            <div className='border-base-content/10 flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2.5 sm:px-4'>
+            <div
+              className={clsx(
+                'border-base-content/10 flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2.5 sm:px-4',
+                tablet && 'flex-wrap',
+              )}
+            >
               <span className='shrink-0 text-base font-semibold'>{_('Read Aloud')}</span>
               <div className='flex shrink-0 items-center gap-1'>
                 <button
@@ -930,7 +937,12 @@ const VoiceControlDashboard: React.FC<VoiceControlDashboardProps> = ({
             {renderErrorAlert()}
 
             {/* Spacious Picker Body: Wrapped Service Tabs (height-capped) + Compact Search + Scrollable VoiceList */}
-            <div className='flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden px-3 py-1.5 sm:px-4'>
+            <div
+              className={clsx(
+                'flex min-h-0 flex-1 flex-col gap-1.5 px-3 py-1.5 sm:px-4',
+                tablet ? 'overflow-y-auto' : 'overflow-hidden',
+              )}
+            >
               <div className='max-h-24 shrink-0 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden'>
                 <VoiceServiceTabs
                   groups={offeredGroups}
