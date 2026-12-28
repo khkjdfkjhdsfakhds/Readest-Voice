@@ -1,4 +1,10 @@
-import { DEFAULT_QUICK_READ_SETTINGS as defaults, type QuickReadSettings } from './types';
+import {
+  DEFAULT_QUICK_READ_SETTINGS as defaults,
+  DEFAULT_SELECTION_BUBBLE_ACTIONS,
+  LEGACY_GEMINI_PROMPTS,
+  SELECTION_BUBBLE_ACTION_KEYS,
+  type QuickReadSettings,
+} from './types';
 
 const key = 'readestVoiceQuickReadSettings';
 const object = (value: unknown): Record<string, unknown> =>
@@ -16,11 +22,19 @@ export function normalizeQuickReadSettings(raw: unknown): QuickReadSettings {
   const prompts = object(value['geminiPromptTemplates']);
   const prompt = (name: keyof QuickReadSettings['geminiPromptTemplates']) => {
     const text = prompts[name];
-    return typeof text === 'string' && text.trim() ? text : defaults.geminiPromptTemplates[name];
+    return typeof text === 'string' && text.trim() && !LEGACY_GEMINI_PROMPTS[name].includes(text)
+      ? text
+      : defaults.geminiPromptTemplates[name];
   };
   const bool = (name: 'orbVisible' | 'skipCodeBlocks' | 'earconEnabled' | 'geminiAutoSubmit') =>
     typeof value[name] === 'boolean' ? value[name] : defaults[name];
   const mode = value['selectionBubbleMode'];
+  const rawActions = value['selectionBubbleActions'];
+  const validActionKeys = new Set<unknown>(SELECTION_BUBBLE_ACTION_KEYS);
+  const actionKeys = new Set(
+    Array.isArray(rawActions) ? rawActions.filter((key: unknown) => validActionKeys.has(key)) : [],
+  );
+  const selectionBubbleActions = SELECTION_BUBBLE_ACTION_KEYS.filter((key) => actionKeys.has(key));
   return {
     orbVisible: bool('orbVisible'),
     selectionBubbleMode:
@@ -29,6 +43,9 @@ export function normalizeQuickReadSettings(raw: unknown): QuickReadSettings {
         : mode === 'ai_apps_only'
           ? mode
           : defaults.selectionBubbleMode,
+    selectionBubbleActions: selectionBubbleActions.length
+      ? selectionBubbleActions
+      : [...DEFAULT_SELECTION_BUBBLE_ACTIONS],
     skipCodeBlocks: bool('skipCodeBlocks'),
     earconEnabled: bool('earconEnabled'),
     cloudConfirmThreshold:

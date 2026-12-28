@@ -44,6 +44,7 @@ mod ffi {
             mode: *const c_char,
             explicit_text: *const c_char,
         );
+        pub fn qr_mac_read_result(request_id: *const c_char, text: *const c_char);
         pub fn qr_mac_extract_next_reply(request_id: *const c_char, next_reply_key: *const c_char);
         pub fn qr_mac_update_state(json: *const c_char);
         pub fn qr_mac_update_settings(json: *const c_char);
@@ -221,6 +222,12 @@ fn handle_native_event(app: &AppHandle, raw_json: &str) {
                 let c_id = CString::new(request_id).unwrap();
                 let c_mode = CString::new(mode).unwrap();
                 let c_text = evt.reason.as_deref().and_then(|s| CString::new(s).ok());
+                if mode == "result_read" {
+                    if let Some(text) = c_text {
+                        unsafe { ffi::qr_mac_read_result(c_id.as_ptr(), text.as_ptr()) };
+                    }
+                    return;
+                }
                 if let Some(token) = evt.selection_token {
                     if matches!(mode, "selection" | "from_here") {
                         if let Ok(token) = CString::new(token) {
@@ -599,6 +606,17 @@ mod tests {
         .unwrap();
         assert!(service.selection_token.is_none());
         assert_eq!(service.reason.as_deref(), Some("service selection"));
+    }
+
+    #[test]
+    fn result_read_event_carries_the_translated_text_without_a_selection_token() {
+        let event: NativeEventEnvelope = serde_json::from_value(serde_json::json!({
+            "event": "trigger_requested", "action": "result_read", "reason": "译文"
+        }))
+        .unwrap();
+        assert_eq!(event.action.as_deref(), Some("result_read"));
+        assert_eq!(event.reason.as_deref(), Some("译文"));
+        assert!(event.selection_token.is_none());
     }
 
     #[test]

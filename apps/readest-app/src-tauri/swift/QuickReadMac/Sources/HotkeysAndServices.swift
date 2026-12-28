@@ -403,7 +403,7 @@ final class SelectionBubbleMonitor {
     }
 
     private func handle(_ event: NSEvent) {
-        if event.type == .keyDown && event.keyCode != 53 {
+        if event.type == .keyDown {
             if event.modifierFlags.contains(.shift) && [115, 116, 119, 121, 123, 124, 125, 126].contains(event.keyCode) {
                 suppressedUntil = .distantPast
                 schedule(rightClick: false)
@@ -417,7 +417,7 @@ final class SelectionBubbleMonitor {
             suppressedUntil = .distantPast
             if event.type == .rightMouseUp { lastRightClick = Date() }
             schedule(rightClick: event.type == .rightMouseUp)
-        case .leftMouseDown, .scrollWheel, .keyDown:
+        case .leftMouseDown, .scrollWheel:
             if event.type == .leftMouseDown && containsPanel(NSEvent.mouseLocation) { return }
             suppressedUntil = Date().addingTimeInterval(0.4)
             dismiss()
@@ -434,11 +434,12 @@ final class SelectionBubbleMonitor {
         let pid = app.processIdentifier
         let name = app.localizedName ?? id
         let cursor = NSEvent.mouseLocation
+        guard !containsPanel(cursor) else { return }
         let rightClick = rightClick || Date().timeIntervalSince(lastRightClick) < 0.2
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.generation == sequence else { return }
             self.extractor.captureFastSelection(pid: pid, bundleId: id, name: name, cursor: cursor, rightClick: rightClick, previous: self.lastSelection) { [weak self] snapshot in
-                guard let self, self.generation == sequence,
+                guard let self, self.generation == sequence, !self.containsPanel(NSEvent.mouseLocation),
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
                 self.lastSelection = snapshot
                 if let snapshot {

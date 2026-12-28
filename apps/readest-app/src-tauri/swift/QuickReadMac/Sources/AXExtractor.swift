@@ -791,7 +791,7 @@ public final class AXExtractor {
             anchor = web
             text = readSelectedText(from: web)
         }
-        guard Date() < deadline, let text, text.lazy.filter({ !$0.isWhitespace }).prefix(2).count == 2 else { return nil }
+        guard Date() < deadline, let text, text.contains(where: { !$0.isWhitespace }) else { return nil }
         let bounds = readSelectionBounds(from: anchor)
         return SelectionActionSnapshot(pid: pid, bundleId: bundleId, appName: name, text: text,
                                        window: window, anchor: anchor, bounds: bounds, selectedRange: selectedRange(from: anchor), cursor: cursor, rightClick: rightClick)

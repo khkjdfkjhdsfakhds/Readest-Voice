@@ -24,6 +24,8 @@ private final class QuickReadMacRuntime: NSObject {
     private var voices: [QuickReadVoiceOption] = []
     private var started = false
     private let gemini = GeminiRouter()
+    private var results: [UUID: QuickResultPanel] = [:]
+    private var newestResult: UUID?
     private var pendingSelection: (String, SelectionActionSnapshot)?
     private var recentExternalApp: (NSRunningApplication, Date)?
     private var applicationObserver: NSObjectProtocol?
@@ -43,6 +45,7 @@ private final class QuickReadMacRuntime: NSObject {
         applicationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.recordExternalApp() }
+        panelController.setSelectionBubbleActions(settings.selectionBubbleActions)
         panelController.showInitialIfNeeded(orbVisible: settings.orbVisible)
     }
 
@@ -77,6 +80,7 @@ private final class QuickReadMacRuntime: NSObject {
             guard let self = self else { return }
             self.settings = decoded
             self.panelController.setOrbVisible(decoded.orbVisible)
+            self.panelController.setSelectionBubbleActions(decoded.selectionBubbleActions)
             self.selectionBubbleMonitor?.configure(decoded)
             self.rebuildStatusBarMenu()
         }
@@ -167,6 +171,7 @@ private final class QuickReadMacRuntime: NSObject {
         selectionBubbleMonitor?.stop()
         pendingSelection = nil
         gemini.cancel()
+        for result in Array(results.values) { result.close() }
         if let applicationObserver { NSWorkspace.shared.notificationCenter.removeObserver(applicationObserver) }
         applicationObserver = nil
         recentExternalApp = nil
@@ -181,7 +186,18 @@ private final class QuickReadMacRuntime: NSObject {
     private func setupPanelCallbacks() {
         panelController.onSelectionAction = { [weak self] in self?.handleSelection($0, snapshot: $1) }
         gemini.onRecovery = { [weak self] message, retry, copy in
-            self?.panelController.showTransientFeedback(message, actions: [("重试", retry), ("复制提示词", copy), ("关闭", {})])
+            var actions: [(String, () -> Void)] = []
+            if let retry { actions.append(("重试", retry)) }
+            actions.append(contentsOf: [("复制提示词", copy), ("关闭", {})])
+            self?.panelController.showTransientFeedback(message, actions: actions)
+        }
+        panelController.resultIsTemporary = { [weak self] in self?.dismissibleResult != nil }
+        panelController.closeTemporaryResult = { [weak self] in self?.dismissibleResult?.close() }
+        panelController.containsResultPoint = { [weak self] point in
+            self?.results.values.contains { $0.contains(point) } == true
+        }
+        panelController.containsTemporaryResultPoint = { [weak self] point in
+            self?.temporaryResult?.contains(point) == true
         }
         panelController.onAction = { [weak self] action in
             guard let self = self else { return }
@@ -283,8 +299,10 @@ private final class QuickReadMacRuntime: NSObject {
             }
             emit(QuickReadNativeEvent(event: "trigger_requested", action: action == .selection ? "selection" : "from_here", selectionToken: token))
         case .explain, .translate, .summarize:
-            gemini.route(action: action, selection: snapshot, settings: settings) { [weak self] in
-                self?.panelController.showTransientFeedback($0)
+            switch QuickActionRouter.route(action, text: snapshot.text, templates: settings.geminiPromptTemplates) {
+            case .translation(let direction): showTranslation(snapshot, direction: direction)
+            case .geminiMiniChat(let prompt): openGemini(prompt)
+            case nil: break
             }
         case .disableApp:
             guard !settings.disabledBubbleBundleIds.contains(snapshot.bundleId) else { return }
@@ -297,6 +315,56 @@ private final class QuickReadMacRuntime: NSObject {
             emit(QuickReadNativeEvent(event: "setting_changed", settingKey: "disabledBubbleBundleIds", settingValue: value))
         default: break
         }
+    }
+
+    private var temporaryResult: QuickResultPanel? {
+        guard let newestResult, let result = results[newestResult], !result.pinned else { return nil }
+        return result
+    }
+
+    private var dismissibleResult: QuickResultPanel? {
+        guard let result = temporaryResult, !result.preparingLanguagePack else { return nil }
+        return result
+    }
+
+    private func showTranslation(_ snapshot: SelectionActionSnapshot, direction: QuickTranslation.Direction) {
+        temporaryResult?.close()
+        for result in results.values { result.cancelPending() }
+        let result = QuickResultPanel(snapshot: snapshot, direction: direction, read: { [weak self] text in
+            self?.emit(QuickReadNativeEvent(event: "trigger_requested", action: "result_read", reason: text))
+        }, discuss: { [weak self] original, translation in
+            guard let self else { return }
+            self.openGemini(QuickActionRouter.discussion(text: original, translation: translation,
+                                                       template: self.settings.geminiPromptTemplates.translate))
+        })
+        let id = result.id
+        newestResult = id
+        results[id] = result
+        result.onClose = { [weak self] in
+            self?.results.removeValue(forKey: id)
+            if self?.newestResult == id { self?.newestResult = nil }
+        }
+        result.onUnpin = { [weak self] in
+            guard let self, self.newestResult != id else { return }
+            self.temporaryResult?.close()
+            self.newestResult = id
+        }
+        result.show()
+    }
+
+    private func openGemini(_ prompt: String) {
+        gemini.start(prompt: prompt, preference: settings.geminiTarget, submit: settings.geminiAutoSubmit) { [weak self] in
+            self?.panelController.showTransientFeedback($0)
+        }
+    }
+
+    func readResult(requestId: String, text: String) {
+        guard QuickTranslation.resultTextIsValid(text) else { return }
+        let block = ExtractedBlock(kind: .paragraph, text: text, startUtf16: 0, endUtf16: text.utf16.count)
+        let payload = QuickReadTriggerPayload(requestId: requestId, mode: .selection, sourceKind: .selection,
+                                              sourceBundleId: "com.readest.voice.local", sourceAppName: "翻译结果",
+                                              extractorName: "quick_result", text: text, blocks: [block])
+        emit(QuickReadNativeEvent(event: "extracted", payload: payload))
     }
 
     func triggerSelection(requestId: String, mode: QuickReadMode, token: String) {
@@ -514,6 +582,14 @@ public func qr_mac_trigger(
     DispatchQueue.main.async {
         QuickReadMacRuntime.shared.triggerMode(requestId: requestId, mode: mode, explicitServiceText: explicitText)
     }
+}
+
+@_cdecl("qr_mac_read_result")
+public func qr_mac_read_result(_ request: UnsafePointer<CChar>?, _ text: UnsafePointer<CChar>?) {
+    guard let request, let text else { return }
+    let requestId = String(cString: request)
+    let result = String(cString: text)
+    DispatchQueue.main.async { QuickReadMacRuntime.shared.readResult(requestId: requestId, text: result) }
 }
 
 @_cdecl("qr_mac_extract_next_reply")

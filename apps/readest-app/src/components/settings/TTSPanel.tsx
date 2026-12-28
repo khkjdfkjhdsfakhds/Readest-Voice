@@ -16,6 +16,8 @@ import { useQuickReadSettings } from '@/services/tts/quickRead/useQuickReadSetti
 import { updateQuickReadSettings as updateQuickRead } from '@/services/tts/quickRead/settings';
 import {
   DEFAULT_GEMINI_PROMPTS,
+  DEFAULT_SELECTION_BUBBLE_ACTIONS,
+  SELECTION_BUBBLE_ACTION_KEYS,
   type GeminiTarget,
   type SelectionBubbleMode,
 } from '@/services/tts/quickRead/types';
@@ -41,6 +43,15 @@ import {
 import CustomTTSServices from './CustomTTSServices';
 import TTSVoicesPage from './TTSVoicesPage';
 import TTSHighlightStyleEditor, { TTSHighlightStyle } from './theme/TTSHighlightStyleEditor';
+
+const selectionBubbleActionLabels = {
+  explain: '解释',
+  copy: '复制',
+  translate: '翻译',
+  summarize: '总结',
+  selection: '朗读',
+  from_here: '从这读',
+};
 
 // Set when the voice library leaves for sign-in or the plans page, to the
 // engine it had on show, so coming back reopens it instead of this panel. It
@@ -117,6 +128,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   const [ttsCacheConfig, setTtsCacheConfigState] = useState(getTTSCacheConfig());
   const showMacQuickRead = isVoiceAppLocal() && isTauriAppPlatform() && getOSPlatform() === 'macos';
   const quickReadSettings = useQuickReadSettings(showMacQuickRead);
+  const { selectionBubbleActions } = quickReadSettings;
   const [axTrusted, setAxTrusted] = useState<boolean | null>(null);
   const [hotkeyStatus, setHotkeyStatus] = useState<
     Array<{ action: string; shortcut: string; registered: boolean }>
@@ -423,6 +435,61 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
               ]}
             />
           </SettingsRow>
+          <SettingsRow
+            label='浮标显示按钮'
+            className='flex-col items-start! gap-0 py-2 [&>div:last-child]:max-w-full'
+          >
+            <div className='w-full'>
+              <div className='flex flex-wrap items-center gap-2 pt-2'>
+                {SELECTION_BUBBLE_ACTION_KEYS.map((key) => {
+                  const enabled = selectionBubbleActions.includes(key);
+                  const isLastEnabled = enabled && selectionBubbleActions.length <= 1;
+                  return (
+                    <button
+                      key={key}
+                      type='button'
+                      aria-pressed={enabled}
+                      disabled={isLastEnabled}
+                      title={isLastEnabled ? '至少保留 1 个按钮' : undefined}
+                      className={
+                        enabled
+                          ? 'btn btn-xs btn-primary'
+                          : 'btn btn-xs btn-ghost border-base-content/20 text-base-content/60 border'
+                      }
+                      onClick={() => {
+                        if (isLastEnabled) return;
+                        const next = enabled
+                          ? selectionBubbleActions.filter((action) => action !== key)
+                          : SELECTION_BUBBLE_ACTION_KEYS.filter(
+                              (action) => action === key || selectionBubbleActions.includes(action),
+                            );
+                        updateQuickRead({ selectionBubbleActions: next });
+                      }}
+                    >
+                      {enabled && <span aria-hidden='true'>✓</span>}
+                      {selectionBubbleActionLabels[key]}
+                    </button>
+                  );
+                })}
+                {selectionBubbleActions.length < SELECTION_BUBBLE_ACTION_KEYS.length && (
+                  <button
+                    type='button'
+                    className='btn btn-xs btn-ghost'
+                    onClick={() =>
+                      updateQuickRead({
+                        selectionBubbleActions: [...DEFAULT_SELECTION_BUBBLE_ACTIONS],
+                      })
+                    }
+                  >
+                    恢复全部
+                  </button>
+                )}
+              </div>
+              <p className='text-base-content/60 mt-1.5 text-xs'>
+                点击切换划词浮标上显示的按钮（至少保留 1 项）；右侧「…」始终保留。
+              </p>
+            </div>
+          </SettingsRow>
           {quickReadSettings.disabledBubbleBundleIds.map((id) => (
             <SettingsRow key={id} label={id}>
               <button
@@ -450,18 +517,18 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
                 updateQuickRead({ geminiTarget: event.target.value as GeminiTarget })
               }
               options={[
-                { value: 'auto', label: '自动（网页版 App → Gemini 客户端 → 浏览器）' },
+                { value: 'auto', label: '自动（Gemini 迷你窗优先）' },
                 { value: 'web_app', label: '网页版 App / 浏览器' },
-                { value: 'native_app', label: 'Gemini 客户端' },
+                { value: 'native_app', label: 'Gemini 客户端迷你窗' },
               ]}
             />
           </SettingsRow>
           <p className='text-base-content/65 py-2 pe-4 text-sm'>
-            点击解释、翻译或总结会将选中文字交给 Gemini。
+            点击解释、总结或「转 Gemini 深聊」会将所选内容交给 Gemini。翻译卡优先使用苹果离线翻译。
           </p>
           <SettingsSwitchRow
             label='自动发送给 Gemini'
-            description='关闭后只填写输入框，等待你手动发送。'
+            description='确认全文填入后自动发送。关闭后由你手动发送。'
             checked={quickReadSettings.geminiAutoSubmit}
             onChange={() =>
               updateQuickRead({ geminiAutoSubmit: !quickReadSettings.geminiAutoSubmit })
@@ -470,7 +537,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
           {(['explain', 'translate', 'summarize'] as const).map((key) => {
             const label = {
               explain: '解释提示词',
-              translate: '翻译提示词',
+              translate: '转 Gemini 深聊提示词',
               summarize: '总结提示词',
             }[key];
             const value = quickReadSettings.geminiPromptTemplates[key];

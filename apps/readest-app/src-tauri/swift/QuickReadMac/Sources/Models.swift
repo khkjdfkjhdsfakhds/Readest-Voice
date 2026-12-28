@@ -204,17 +204,72 @@ struct SelectionActionSnapshot {
 
 enum SelectionAction: Int, CaseIterable {
     case explain, copy, translate, summarize, selection, fromHere, more, disableApp
+
+    init?(settingKey: String) {
+        switch settingKey {
+        case "explain": self = .explain
+        case "copy": self = .copy
+        case "translate": self = .translate
+        case "summarize": self = .summarize
+        case "selection": self = .selection
+        case "from_here": self = .fromHere
+        default: return nil
+        }
+    }
 }
 
 struct GeminiPromptTemplates: Codable {
-    var explain = "请用通俗易懂的中文解释下面这段内容："
-    var translate = "请将下面这段内容翻译成自然流畅的中文（如果原文已是中文，则翻译成自然地道的英文）："
-    var summarize = "请用简洁清晰的要点总结下面这段内容的核心意思："
+    var explain = QuickActionRouter.explain
+    var translate = QuickActionRouter.discuss
+    var summarize = QuickActionRouter.summarize
+
+    private enum CodingKeys: String, CodingKey {
+        case explain, translate, summarize
+    }
+
+    private static let legacyPrompts: [CodingKeys: Set<String>] = [
+        .explain: [
+            "请用通俗易懂的中文解释下面这段内容：",
+            "请直接用简体中文解释下面内容，不要寒暄或复述问题。先用一句大白话说明它是什么、解决什么问题，必要时举一个简短例子（尽量控制在 120 字内）。",
+        ],
+        .translate: [
+            "请将下面这段内容翻译成自然流畅的中文（如果原文已是中文，则翻译成自然地道的英文）：",
+            "请基于下面的原文和参考译文，直接用简体中文进一步解释（不要寒暄）。先给直接结论，再说明关键语境或容易忽略的细节。",
+        ],
+        .summarize: [
+            "请用简洁清晰的要点总结下面这段内容的核心意思：",
+            "请直接用简体中文总结下面内容，不要寒暄或复述问题。第一句先给核心结论，下面列最多 3 条不重复的关键要点，保留重要数字、条件和否定含义；如果原文很短，只用一句话总结。",
+        ],
+    ]
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func pick(_ key: CodingKeys, fallback: String) throws -> String {
+            guard let value = try values.decodeIfPresent(String.self, forKey: key),
+                  Self.legacyPrompts[key]?.contains(value) != true,
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return fallback }
+            return value
+        }
+        explain = try pick(.explain, fallback: explain)
+        translate = try pick(.translate, fallback: translate)
+        summarize = try pick(.summarize, fallback: summarize)
+    }
 }
 
 struct QuickReadSettings: Codable {
+    static let defaultSelectionBubbleActions = ["explain", "copy", "translate", "summarize", "selection", "from_here"]
+
+    static func normalizeSelectionBubbleActions(_ raw: [String]?) -> [String] {
+        let keys = Set(raw ?? [])
+        let actions = defaultSelectionBubbleActions.filter { keys.contains($0) }
+        return actions.isEmpty ? defaultSelectionBubbleActions : actions
+    }
+
     var orbVisible: Bool = true
     var selectionBubbleMode: String = "all_apps"
+    var selectionBubbleActions: [String] = QuickReadSettings.defaultSelectionBubbleActions
     var skipCodeBlocks: Bool = true
     var earconEnabled: Bool = true
     var cloudConfirmThreshold: Int = 2000
@@ -231,6 +286,9 @@ struct QuickReadSettings: Codable {
         let data = try decoder.container(keyedBy: CodingKeys.self)
         orbVisible = try data.decodeIfPresent(Bool.self, forKey: .orbVisible) ?? orbVisible
         selectionBubbleMode = try data.decodeIfPresent(String.self, forKey: .selectionBubbleMode) ?? selectionBubbleMode
+        selectionBubbleActions = Self.normalizeSelectionBubbleActions(
+            try? data.decodeIfPresent([String].self, forKey: .selectionBubbleActions)
+        )
         skipCodeBlocks = try data.decodeIfPresent(Bool.self, forKey: .skipCodeBlocks) ?? skipCodeBlocks
         earconEnabled = try data.decodeIfPresent(Bool.self, forKey: .earconEnabled) ?? earconEnabled
         cloudConfirmThreshold = try data.decodeIfPresent(Int.self, forKey: .cloudConfirmThreshold) ?? cloudConfirmThreshold

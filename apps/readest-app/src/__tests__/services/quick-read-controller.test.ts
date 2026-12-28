@@ -156,6 +156,35 @@ describe('QuickReadController', () => {
     expect(synthesize.mock.calls[0]?.[0]).toMatchObject({ serviceId: 'local-voxcpm2' });
   });
 
+  it('reads the translated result with the selected local voice', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN', {
+      localOnly: true,
+    });
+    const synthesize = vi.fn(async (_target: unknown, _text: string) => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => [LOCAL_SERVICE, CLOUD_MINIMAX],
+      audioDriver: makeFakeAudio().driver,
+      synthesize,
+    });
+
+    await ctrl.handleTrigger(
+      makePayload({
+        extractorName: 'quick_result',
+        sourceBundleId: 'com.readest.voice.local',
+        sourceAppName: '翻译结果',
+        text: '这是译文。',
+      }),
+    );
+
+    expect(ctrl.getSnapshot()).toMatchObject({ sourceLabel: '翻译结果', status: 'playing' });
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    expect(synthesize.mock.calls[0]?.[0]).toMatchObject({
+      serviceId: 'local-voxcpm2',
+      localOnly: true,
+    });
+    expect(synthesize.mock.calls[0]?.[1]).toBe('这是译文。');
+  });
+
   it('does NOT synthesize when AudioContext fails to resume', async () => {
     TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:female-1', 'zh-CN');
     const synthesize = vi.fn(async () => new ArrayBuffer(16));

@@ -265,6 +265,21 @@ fn build_quick_read_mac_swift() {
     for fw in ["AppKit", "ApplicationServices", "Carbon", "CoreAudio", "Foundation"] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
+    for fw in [
+        "SwiftUI",
+        "NaturalLanguage",
+        "CoreServices",
+        "Translation",
+        "_Translation_SwiftUI",
+    ] {
+        if Path::new(&sdk_path)
+            .join("System/Library/Frameworks")
+            .join(format!("{fw}.framework"))
+            .exists()
+        {
+            println!("cargo:rustc-link-arg=-Wl,-weak_framework,{fw}");
+        }
+    }
     println!("cargo:rustc-link-search=native=/usr/lib/swift");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 
