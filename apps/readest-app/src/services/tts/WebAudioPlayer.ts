@@ -149,6 +149,56 @@ export const createAudioContext = (): AudioContext =>
     : new AudioContext();
 
 let sharedContext: TTSAudioContext | null = null;
+const contextStateListeners = new WeakMap<TTSAudioContext, Set<() => void>>();
+
+const DEFAULT_RESUME_TIMEOUT_MS = 3000;
+
+const registerContextStateListener = (ctx: TTSAudioContext, listener: () => void): (() => void) => {
+  let listeners = contextStateListeners.get(ctx);
+  if (!listeners) {
+    listeners = new Set();
+    contextStateListeners.set(ctx, listeners);
+    const prevHandler = typeof ctx.onstatechange === 'function' ? ctx.onstatechange : null;
+    ctx.onstatechange = () => {
+      prevHandler?.();
+      for (const fn of [...(contextStateListeners.get(ctx) ?? [])]) {
+        try {
+          fn();
+        } catch (err) {
+          console.warn('[TTS] audio context state listener failed', err);
+        }
+      }
+    };
+  }
+  listeners.add(listener);
+  return () => {
+    listeners?.delete(listener);
+  };
+};
+
+const resumeWithTimeout = async (
+  ctx: TTSAudioContext,
+  timeoutMs = DEFAULT_RESUME_TIMEOUT_MS,
+): Promise<void> => {
+  if (ctx.state === 'running') return;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      ctx.resume(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error(`AudioContext resume timed out after ${timeoutMs}ms (state: ${ctx.state})`),
+            ),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+};
 
 const getSharedContext = (): TTSAudioContext => {
   if (!sharedContext) {
@@ -165,7 +215,7 @@ export const ensureSharedAudioContext = async (): Promise<void> => {
   try {
     const ctx = getSharedContext();
     if (ctx.state !== 'running') {
-      await ctx.resume();
+      await resumeWithTimeout(ctx);
     }
   } catch (err) {
     console.warn('[TTS] audio context warmup failed', err);
@@ -282,6 +332,8 @@ export class WebAudioPlayer implements TTSAudioPlayer {
   #createContext: () => TTSAudioContext;
   #usesSharedContext: boolean;
   #ctx: TTSAudioContext | null = null;
+  #detachStateListener: (() => void) | null = null;
+  #resumeTimeoutMs: number;
   #generation = 0;
   #session: PlayerSession | null = null;
   #userPaused = false;
@@ -294,26 +346,36 @@ export class WebAudioPlayer implements TTSAudioPlayer {
   // mid-playback by a stop/seek/skip). Consumed by the next startSession.
   #carryOverEndTime = 0;
 
-  constructor(createContext?: () => TTSAudioContext) {
+  constructor(createContext?: () => TTSAudioContext, opts?: { resumeTimeoutMs?: number }) {
     this.#createContext = createContext ?? getSharedContext;
     this.#usesSharedContext = !createContext;
+    this.#resumeTimeoutMs = opts?.resumeTimeoutMs ?? DEFAULT_RESUME_TIMEOUT_MS;
   }
 
   async ensureContext(): Promise<TTSAudioContext> {
     if (!this.#ctx) {
       this.#ctx = this.#createContext();
-      this.#ctx.onstatechange = () => this.#handleStateChange();
+      this.#detachStateListener = registerContextStateListener(this.#ctx, () =>
+        this.#handleStateChange(),
+      );
     }
     if (this.#ctx.state !== 'running' && !this.#userPaused) {
       await this.#resume(this.#ctx);
     }
+    if (this.#ctx.state !== 'running' && !this.#userPaused) {
+      throw new Error(`AudioContext failed to enter running state (state: ${this.#ctx.state})`);
+    }
     return this.#ctx;
+  }
+
+  getAudioClockTime(): number {
+    return this.#ctx?.currentTime ?? 0;
   }
 
   // A pause while the context wakes finds it not running and leaves it be
   // (pauseContext): suspend it once awake. False when it was paused meanwhile.
   async #resume(ctx: TTSAudioContext): Promise<boolean> {
-    await ctx.resume();
+    await resumeWithTimeout(ctx, this.#resumeTimeoutMs);
     if (!this.#userPaused) return true;
     await ctx.suspend();
     return false;
@@ -524,6 +586,8 @@ export class WebAudioPlayer implements TTSAudioPlayer {
 
   async shutdown(): Promise<void> {
     this.abortSession();
+    this.#detachStateListener?.();
+    this.#detachStateListener = null;
     if (this.#ctx && !this.#usesSharedContext) {
       // Test-injected contexts are owned by this player; the shared context
       // stays alive for the whole page (see module comment).

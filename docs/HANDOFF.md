@@ -1,13 +1,13 @@
 # Readest Voice 项目交接文档（Handoff）
 
-**更新日期**：2026-12-27  
+**更新日期**：2026-12-28  
 **仓库位置**：当前项目根目录  
-**主集成分支**：`feat/readest-voice-fast-tts`（基于上游 `readest/readest` `main`）  
+**主集成分支**：`feat/readest-voice-fast-tts`（基于上游 `readest/readest` `main`）；macOS 随手朗读分支：`feat/macos-quick-read`  
 **子模块状态**：`packages/foliate-js` 已托管于独立 Fork 仓库，当前锁定在包含中文长句逗号拆分提交的子模块基线
 
 ---
 
-## 一、已完成基线（Phase 1 + Phase 2 + GitHub 发布 + Phase 3）
+## 一、已完成基线（Phase 1 + Phase 2 + GitHub 发布 + Phase 3 + macOS 随手朗读）
 
 1. **GitHub 开源 Fork 安全上传已完成**：
    - 子模块仓库与主仓库已分别推送至 GitHub 账号 `khkjdfkjhdsfakhds`（`khkjdfkjhdsfakhds/readest-voice-foliate-js` 与 `khkjdfkjhdsfakhds/Readest-Voice`），`.gitmodules` 与历史安全巡检、`--recurse-submodules` 干净克隆均已验证通过。
@@ -21,7 +21,12 @@
    - **划词朗读直接续读**：划词“朗读”走 `oneTime: false` 连续朗读流程，兼容本地隐私锁、语速与音量，并支持初始化队列。
    - **开关朗读零重排 & 舒展排版**：TTS 迷你条改为纯覆盖层避让，开关朗读不再改边距跳页；字宽/边距对齐微信读书比例、右侧无裁切。
    - **边缘翻页热区 & 点击锁定桌面 HUD**：默认最外 15% 左右翻页，中央 70% 单击锁定呼出工具栏，两步 `Escape` 逐层收起，桌面悬浮坞栏整合目录/排版/主题/翻页（含动画及固定版式 `spreadMode`）/朗读/更多，完整支持深色模式与 `zh-CN`。
-5. **协作规范提醒**：
+5. **macOS「随手朗读」已交付并真机实测通过（`feat/macos-quick-read`）**：
+   - 纯原生 AppKit `NSPanel` 悬浮球（`44×44`）/ 操作胶囊 / `372×184` 迷你播放条（双行字幕、不透底、右侧按钮与页码精确对齐），支持菜单栏、`⌃⇧⌘1` / `⌃⇧⌘2` / `⌃⇧⌘Space` / `⌃⇧⌘.` 全局快捷键、系统右键「服务」（`Info-macos-voice.plist`）与默认关闭的划词浮标。
+   - 严格隐私与防误扣费：被动复制 0 次自动朗读、无选区不偷读剪贴板、本地离线音色失败绝不静默切换云端、长文本云端朗读需二次确认、音频设备切换/休眠全阶段自动暂停、与主窗口读书播放通过 Rust `playback_arbiter` 互斥。
+   - 已修复独立代码审查发现的问题（含中途切音色立即作废旧云端任务、全阶段自动暂停、`main` 窗口独占桥接等），并完成真实安装包端到端验收（冷启动 VoxCPM2 合成、后台朗读、Dock 唤回、重开零误播、截图复检）。
+   - **待用户/后续事项**：重签安装包后需在 `系统设置 → 隐私与安全性 → 辅助功能` 开启一次权限；`DeepSeek Harness` 测试时无打开窗口，尚未实测其 live AX 结构；Android 版随手朗读按计划留待后续。
+6. **协作规范提醒**：
    - 用户非程序员，沟通请使用通俗直白的中文，少甩术语。
 
 ---

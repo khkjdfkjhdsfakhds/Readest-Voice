@@ -8,6 +8,9 @@
   "bundle": {
     "targets": ["app"],
     "createUpdaterArtifacts": false,
+    "macOS": {
+      "infoPlist": "Info-macos-voice.plist"
+    },
     "fileAssociations": [
       {
         "name": "EPUB Document",

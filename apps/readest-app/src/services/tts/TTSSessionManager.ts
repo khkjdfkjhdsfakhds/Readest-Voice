@@ -8,7 +8,7 @@
 // the app-level playback state relay. It is a per-webview singleton by design
 // (multi-window desktop keeps its current per-window behavior).
 
-import env from '@/services/environment';
+import env, { isTauriAppPlatform } from '@/services/environment';
 import { TtsStatsRecorder, type TtsStatsSession } from '@/services/statistics/ttsStatsRecorder';
 import i18n from '@/i18n/i18n';
 import { useBookDataStore } from '@/store/bookDataStore';
@@ -84,8 +84,51 @@ export class TTSSessionManager extends EventTarget {
   #stopAtChapterEnd = false;
   #lastPersistAt = 0;
   #pendingLocation: string | null = null;
+  #ownerId = `book-${Math.random().toString(36).slice(2, 10)}`;
+  #arbiterGeneration: number | null = null;
+  #yieldUnlisten: (() => void) | null = null;
   #controllerTeardowns = new WeakMap<PlaybackSource, Promise<void>>();
   #bookTeardowns = new Map<string, Set<Promise<void>>>();
+
+  #ensureArbiterSubscription(): void {
+    if (this.#yieldUnlisten || typeof window === 'undefined') return;
+    if (!isTauriAppPlatform()) return;
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<{ winnerOwnerId: string }>('playback-yield', (evt) => {
+          if (evt.payload?.winnerOwnerId && evt.payload.winnerOwnerId !== this.#ownerId) {
+            this.#arbiterGeneration = null;
+            void this.stopActive('replaced');
+          }
+        }),
+      )
+      .then((unlisten) => {
+        this.#yieldUnlisten = unlisten;
+      })
+      .catch(() => {});
+  }
+
+  #claimGlobalPlaybackOwner(): void {
+    if (!isTauriAppPlatform()) return;
+    this.#ensureArbiterSubscription();
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke<number>('claim_playback_owner', { ownerId: this.#ownerId }))
+      .then((gen) => {
+        this.#arbiterGeneration = gen;
+      })
+      .catch(() => {});
+  }
+
+  #releaseGlobalPlaybackOwner(): void {
+    if (!isTauriAppPlatform() || this.#arbiterGeneration === null) return;
+    const gen = this.#arbiterGeneration;
+    this.#arbiterGeneration = null;
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) =>
+        invoke('release_playback_owner', { ownerId: this.#ownerId, generation: gen }),
+      )
+      .catch(() => {});
+  }
 
   claim(bookKey: string, controller: PlaybackSource, meta: TTSSessionMeta): void {
     const bookHash = getBookHashFromKey(bookKey);
@@ -106,6 +149,7 @@ export class TTSSessionManager extends EventTarget {
     controller.stopAtChapterEnd = this.#stopAtChapterEnd;
     if (!this.#sleepTimer && this.#chosenSleepSec > 0) this.#armSleepTimer(this.#chosenSleepSec);
     this.#subscribe(controller);
+    this.#claimGlobalPlaybackOwner();
     void ttsMediaBridge.bind(controller, meta);
     this.#emitSessionChanged('claimed');
   }
@@ -199,6 +243,7 @@ export class TTSSessionManager extends EventTarget {
     }
 
     ttsMediaBridge.unbind();
+    this.#releaseGlobalPlaybackOwner();
     releaseUnblockAudio();
     // No use_background_audio(false) here: bridge.unbind() deactivates the
     // native media session, which releases the iOS audio session itself.
@@ -263,6 +308,7 @@ export class TTSSessionManager extends EventTarget {
     this.#clearSleepTimer();
     this.#session = null;
     this.#meta = null;
+    this.#releaseGlobalPlaybackOwner();
     this.#emitSessionChanged('released', session);
   }
 

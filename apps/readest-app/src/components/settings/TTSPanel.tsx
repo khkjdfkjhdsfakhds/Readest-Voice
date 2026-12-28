@@ -9,7 +9,15 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { useResetViewSettings } from '@/hooks/useResetSettings';
 import { useTranslation } from '@/hooks/useTranslation';
 import { saveViewSettings } from '@/helpers/settings';
-import { getLocale } from '@/utils/misc';
+import { getLocale, getOSPlatform } from '@/utils/misc';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
+import { isTauriAppPlatform } from '@/services/environment';
+import {
+  getQuickReadController,
+  loadQuickReadSettings,
+  saveQuickReadSettings,
+} from '@/components/QuickReadBridge';
+import type { QuickReadSettings, SelectionBubbleMode } from '@/services/tts/quickRead/types';
 import { SettingsPanelPanelProp } from './SettingsDialog';
 import {
   TTSHighlightGranularity,
@@ -106,6 +114,43 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   );
 
   const [ttsCacheConfig, setTtsCacheConfigState] = useState(getTTSCacheConfig());
+  const showMacQuickRead = isVoiceAppLocal() && isTauriAppPlatform() && getOSPlatform() === 'macos';
+  const [quickReadSettings, setQuickReadSettings] = useState<QuickReadSettings>(() =>
+    loadQuickReadSettings(),
+  );
+  const [axTrusted, setAxTrusted] = useState<boolean | null>(null);
+  const [hotkeyStatus, setHotkeyStatus] = useState<
+    Array<{ action: string; shortcut: string; registered: boolean }>
+  >([]);
+
+  useEffect(() => {
+    if (!showMacQuickRead) return;
+    void import('@tauri-apps/api/core').then(({ invoke }) => {
+      invoke<boolean>('quick_read_get_ax_status')
+        .then(setAxTrusted)
+        .catch(() => setAxTrusted(null));
+      invoke<string>('quick_read_get_hotkey_status')
+        .then((raw) => {
+          const parsed = JSON.parse(raw) as Array<{
+            action: string;
+            shortcut: string;
+            registered: boolean;
+          }>;
+          setHotkeyStatus(Array.isArray(parsed) ? parsed : []);
+        })
+        .catch(() => setHotkeyStatus([]));
+    });
+  }, [showMacQuickRead]);
+
+  const updateQuickRead = (patch: Partial<QuickReadSettings>) => {
+    const next = { ...quickReadSettings, ...patch };
+    setQuickReadSettings(next);
+    saveQuickReadSettings(next);
+    getQuickReadController()?.updateSettings(next);
+    void import('@tauri-apps/api/core').then(({ invoke }) =>
+      invoke('quick_read_sync_settings', { settingsJson: JSON.stringify(next) }).catch(() => {}),
+    );
+  };
 
   const updateTTSCacheConfig = (config: typeof ttsCacheConfig) => {
     setTtsCacheConfigState(config);
@@ -364,6 +409,89 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
           />
         </SettingsRow>
       </BoxedList>
+
+      {showMacQuickRead && (
+        <BoxedList title='随手朗读（macOS）' data-setting-id='settings.tts.quickRead'>
+          <SettingsSwitchRow
+            label='显示桌面悬浮球'
+            description='在其他软件（如 Antigravity / Codex）旁显示不抢焦点的迷你悬浮球'
+            checked={quickReadSettings.orbVisible}
+            onChange={() => updateQuickRead({ orbVisible: !quickReadSettings.orbVisible })}
+          />
+          <SettingsRow label='划词操作浮标'>
+            <SettingsSelect
+              value={quickReadSettings.selectionBubbleMode}
+              onChange={(event) =>
+                updateQuickRead({
+                  selectionBubbleMode: event.target.value as SelectionBubbleMode,
+                })
+              }
+              ariaLabel='划词操作浮标'
+              options={[
+                { value: 'off', label: '关闭（默认，不打扰）' },
+                { value: 'ai_apps_only', label: '仅在 AI 应用内显示' },
+              ]}
+            />
+          </SettingsRow>
+          <SettingsSwitchRow
+            label='自动跳过多行代码块'
+            description='从这里开始读时跳过大段代码（保留行内短命令）'
+            checked={quickReadSettings.skipCodeBlocks}
+            onChange={() => updateQuickRead({ skipCodeBlocks: !quickReadSettings.skipCodeBlocks })}
+          />
+          <SettingsSwitchRow
+            label='轻柔开始/结束提示音'
+            description='无需盯着屏幕也能分辨开始和读完'
+            checked={quickReadSettings.earconEnabled}
+            onChange={() => updateQuickRead({ earconEnabled: !quickReadSettings.earconEnabled })}
+          />
+          <SettingsRow label='云端长文本确认阈值'>
+            <SettingsSelect
+              value={String(quickReadSettings.cloudConfirmThreshold)}
+              onChange={(event) =>
+                updateQuickRead({ cloudConfirmThreshold: Number(event.target.value) })
+              }
+              ariaLabel='云端长文本确认阈值'
+              options={[
+                { value: '1000', label: '1,000 字' },
+                { value: '2000', label: '2,000 字（推荐）' },
+                { value: '4000', label: '4,000 字' },
+                { value: '8000', label: '8,000 字' },
+              ]}
+            />
+          </SettingsRow>
+          <SettingsRow
+            label={
+              axTrusted === true
+                ? '辅助功能权限：已开启'
+                : axTrusted === false
+                  ? '辅助功能权限：未开启'
+                  : '辅助功能权限'
+            }
+          >
+            <button
+              type='button'
+              className='btn btn-xs btn-outline'
+              onClick={() => {
+                void import('@tauri-apps/api/core').then(({ invoke }) =>
+                  invoke('quick_read_open_ax_settings').catch(() => {}),
+                );
+              }}
+            >
+              前往系统设置
+            </button>
+          </SettingsRow>
+          {hotkeyStatus.length > 0 && (
+            <SettingsRow label='全局快捷键状态'>
+              <span className='text-right text-xs text-base-content/70'>
+                {hotkeyStatus
+                  .map((h) => `${h.shortcut}${h.registered ? '' : '(冲突)'}`)
+                  .join(' · ')}
+              </span>
+            </SettingsRow>
+          )}
+        </BoxedList>
+      )}
 
       <BoxedList title={_('Audio Cache')} data-setting-id='settings.tts.audioCache'>
         <SettingsSwitchRow

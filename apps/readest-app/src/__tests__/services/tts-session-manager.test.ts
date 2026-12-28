@@ -30,6 +30,7 @@ vi.mock('@/store/settingsStore', () => ({
 vi.mock('@/services/environment', () => ({
   default: { env: 'test' },
   getAPIBaseUrl: () => 'https://example.invalid',
+  isTauriAppPlatform: () => false,
 }));
 vi.mock('@/utils/bridge', () => ({
   invokeUseBackgroundAudio: vi.fn().mockResolvedValue(undefined),

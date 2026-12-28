@@ -41,6 +41,7 @@ import { CommandPaletteProvider, CommandPalette } from '@/components/command-pal
 import AtmosphereOverlay from '@/components/AtmosphereOverlay';
 import AppLockScreen from '@/components/AppLockScreen';
 import CarMediaLibraryBridge from '@/components/CarMediaLibraryBridge';
+import QuickReadBridge from '@/components/QuickReadBridge';
 import AppLockDialog from '@/components/settings/AppLockDialog';
 import PassphrasePrompt from '@/components/PassphrasePrompt';
 import TelemetryConsentDialog from '@/components/TelemetryConsentDialog';
@@ -287,6 +288,7 @@ const Providers = ({ children }: { children: React.ReactNode }) => {
                   <PassphrasePrompt />
                   <WindowResizeHandles />
                 </div>
+                <QuickReadBridge />
                 <AppLockDialog />
                 <TelemetryConsentDialog
                   open={showTelemetryConsent}

@@ -64,6 +64,7 @@ mod mobi_parser;
 mod nightly_update;
 mod parser_common;
 mod pdf_parser;
+mod playback_arbiter;
 mod range_file;
 mod sentry_config;
 #[cfg(desktop)]
@@ -740,6 +741,32 @@ pub fn run() {
             #[cfg(desktop)]
             is_updater_disabled,
             allow_paths_in_scopes,
+            playback_arbiter::claim_playback_owner,
+            playback_arbiter::release_playback_owner,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_ready,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_sync_state,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_sync_settings,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_sync_voices,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_trigger,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_extract_next_reply,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_get_ax_status,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_prompt_ax_permission,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_open_ax_settings,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_play_earcon,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_get_hotkey_status,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_open_main_window,
             cover_thumbnail::optimize_cover_thumbnails,
             #[cfg(target_os = "windows")]
             windows::get_explorer_thumbnails_enabled,
@@ -934,6 +961,9 @@ pub fn run() {
                 app.manage(discord_client);
             }
             app.manage(localsend::LocalSendState::default());
+            app.manage(playback_arbiter::PlaybackArbiter::default());
+            #[cfg(target_os = "macos")]
+            app.manage(macos::quick_read::QuickReadBridgeState::default());
 
             #[cfg(windows)]
             let start_in_tray = windows::tray::init(app.handle());
@@ -1235,6 +1265,8 @@ pub fn run() {
 
             #[cfg(target_os = "macos")]
             macos::menu::setup_macos_menu(app.handle())?;
+            #[cfg(target_os = "macos")]
+            macos::quick_read::init_if_voice_local(app.handle(), voice_app_local);
 
             #[cfg(desktop)]
             MAIN_WINDOW_READY.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1281,27 +1313,29 @@ pub fn run() {
                             });
                         }
                     }
-                    // When the user reopens the app from the dock after closing all
-                    // windows, re-show the main window instead of leaving the dock
-                    // icon inert.
-                    tauri::RunEvent::Reopen {
-                        has_visible_windows: false,
-                        ..
-                    } => {
+                    // When the user reopens the app from the dock after hiding the
+                    // main window, inspect `main` visibility directly instead of
+                    // `has_visible_windows: false` (a persistent floating Quick-Read
+                    // NSPanel keeps `has_visible_windows` true even when `main` is hidden).
+                    tauri::RunEvent::Reopen { .. } => {
                         if let Some(window) = app_handle.get_webview_window("main") {
-                            // Undo a pending Tahoe defensive hide (zeroed frame) before
-                            // showing so the window reappears at its real position and
-                            // size. No-op when the window was hidden plainly.
-                            macos::window::restore_main_window_frame(&window);
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                            let _ = window.unminimize();
+                            let is_visible = window.is_visible().unwrap_or(false);
+                            if should_restore_main_window_on_reopen(is_visible) {
+                                // Undo a pending Tahoe defensive hide (zeroed frame) before
+                                // showing so the window reappears at its real position and
+                                // size. No-op when the window was hidden plainly.
+                                macos::window::restore_main_window_frame(&window);
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                                let _ = window.unminimize();
+                            }
                         }
                     }
                     // A programmatic exit emits ExitRequested before the window-state
                     // plugin performs its final save. Restore any zeroed frame while
                     // the window is still hidden so live geometry remains valid.
                     tauri::RunEvent::ExitRequested { .. } => {
+                        macos::quick_read::shutdown();
                         if let Some(window) = app_handle.get_webview_window("main") {
                             macos::window::restore_main_window_frame(&window);
                         }
@@ -1312,12 +1346,23 @@ pub fn run() {
         );
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn should_restore_main_window_on_reopen(main_window_visible: bool) -> bool {
+    !main_window_visible
+}
+
 #[cfg(all(test, desktop))]
 mod tests {
     use super::{
-        compute_updater_disabled, default_window_size, updater_disabled_by_build_or_config,
-        DEFAULT_WINDOW_SIZE, VOICE_LOCAL_BUNDLE_ID,
+        compute_updater_disabled, default_window_size, should_restore_main_window_on_reopen,
+        updater_disabled_by_build_or_config, DEFAULT_WINDOW_SIZE, VOICE_LOCAL_BUNDLE_ID,
     };
+
+    #[test]
+    fn dock_reopen_restores_hidden_main_window_even_with_floating_panel() {
+        assert!(should_restore_main_window_on_reopen(false));
+        assert!(!should_restore_main_window_on_reopen(true));
+    }
 
     #[test]
     fn monitor_with_room_keeps_the_shipped_default() {

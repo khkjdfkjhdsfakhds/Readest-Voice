@@ -1,0 +1,1642 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+// MARK: - Pure Testable AX Snapshot Model
+// Decouples extraction, filtering, reply-boundary slicing, and UTF-16 offset
+// math from live AXUIElement IPC so all tricky cases are unit-tested cleanly.
+
+public struct AXNodeSnapshot {
+    public var id: String
+    public var role: String
+    public var subrole: String
+    public var title: String
+    public var description: String
+    public var value: String
+    public var domClasses: [String]
+    public var frame: CGRect
+    public var isEditable: Bool
+    public var isSecure: Bool
+    public var isSelectedTextContainer: Bool
+    public var children: [AXNodeSnapshot]
+
+    public init(
+        id: String = UUID().uuidString,
+        role: String,
+        subrole: String = "",
+        title: String = "",
+        description: String = "",
+        value: String = "",
+        domClasses: [String] = [],
+        frame: CGRect = .zero,
+        isEditable: Bool = false,
+        isSecure: Bool = false,
+        isSelectedTextContainer: Bool = false,
+        children: [AXNodeSnapshot] = []
+    ) {
+        self.id = id
+        self.role = role
+        self.subrole = subrole
+        self.title = title
+        self.description = description
+        self.value = value
+        self.domClasses = domClasses
+        self.frame = frame
+        self.isEditable = isEditable
+        self.isSecure = isSecure
+        self.isSelectedTextContainer = isSelectedTextContainer
+        self.children = children
+    }
+}
+
+public struct AXCollectedTurn {
+    public var key: String
+    public var role: String // "assistant" | "user" | "unknown"
+    public var blocks: [ExtractedBlock]
+    public var fullText: String
+    public var partialWarning: Bool
+}
+
+public struct AXExtractionOutput {
+    public var blocks: [ExtractedBlock]
+    public var slicedText: String
+    public var hasNextReply: Bool
+    public var nextReplyKey: String?
+    public var partialWarning: Bool
+    public var confidence: String // "high" | "medium" | "low" | "selection_only"
+    public var candidates: [QuickReadCandidate]?
+}
+
+// MARK: - Shared Pure Rules (tested directly via Swift unit tests)
+
+public enum AXExtractionRules {
+    public static let knownElectronBundles: Set<String> = [
+        "com.google.antigravity",
+        "com.deepseek.dsh",
+        "com.openai.codex",
+        "com.anthropic.claudefordesktop",
+    ]
+
+    public static let terminalBundles: Set<String> = [
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "dev.warp.Warp-Stable",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+    ]
+
+    /// True ONLY for explicit screen-reader-only hidden classes or true zero-size containers.
+    /// IMPORTANT: Chromium clips off-screen scrolled-above real prose to `height == 1`,
+    /// so we NEVER reject nodes solely because `frame.height <= 1`!
+    public static func isHiddenNode(_ node: AXNodeSnapshot) -> Bool {
+        let lowerClasses = Set(node.domClasses.map { $0.lowercased() })
+        if lowerClasses.contains("sr-only") || lowerClasses.contains("visually-hidden") {
+            return true
+        }
+        if node.domClasses.contains(where: { $0.contains("sr-only") }) {
+            return true
+        }
+        // Only treat truly 0x0 leaf text nodes as hidden when they carry zero layout dimensions
+        if node.role == "AXStaticText" && node.frame != .zero && node.frame.width == 0 && node.frame.height == 0 {
+            return true
+        }
+        return false
+    }
+
+    public static func isExcludedRole(_ node: AXNodeSnapshot) -> Bool {
+        if node.isSecure { return true }
+        switch node.role {
+        case "AXButton", "AXPopUpButton", "AXMenuButton", "AXCheckBox", "AXRadioButton",
+             "AXSlider", "AXSplitter", "AXScrollBar", "AXToolbar", "AXTabGroup",
+             "AXListMarker", "AXImage", "AXTextField", "AXComboBox", "AXSearchField",
+             "AXMenu", "AXMenuBar", "AXMenuItem":
+            return true
+        case "AXTextArea":
+            return node.isEditable
+        default:
+            break
+        }
+        switch node.subrole {
+        case "AXLandmarkNavigation", "AXLandmarkBanner", "AXLandmarkContentInfo",
+             "AXLandmarkComplementary", "AXLandmarkSearch", "AXToggleButton":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Detects message action toolbars (copy / thumbs-up / regenerate / timestamp) inside `AXFieldset`
+    /// without blindly throwing away arbitrary fieldsets that contain prose.
+    public static func isActionToolbarFieldset(_ node: AXNodeSnapshot) -> Bool {
+        guard node.subrole == "AXFieldset" || node.domClasses.contains("toast-viewport") else {
+            return false
+        }
+        if node.domClasses.contains("toast-viewport") { return true }
+        var controlCount = 0
+        var proseCharCount = 0
+        for child in node.children {
+            if ["AXButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXMenuButton"].contains(child.role) {
+                controlCount += 1
+            } else if child.role == "AXStaticText" {
+                proseCharCount += child.value.trimmingCharacters(in: .whitespacesAndNewlines).count
+            }
+        }
+        // Toolbar has >= 2 buttons/toggles and only short label/timestamp text (<= 40 chars).
+        return controlCount >= 2 && proseCharCount <= 40
+    }
+
+    public static func isUserBubble(_ node: AXNodeSnapshot, bundleId: String) -> Bool {
+        if bundleId == "com.google.antigravity" {
+            return node.domClasses.contains(where: { $0.contains("agy-user-bubble") })
+        }
+        if bundleId == "com.openai.codex" {
+            return node.domClasses.contains(where: { $0.contains("bg-user-message") || $0.contains("text-user-message") })
+        }
+        let lowerClasses = node.domClasses.joined(separator: " ").lowercased()
+        return lowerClasses.contains("user-bubble")
+            || lowerClasses.contains("user-message")
+            || lowerClasses.contains("bg-user-message")
+            || node.description.lowercased().contains("user message")
+            || node.title.lowercased().contains("you said")
+    }
+
+    public static func isFooterOrComposer(_ node: AXNodeSnapshot) -> Bool {
+        let lower = node.domClasses.joined(separator: " ").lowercased()
+        if lower.contains("footer-") || lower.contains("shiftwithtranscript") || lower.contains("toast-viewport") {
+            return true
+        }
+        if node.domClasses.contains(where: { $0 == "sticky" || $0 == "h-0" }) && node.children.count <= 1 {
+            return true
+        }
+        return false
+    }
+
+    /// Skips standalone short timestamps (`2h ago`, `5m ago`, `刚刚`, `23:27`, `昨天 23:27`)
+    /// or muted timestamp groups without touching normal prose sentences.
+    public static func isStandaloneMetadataTimestamp(_ node: AXNodeSnapshot) -> Bool {
+        let lowerClasses = node.domClasses.joined(separator: " ").lowercased()
+        let text = collectRawTextForCheck(node).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty && text.count <= 20 else { return false }
+        if lowerClasses.contains("text-tertiary") || lowerClasses.contains("text-muted") {
+            return true
+        }
+        let patterns = [
+            #"^\d{1,2}:\d{2}$"#,
+            #"^\d+\s*(?:s|m|h|d|w|sec|min|hr|day|wk)s?\s*ago$"#,
+            #"^\d+\s*(?:秒|分钟|小时|天|周)前$"#,
+            #"^(?:刚刚|刚才|今天|昨天|前天)(?:\s*\d{1,2}:\d{2})?$"#,
+            #"^(?:just now|yesterday|today)(?:\s*\d{1,2}:\d{2})?$"#,
+        ]
+        for p in patterns {
+            if text.range(of: p, options: [.regularExpression, .caseInsensitive]) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func collectRawTextForCheck(_ node: AXNodeSnapshot) -> String {
+        if node.children.isEmpty { return node.value }
+        return node.children.map { collectRawTextForCheck($0) }.joined()
+    }
+
+    /// Classifies an `sr-only` heading as a turn role marker ("user" | "assistant" | nil).
+    public static func classifySrOnlyTurnHeading(_ node: AXNodeSnapshot) -> String? {
+        let text = (node.children.map(\.value).joined() + " " + node.title)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !text.isEmpty else { return nil }
+        // Ignore transcript container landmarks like "对话日志"
+        if text.contains("对话日志") || text.contains("transcript") || text.contains("conversation log") {
+            return nil
+        }
+        if text.contains("您说") || text.contains("你说") || text.contains("用户")
+            || text.contains("you said") || text.contains("user message") || text == "user" {
+            return "user"
+        }
+        if text.contains("智能体说") || text.contains("助手") || text.contains("回复")
+            || text.contains("assistant") || text.contains("model") || text.contains("codex")
+            || text.contains("chatgpt") || text.contains("agent said") {
+            return "assistant"
+        }
+        return nil
+    }
+
+    /// Detects short inline code vs multi-line/long code block.
+    public static func isCodeGroup(_ node: AXNodeSnapshot) -> Bool {
+        node.subrole == "AXCodeStyleGroup"
+            || node.domClasses.contains(where: { $0 == "hljs" || $0.hasPrefix("language-") || $0 == "code-block" })
+    }
+
+    public static func isMultiLineCodeBlock(_ node: AXNodeSnapshot, text: String) -> Bool {
+        if node.domClasses.contains(where: { $0.hasPrefix("language-") || $0 == "hljs" || $0 == "code-block" || $0 == "monaco-editor" }) {
+            return true
+        }
+        let lineCount = text.split(separator: "\n", omittingEmptySubsequences: false).count
+        if lineCount >= 3 { return true }
+        if text.count > 80 && (text.contains("{") || text.contains(";") || text.contains("=>") || text.contains("def ")) {
+            return true
+        }
+        // Short single-line inline code like `pnpm install` stays inline!
+        if node.subrole == "AXCodeStyleGroup" && lineCount <= 1 && text.count <= 48 {
+            return false
+        }
+        return lineCount >= 2 && text.count > 48
+    }
+
+    /// Collects leaf-only text from a node WITHOUT double-reading parent + child values.
+    public static func collectInlineText(_ node: AXNodeSnapshot) -> String {
+        if isHiddenNode(node) || isExcludedRole(node) || isActionToolbarFieldset(node) || isFooterOrComposer(node) {
+            return ""
+        }
+        if node.children.isEmpty {
+            if !node.value.isEmpty { return node.value }
+            if node.role == "AXLink" {
+                return node.title.isEmpty ? node.description : node.title
+            }
+            return ""
+        }
+        var out = ""
+        for child in node.children {
+            let chunk = collectInlineText(child)
+            if !chunk.isEmpty {
+                out += chunk
+            }
+        }
+        if out.isEmpty && node.role == "AXLink" {
+            return node.title.isEmpty ? node.description : node.title
+        }
+        return out
+    }
+
+    /// Flattens a container node into typed blocks using leaf-only text collection.
+    public static func collectBlocks(from root: AXNodeSnapshot, into blocks: inout [ExtractedBlock], utf16Cursor: inout Int) {
+        if isHiddenNode(root) || isExcludedRole(root) || isActionToolbarFieldset(root) || isFooterOrComposer(root) {
+            return
+        }
+        if (root.role == "AXStaticText" || root.role == "AXGroup") && isStandaloneMetadataTimestamp(root) {
+            return
+        }
+        if root.role == "AXHeading" {
+            let txt = collectInlineText(root).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !txt.isEmpty {
+                appendBlock(kind: .heading, text: txt, isCodeBlock: false, into: &blocks, utf16Cursor: &utf16Cursor)
+            }
+            return
+        }
+        if isCodeGroup(root) {
+            let txt = collectInlineText(root).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !txt.isEmpty {
+                let isBlock = isMultiLineCodeBlock(root, text: txt)
+                appendBlock(
+                    kind: isBlock ? .codeBlock : .inlineCode,
+                    text: txt,
+                    isCodeBlock: isBlock,
+                    into: &blocks,
+                    utf16Cursor: &utf16Cursor
+                )
+            }
+            return
+        }
+        if root.role == "AXGroup" && root.subrole == "AXCodeBlock" {
+            let txt = collectInlineText(root).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !txt.isEmpty {
+                appendBlock(kind: .codeBlock, text: txt, isCodeBlock: true, into: &blocks, utf16Cursor: &utf16Cursor)
+            }
+            return
+        }
+        if root.role == "AXList" {
+            for item in root.children {
+                let txt = collectListItemText(item).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !txt.isEmpty {
+                    appendBlock(kind: .listItem, text: txt, isCodeBlock: false, into: &blocks, utf16Cursor: &utf16Cursor)
+                }
+            }
+            return
+        }
+        if root.role == "AXGroup" && !root.children.isEmpty {
+            let allInline = root.children.allSatisfy { ch in
+                ch.role == "AXStaticText" || ch.role == "AXLink" || ch.role == "AXListMarker"
+                    || ch.subrole == "AXStrongStyleGroup" || ch.subrole == "AXEmphasisStyleGroup"
+                    || ch.subrole == "AXCodeStyleGroup"
+            }
+            if allInline {
+                let txt = collectInlineText(root).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !txt.isEmpty {
+                    let isBlock = txt.split(separator: "\n", omittingEmptySubsequences: false).count >= 4
+                        && (txt.contains("{") || txt.contains("func ") || txt.contains("const ") || txt.contains("def "))
+                    appendBlock(
+                        kind: isBlock ? .codeBlock : .paragraph,
+                        text: txt,
+                        isCodeBlock: isBlock,
+                        into: &blocks,
+                        utf16Cursor: &utf16Cursor
+                    )
+                }
+                return
+            }
+        }
+        if root.role == "AXStaticText" && root.children.isEmpty {
+            let txt = root.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !txt.isEmpty {
+                let isBlock = txt.split(separator: "\n", omittingEmptySubsequences: false).count >= 3
+                    && (txt.contains("{") || txt.contains(";") || txt.contains("import "))
+                appendBlock(
+                    kind: isBlock ? .codeBlock : .paragraph,
+                    text: txt,
+                    isCodeBlock: isBlock,
+                    into: &blocks,
+                    utf16Cursor: &utf16Cursor
+                )
+            }
+            return
+        }
+        for child in root.children {
+            collectBlocks(from: child, into: &blocks, utf16Cursor: &utf16Cursor)
+        }
+    }
+
+    private static func collectListItemText(_ item: AXNodeSnapshot) -> String {
+        if isHiddenNode(item) || isExcludedRole(item) || isActionToolbarFieldset(item) {
+            return ""
+        }
+        if item.children.isEmpty {
+            return item.value
+        }
+        return item.children.map { child -> String in
+            if child.role == "AXList" {
+                let nested = child.children.map { collectListItemText($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                return nested.isEmpty ? "" : "\n" + nested.joined(separator: "\n")
+            }
+            return collectInlineText(child)
+        }.joined()
+    }
+
+    private static func appendBlock(
+        kind: QuickReadBlockKind,
+        text: String,
+        isCodeBlock: Bool,
+        into blocks: inout [ExtractedBlock],
+        utf16Cursor: inout Int
+    ) {
+        let len = (text as NSString).length
+        guard len > 0 else { return }
+        let start = utf16Cursor
+        let end = start + len
+        blocks.append(ExtractedBlock(kind: kind, text: text, isCodeBlock: isCodeBlock, startUtf16: start, endUtf16: end))
+        utf16Cursor = end + 1 // virtual newline separator
+    }
+
+    /// Slices a turn's blocks strictly from the anchor position forward (BEFORE cleaning!).
+    /// Handles UTF-16 ranges accurately for CJK and emoji, and supports duplicate-phrase
+    /// disambiguation via `precedingContext`, `followingContext`, or `preferredBlockIndex`.
+    public static func sliceFromAnchor(
+        blocks: [ExtractedBlock],
+        selectedText: String,
+        precedingContext: String? = nil,
+        followingContext: String? = nil,
+        preferredBlockIndex: Int? = nil
+    ) -> (sliced: [ExtractedBlock], ambiguousCandidates: [QuickReadCandidate]?) {
+        let needle = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else {
+            return (blocks, nil)
+        }
+
+        // Build full raw text using exact UTF-16 offsets from ExtractedBlock
+        let joined = blocks.map(\.text).joined(separator: "\n")
+        let nsJoined = joined as NSString
+        let nsNeedle = needle as NSString
+
+        var matches: [(range: NSRange, blockIdx: Int, localOffsetUtf16: Int)] = []
+        var searchRange = NSRange(location: 0, length: nsJoined.length)
+        while searchRange.location < nsJoined.length {
+            let found = nsJoined.range(of: needle, options: [], range: searchRange)
+            if found.location == NSNotFound { break }
+            let blockIdx = blocks.firstIndex(where: { found.location >= $0.startUtf16 && found.location < $0.endUtf16 })
+                ?? blocks.firstIndex(where: { found.location <= $0.endUtf16 })
+                ?? 0
+            let localOffset = max(0, found.location - blocks[blockIdx].startUtf16)
+            matches.append((found, blockIdx, localOffset))
+            let nextLoc = found.location + max(1, nsNeedle.length == 0 ? 1 : 1)
+            searchRange = NSRange(location: nextLoc, length: max(0, nsJoined.length - nextLoc))
+        }
+
+        guard !matches.isEmpty else {
+            // Try whitespace-normalized fallback match inside individual blocks
+            if let fallback = findNormalizedMatch(blocks: blocks, needle: needle) {
+                return (sliceBlocks(blocks, fromBlock: fallback.blockIdx, localUtf16Offset: fallback.offsetUtf16), nil)
+            }
+            return ([], nil)
+        }
+
+        let chosen: (range: NSRange, blockIdx: Int, localOffsetUtf16: Int)
+        if matches.count == 1 {
+            chosen = matches[0]
+        } else {
+            // Score matches using surrounding context and preferred block index
+            let scored = matches.map { m -> (score: Int, match: (range: NSRange, blockIdx: Int, localOffsetUtf16: Int)) in
+                var score = 0
+                if let pbi = preferredBlockIndex, m.blockIdx == pbi {
+                    score += 100
+                }
+                if let pre = precedingContext?.trimmingCharacters(in: .whitespacesAndNewlines), !pre.isEmpty {
+                    let preLen = min(m.range.location, (pre as NSString).length + 24)
+                    let beforeRange = NSRange(location: m.range.location - preLen, length: preLen)
+                    let beforeText = nsJoined.substring(with: beforeRange)
+                    let tail = String(pre.suffix(min(16, pre.count)))
+                    if beforeText.hasSuffix(pre) { score += 50 }
+                    else if !tail.isEmpty && beforeText.contains(tail) { score += 25 }
+                }
+                if let post = followingContext?.trimmingCharacters(in: .whitespacesAndNewlines), !post.isEmpty {
+                    let startAfter = m.range.location + m.range.length
+                    let postLen = min(nsJoined.length - startAfter, (post as NSString).length + 24)
+                    if postLen > 0 {
+                        let afterText = nsJoined.substring(with: NSRange(location: startAfter, length: postLen))
+                        let head = String(post.prefix(min(16, post.count)))
+                        if afterText.hasPrefix(post) { score += 50 }
+                        else if !head.isEmpty && afterText.contains(head) { score += 25 }
+                    }
+                }
+                return (score, m)
+            }.sorted { $0.score > $1.score }
+
+            if scored[0].score > scored[1].score && scored[0].score > 0 {
+                chosen = scored[0].match
+            } else {
+                // Truly ambiguous — return candidate previews so caller asks user instead of guessing blindly!
+                let candidates = matches.prefix(5).enumerated().map { idx, m -> QuickReadCandidate in
+                    let previewStart = max(0, m.range.location - 14)
+                    let previewEnd = min(nsJoined.length, m.range.location + m.range.length + 22)
+                    let snippet = nsJoined
+                        .substring(with: NSRange(location: previewStart, length: previewEnd - previewStart))
+                        .replacingOccurrences(of: "\n", with: " ")
+                    return QuickReadCandidate(
+                        id: "cand-\(idx)",
+                        preview: snippet,
+                        blockIndex: m.blockIdx,
+                        charOffsetUtf16: m.localOffsetUtf16
+                    )
+                }
+                return ([], candidates)
+            }
+        }
+
+        return (sliceBlocks(blocks, fromBlock: chosen.blockIdx, localUtf16Offset: chosen.localOffsetUtf16), nil)
+    }
+
+    public static func sliceBlocks(_ blocks: [ExtractedBlock], fromBlock idx: Int, localUtf16Offset: Int) -> [ExtractedBlock] {
+        guard idx >= 0 && idx < blocks.count else { return [] }
+        var result: [ExtractedBlock] = []
+        let first = blocks[idx]
+        let nsFirst = first.text as NSString
+        let safeOffset = min(max(0, localUtf16Offset), nsFirst.length)
+        let tail = nsFirst.substring(from: safeOffset).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            result.append(ExtractedBlock(
+                kind: first.kind,
+                text: tail,
+                isCodeBlock: first.isCodeBlock,
+                startUtf16: first.startUtf16 + safeOffset,
+                endUtf16: first.endUtf16
+            ))
+        }
+        if idx + 1 < blocks.count {
+            result.append(contentsOf: blocks[(idx + 1)...])
+        }
+        return result
+    }
+
+    private static func findNormalizedMatch(blocks: [ExtractedBlock], needle: String) -> (blockIdx: Int, offsetUtf16: Int)? {
+        // Build compact needle (collapse whitespace runs to single space)
+        let compactNeedle = compactWhitespaceWithOffsets(needle).compact
+        guard compactNeedle.count >= 4 else { return nil }
+        for (idx, block) in blocks.enumerated() {
+            let mapped = compactWhitespaceWithOffsets(block.text)
+            let nsCompact = mapped.compact as NSString
+            let found = nsCompact.range(of: compactNeedle)
+            if found.location != NSNotFound && found.location < mapped.origUtf16Indices.count {
+                // Exact original UTF-16 offset — NEVER blindly fall back to 0!
+                return (idx, mapped.origUtf16Indices[found.location])
+            }
+        }
+        return nil
+    }
+
+    /// Collapses whitespace runs while recording the original UTF-16 index of each UTF-16 code unit.
+    private static func compactWhitespaceWithOffsets(_ input: String) -> (compact: String, origUtf16Indices: [Int]) {
+        let ns = input as NSString
+        var out = ""
+        var indices: [Int] = []
+        var prevWasSpace = true
+        var i = 0
+        while i < ns.length {
+            let unit = ns.character(at: i)
+            let isSpace = unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0D || unit == 0xA0
+            if isSpace {
+                if !prevWasSpace {
+                    out.append(" ")
+                    indices.append(i)
+                    prevWasSpace = true
+                }
+            } else {
+                if let scalar = UnicodeScalar(unit) {
+                    out.append(Character(scalar))
+                    indices.append(i)
+                } else if i + 1 < ns.length {
+                    // UTF-16 surrogate pair (e.g., emoji)
+                    let low = ns.character(at: i + 1)
+                    let pair = ns.substring(with: NSRange(location: i, length: 2))
+                    out.append(pair)
+                    indices.append(i)
+                    indices.append(i + 1)
+                    _ = low
+                    i += 1
+                }
+                prevWasSpace = false
+            }
+            i += 1
+        }
+        // Trim trailing space
+        while out.hasSuffix(" ") {
+            out.removeLast()
+            indices.removeLast()
+        }
+        return (out, indices)
+    }
+
+    /// Partitions a chat transcript container into turns using user bubbles & assistant headers.
+    /// Stops each assistant turn before the next user bubble or assistant message header.
+    public static func partitionTranscriptTurns(
+        children: [AXNodeSnapshot],
+        bundleId: String
+    ) -> [AXCollectedTurn] {
+        var turns: [AXCollectedTurn] = []
+        var currentRole = "assistant"
+        var currentNodes: [AXNodeSnapshot] = []
+        var turnIndex = 0
+
+        func flushCurrent() {
+            guard !currentNodes.isEmpty else { return }
+            var blocks: [ExtractedBlock] = []
+            var cursor = 0
+            for node in currentNodes {
+                collectBlocks(from: node, into: &blocks, utf16Cursor: &cursor)
+            }
+            let text = blocks.map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                turns.append(AXCollectedTurn(
+                    key: "turn-\(turnIndex)",
+                    role: currentRole,
+                    blocks: blocks,
+                    fullText: text,
+                    partialWarning: false
+                ))
+                turnIndex += 1
+            }
+            currentNodes.removeAll()
+        }
+
+        for child in children {
+            if isFooterOrComposer(child) {
+                continue
+            }
+            if isHiddenNode(child) {
+                // Detect explicit sr-only turn boundary headings ("您说"/"智能体说", "You said"/"Assistant")
+                if let role = classifySrOnlyTurnHeading(child) {
+                    flushCurrent()
+                    currentRole = role
+                }
+                continue
+            }
+            if isStandaloneMetadataTimestamp(child) {
+                continue
+            }
+            if isUserBubble(child, bundleId: bundleId) {
+                flushCurrent()
+                currentRole = "user"
+                currentNodes.append(child)
+                flushCurrent()
+                currentRole = "assistant"
+                continue
+            }
+            if isActionToolbarFieldset(child) {
+                // Action toolbar marks the end of a message in Antigravity!
+                if !currentNodes.isEmpty {
+                    flushCurrent()
+                    currentRole = "assistant"
+                }
+                continue
+            }
+            // Tool-status button like "已工作 30s" marks a new assistant turn segment when preceded by prose
+            if child.role == "AXGroup" && child.children.count <= 3 {
+                let hasWorkBtn = child.children.contains { ch in
+                    ch.role == "AXButton" && (ch.title.contains("已工作") || ch.title.lowercased().contains("worked for") || ch.title.lowercased().contains("thought for"))
+                }
+                if hasWorkBtn && !currentNodes.isEmpty {
+                    flushCurrent()
+                    currentRole = "assistant"
+                    // Include only non-button static text inside this group, if any
+                    currentNodes.append(child)
+                    continue
+                }
+            }
+            if isExcludedRole(child) {
+                continue
+            }
+            currentNodes.append(child)
+        }
+        flushCurrent()
+        return turns
+    }
+
+    /// Descends through single-child AND spacer/empty/footer sibling wrappers to locate
+    /// the actual message list node containing turn headings, bubbles, and prose blocks.
+    public static func findMessageListContainer(in container: AXNodeSnapshot, bundleId: String) -> AXNodeSnapshot {
+        var cur = container
+        for _ in 0..<10 {
+            let meaningful = cur.children.filter { child in
+                child.subrole != "AXEmptyGroup"
+                    && !isFooterOrComposer(child)
+                    && !child.domClasses.contains("h-0")
+            }
+            if meaningful.isEmpty { break }
+
+            // If this node already holds multiple turn children or explicit turn markers, we arrived!
+            let hasDirectTurnMarker = meaningful.contains { ch in
+                isUserBubble(ch, bundleId: bundleId)
+                    || isActionToolbarFieldset(ch)
+                    || (isHiddenNode(ch) && classifySrOnlyTurnHeading(ch) != nil)
+            }
+            if hasDirectTurnMarker || meaningful.count >= 4 {
+                return cur
+            }
+
+            // Otherwise descend into the dominant non-spacer, non-footer child that holds the most nodes
+            guard let dominant = meaningful.max(by: { countSubtreeNodes($0) < countSubtreeNodes($1) }),
+                  !dominant.children.isEmpty else {
+                break
+            }
+            // Stop if dominant is a single leaf user bubble or prose paragraph
+            if isUserBubble(dominant, bundleId: bundleId) || dominant.role == "AXHeading" {
+                break
+            }
+            cur = dominant
+        }
+        return cur
+    }
+
+    private static func countSubtreeNodes(_ node: AXNodeSnapshot) -> Int {
+        1 + node.children.reduce(0) { $0 + countSubtreeNodes($1) }
+    }
+    /// Slices the exact UTF-16 range inside `text` safely (handling reverse drag ranges).
+    public static func safeSubstringUtf16(_ text: String, location: Int, length: Int) -> String {
+        let ns = text as NSString
+        let total = ns.length
+        guard total > 0 else { return "" }
+        let start = min(max(0, location), total)
+        let end = min(max(start, start + max(0, length)), total)
+        return ns.substring(with: NSRange(location: start, length: end - start))
+    }
+}
+
+// MARK: - Live macOS AX Helper & Snapshotter
+
+public struct SourceSnapshot {
+    public let requestId: String
+    public let pid: pid_t
+    public let bundleId: String
+    public let appName: String
+    public let windowElement: AXUIElement?
+    public let focusedElement: AXUIElement?
+    public let focusedIsEditable: Bool
+    public let focusedIsSecure: Bool
+    public let selectionText: String
+    public let selectionBounds: CGRect?
+    public let mouseLocation: CGPoint
+    public let pasteboardChangeCount: Int
+    public let capturedAt: Date
+}
+
+public final class AXExtractor {
+    private let queue = DispatchQueue(label: "com.readest.voice.quickread.ax", qos: .userInitiated)
+    private var wokenPids = Set<pid_t>()
+    private let wokenLock = NSLock()
+    /// Stores the last transcript turns bound to a random snapshot UUID for `[继续读下一条回复]`.
+    private var lastTranscriptLock = NSLock()
+    private var lastSnapshotId: String = ""
+    private var lastBundleId: String = ""
+    private var lastTurns: [AXCollectedTurn] = []
+
+    public init() {}
+
+    public func clearCachedTurns() {
+        lastTranscriptLock.lock()
+        lastSnapshotId = ""
+        lastBundleId = ""
+        lastTurns.removeAll()
+        lastTranscriptLock.unlock()
+    }
+
+    public static func isAccessibilityTrusted(prompt: Bool = false) -> Bool {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let options = [key: prompt] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
+    }
+
+    public static func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Lightweight main-thread source identity capture BEFORE any panel activates or expands.
+    /// Avoids multi-node AX tree walks on the AppKit main thread so clicking buttons never stalls.
+    public func captureSnapshot(requestId: String, clipboardTracker: ClipboardChangeTracker) -> SourceSnapshot {
+        let mouse = NSEvent.mouseLocation
+        let pbSnap = clipboardTracker.snapshot()
+        let myPid = ProcessInfo.processInfo.processIdentifier
+
+        var targetApp = NSWorkspace.shared.frontmostApplication
+        if targetApp?.processIdentifier == myPid {
+            targetApp = nil
+        }
+
+        let pid = targetApp?.processIdentifier ?? 0
+        let bundleId = targetApp?.bundleIdentifier ?? ""
+        let appName = targetApp?.localizedName ?? ""
+
+        return SourceSnapshot(
+            requestId: requestId,
+            pid: pid,
+            bundleId: bundleId,
+            appName: appName,
+            windowElement: nil,
+            focusedElement: nil,
+            focusedIsEditable: false,
+            focusedIsSecure: false,
+            selectionText: "",
+            selectionBounds: nil,
+            mouseLocation: mouse,
+            pasteboardChangeCount: pbSnap.changeCount,
+            capturedAt: Date()
+        )
+    }
+
+    /// Reads the next assistant reply ONLY if snapshot UUID matches AND role is "assistant".
+    public func readNextReply(requestId: String, nextReplyKey: String) -> QuickReadTriggerPayload {
+        let parts = nextReplyKey.split(separator: "|", maxSplits: 1)
+        guard parts.count == 2 else {
+            return QuickReadTriggerPayload(
+                requestId: requestId,
+                mode: .nextReply,
+                sourceKind: .none,
+                sourceBundleId: "",
+                sourceAppName: "",
+                extractorName: "cached_turns",
+                confidence: "low",
+                errorCode: "next_reply_missing",
+                errorMessage: "未找到下一条回复，请重新选择起点。"
+            )
+        }
+        let expectedSnapshot = String(parts[0])
+        let turnKey = String(parts[1])
+
+        lastTranscriptLock.lock()
+        let snapId = lastSnapshotId
+        let bundleId = lastBundleId
+        let turns = lastTurns
+        lastTranscriptLock.unlock()
+
+        guard !snapId.isEmpty, snapId == expectedSnapshot,
+              let idx = turns.firstIndex(where: { $0.key == turnKey && $0.role == "assistant" }) else {
+            return QuickReadTriggerPayload(
+                requestId: requestId,
+                mode: .nextReply,
+                sourceKind: .none,
+                sourceBundleId: bundleId,
+                sourceAppName: appDisplayName(for: bundleId),
+                extractorName: "cached_turns",
+                confidence: "low",
+                errorCode: "next_reply_missing",
+                errorMessage: "对话已更新或已停止，请重新选择起点。"
+            )
+        }
+
+        let turn = turns[idx]
+        let nextAssistant = turns[(idx + 1)...].first(where: { $0.role == "assistant" })
+        return QuickReadTriggerPayload(
+            requestId: requestId,
+            mode: .nextReply,
+            sourceKind: .mainContent,
+            sourceBundleId: bundleId,
+            sourceAppName: appDisplayName(for: bundleId),
+            extractorName: "cached_turns",
+            text: turn.fullText,
+            blocks: turn.blocks,
+            selectionTruncatedToReplyEnd: true,
+            partialContentWarning: turn.partialWarning,
+            hasNextReply: nextAssistant != nil,
+            nextReplyKey: nextAssistant.map { "\(snapId)|\($0.key)" },
+            confidence: "high"
+        )
+    }
+
+    /// Performs extraction off the main thread with strict timeout & source-stability checks.
+    public func extractAsync(
+        snapshot: SourceSnapshot,
+        mode: QuickReadMode,
+        clipboardTracker: ClipboardChangeTracker,
+        explicitServiceText: String? = nil,
+        verifyFrontmost: Bool = true,
+        completion: @escaping (QuickReadTriggerPayload) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let result = self.performExtraction(
+                snapshot: snapshot,
+                mode: mode,
+                clipboardTracker: clipboardTracker,
+                explicitServiceText: explicitServiceText,
+                verifyFrontmost: verifyFrontmost
+            )
+            completion(result)
+        }
+    }
+
+    private func performExtraction(
+        snapshot: SourceSnapshot,
+        mode: QuickReadMode,
+        clipboardTracker: ClipboardChangeTracker,
+        explicitServiceText: String?,
+        verifyFrontmost: Bool
+    ) -> QuickReadTriggerPayload {
+        // Explicit clipboard request bypasses AX requirement completely, checking changeCount stability!
+        if mode == .clipboard {
+            return makeClipboardPayload(snapshot: snapshot, clipboardTracker: clipboardTracker)
+        }
+
+        let trusted = AXExtractor.isAccessibilityTrusted(prompt: false)
+        if !trusted {
+            return QuickReadTriggerPayload(
+                requestId: snapshot.requestId,
+                mode: mode,
+                sourceKind: .none,
+                sourceBundleId: snapshot.bundleId,
+                sourceAppName: snapshot.appName,
+                extractorName: "permission_guard",
+                confidence: "low",
+                errorCode: "ax_permission_denied",
+                errorMessage: "尚未开启「辅助功能」权限。仍可点击「读剪贴板」直接朗读已复制文字。"
+            )
+        }
+
+        guard snapshot.pid > 0 else {
+            return QuickReadTriggerPayload(
+                requestId: snapshot.requestId,
+                mode: mode,
+                sourceKind: .none,
+                sourceBundleId: snapshot.bundleId,
+                sourceAppName: snapshot.appName,
+                extractorName: "none",
+                confidence: "low",
+                errorCode: "no_source_app",
+                errorMessage: "未检测到外部应用窗口。可以先选一段文字，或复制后点击「读剪贴板」。"
+            )
+        }
+
+        let deadline = Date().addingTimeInterval(2.5)
+        let axApp = AXUIElementCreateApplication(snapshot.pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.8)
+
+        // Inspect focused element on background queue (never blocking AppKit main thread!)
+        let windowEl = snapshot.windowElement ?? axElement(axApp, kAXFocusedWindowAttribute)
+        let focusedEl = snapshot.focusedElement ?? axElement(axApp, kAXFocusedUIElementAttribute)
+        var focusedIsSecure = false
+        var selectionText = (explicitServiceText ?? snapshot.selectionText).trimmingCharacters(in: .whitespacesAndNewlines)
+        var anchorElement = focusedEl
+
+        if let f = focusedEl {
+            AXUIElementSetMessagingTimeout(f, 0.4)
+            if axString(f, kAXSubroleAttribute) == "AXSecureTextField" {
+                focusedIsSecure = true
+            } else if selectionText.isEmpty {
+                selectionText = (readSelectedText(from: f) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        if focusedIsSecure {
+            return QuickReadTriggerPayload(
+                requestId: snapshot.requestId,
+                mode: mode,
+                sourceKind: .none,
+                sourceBundleId: snapshot.bundleId,
+                sourceAppName: snapshot.appName,
+                extractorName: "privacy_guard",
+                confidence: "low",
+                errorCode: "secure_field_blocked",
+                errorMessage: "当前光标位于密码输入框，已出于隐私安全禁止读取。"
+            )
+        }
+
+        // Step 1: Safe Electron AX wake-up if needed
+        if AXExtractionRules.knownElectronBundles.contains(snapshot.bundleId) {
+            ensureElectronAXAwake(axApp: axApp, pid: snapshot.pid, budgetSec: 1.5)
+        }
+
+        // Re-check selection on AXWebArea after waking Electron AX
+        if selectionText.isEmpty, let win = windowEl {
+            if let webArea = findShallowWebArea(win, maxDepth: 10, budget: 200) {
+                let lateSelection = (readSelectedText(from: webArea) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !lateSelection.isEmpty {
+                    selectionText = lateSelection
+                    anchorElement = webArea
+                }
+            }
+        }
+
+        // Mode: Read Selection — NEVER silently fall back to clipboard!
+        if mode == .selection {
+            if !selectionText.isEmpty {
+                let block = ExtractedBlock(kind: .paragraph, text: selectionText, isCodeBlock: false, startUtf16: 0, endUtf16: (selectionText as NSString).length)
+                return QuickReadTriggerPayload(
+                    requestId: snapshot.requestId,
+                    mode: .selection,
+                    sourceKind: .selection,
+                    sourceBundleId: snapshot.bundleId,
+                    sourceAppName: snapshot.appName,
+                    extractorName: "selection_exact",
+                    text: selectionText,
+                    blocks: [block],
+                    confidence: "high"
+                )
+            }
+            return QuickReadTriggerPayload(
+                requestId: snapshot.requestId,
+                mode: .selection,
+                sourceKind: .none,
+                sourceBundleId: snapshot.bundleId,
+                sourceAppName: snapshot.appName,
+                extractorName: "selection_empty",
+                confidence: "low",
+                errorCode: "no_selection",
+                errorMessage: "未获取到选中文字。出于隐私保护不会自动读取剪贴板，如需朗读已复制内容请点「读剪贴板」。"
+            )
+        }
+
+        // Mode: Read From Here (main content area up to end of current AI reply)
+        if AXExtractionRules.terminalBundles.contains(snapshot.bundleId) {
+            if !selectionText.isEmpty {
+                let block = ExtractedBlock(kind: .paragraph, text: selectionText)
+                return QuickReadTriggerPayload(
+                    requestId: snapshot.requestId,
+                    mode: .fromHere,
+                    sourceKind: .selection,
+                    sourceBundleId: snapshot.bundleId,
+                    sourceAppName: snapshot.appName,
+                    extractorName: "terminal_selection_only",
+                    text: selectionText,
+                    blocks: [block],
+                    confidence: "selection_only",
+                    errorMessage: "终端界面已自动改为仅朗读所选文字，避免误念历史命令。"
+                )
+            }
+            return QuickReadTriggerPayload(
+                requestId: snapshot.requestId,
+                mode: .fromHere,
+                sourceKind: .none,
+                sourceBundleId: snapshot.bundleId,
+                sourceAppName: snapshot.appName,
+                extractorName: "terminal_selection_only",
+                confidence: "selection_only",
+                errorCode: "no_selection",
+                errorMessage: "终端内请先选中想听的文字。"
+            )
+        }
+
+        // Abort if user switched away to another app during extraction
+        if verifyFrontmost,
+           let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != snapshot.pid,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            return QuickReadTriggerPayload(
+                requestId: snapshot.requestId,
+                mode: mode,
+                sourceKind: .none,
+                sourceBundleId: snapshot.bundleId,
+                sourceAppName: snapshot.appName,
+                extractorName: "source_changed",
+                confidence: "low",
+                errorCode: "source_changed",
+                errorMessage: "提取期间切换了窗口，已取消本次朗读以防读错内容。"
+            )
+        }
+
+        guard let win = snapshot.windowElement ?? axElement(axApp, kAXFocusedWindowAttribute) else {
+            return fallbackOrError(snapshot: snapshot, selectionText: selectionText, errorCode: "window_unavailable", message: "未获取到窗口内容，请复制该条回复后点击「读剪贴板」。")
+        }
+
+        // Try extracting structured main content by app-specific strategy
+        let (preceding, following) = readSelectionContext(from: anchorElement)
+        let extracted: (output: AXExtractionOutput, extractorName: String)?
+
+        if snapshot.bundleId == "com.google.antigravity" {
+            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "antigravity_ax")
+        } else if snapshot.bundleId == "com.openai.codex" {
+            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "codex_ax")
+        } else if snapshot.bundleId == "com.deepseek.dsh" {
+            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "deepseek_harness_ax")
+        } else {
+            extracted = (extractGenericApp(win: win, anchor: anchorElement, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "generic_ax")
+        }
+
+        guard let res = extracted else {
+            return fallbackOrError(snapshot: snapshot, selectionText: selectionText, errorCode: "extract_failed", message: "未能定位正文区域。")
+        }
+
+        if let candidates = res.output.candidates, !candidates.isEmpty {
+            return QuickReadTriggerPayload(
+                requestId: snapshot.requestId,
+                mode: .fromHere,
+                sourceKind: .none,
+                sourceBundleId: snapshot.bundleId,
+                sourceAppName: snapshot.appName,
+                extractorName: res.extractorName,
+                confidence: "low",
+                errorCode: "ambiguous_anchor",
+                errorMessage: "这段文字在当前回复里出现了多次，请多选几个字后再试。",
+                candidates: candidates
+            )
+        }
+
+        if res.output.blocks.isEmpty {
+            if !selectionText.isEmpty {
+                let block = ExtractedBlock(kind: .paragraph, text: selectionText)
+                return QuickReadTriggerPayload(
+                    requestId: snapshot.requestId,
+                    mode: .fromHere,
+                    sourceKind: .selection,
+                    sourceBundleId: snapshot.bundleId,
+                    sourceAppName: snapshot.appName,
+                    extractorName: res.extractorName + "_fallback_selection",
+                    text: selectionText,
+                    blocks: [block],
+                    confidence: "selection_only",
+                    errorMessage: "未能确认后续正文边界，已只朗读你选中的这段文字。"
+                )
+            }
+            return QuickReadTriggerPayload(
+                requestId: snapshot.requestId,
+                mode: .fromHere,
+                sourceKind: .none,
+                sourceBundleId: snapshot.bundleId,
+                sourceAppName: snapshot.appName,
+                extractorName: res.extractorName,
+                confidence: "low",
+                errorCode: "no_anchor",
+                errorMessage: "请先选中正文中的一句作为起点，或复制该条回复后点「读剪贴板」。"
+            )
+        }
+
+        return QuickReadTriggerPayload(
+            requestId: snapshot.requestId,
+            mode: .fromHere,
+            sourceKind: .mainContent,
+            sourceBundleId: snapshot.bundleId,
+            sourceAppName: snapshot.appName,
+            extractorName: res.extractorName,
+            text: res.output.slicedText,
+            blocks: res.output.blocks,
+            selectionTruncatedToReplyEnd: true,
+            partialContentWarning: res.output.partialWarning,
+            hasNextReply: res.output.hasNextReply,
+            nextReplyKey: res.output.nextReplyKey,
+            confidence: res.output.confidence
+        )
+    }
+
+    private func fallbackOrError(snapshot: SourceSnapshot, selectionText: String, errorCode: String, message: String) -> QuickReadTriggerPayload {
+        if !selectionText.isEmpty {
+            return QuickReadTriggerPayload(
+                requestId: snapshot.requestId,
+                mode: .fromHere,
+                sourceKind: .selection,
+                sourceBundleId: snapshot.bundleId,
+                sourceAppName: snapshot.appName,
+                extractorName: "fallback_selection",
+                text: selectionText,
+                blocks: [ExtractedBlock(kind: .paragraph, text: selectionText)],
+                confidence: "selection_only"
+            )
+        }
+        return QuickReadTriggerPayload(
+            requestId: snapshot.requestId,
+            mode: .fromHere,
+            sourceKind: .none,
+            sourceBundleId: snapshot.bundleId,
+            sourceAppName: snapshot.appName,
+            extractorName: "none",
+            confidence: "low",
+            errorCode: errorCode,
+            errorMessage: message
+        )
+    }
+
+    private func makeClipboardPayload(snapshot: SourceSnapshot, clipboardTracker: ClipboardChangeTracker) -> QuickReadTriggerPayload {
+        let currentSnap = clipboardTracker.snapshot()
+        if currentSnap.changeCount != snapshot.pasteboardChangeCount {
+            return QuickReadTriggerPayload(
+                requestId: snapshot.requestId,
+                mode: .clipboard,
+                sourceKind: .none,
+                sourceBundleId: snapshot.bundleId,
+                sourceAppName: snapshot.appName,
+                extractorName: "clipboard_changed",
+                confidence: "low",
+                errorCode: "clipboard_changed",
+                errorMessage: "剪贴板内容刚刚变化，请重新点击「读剪贴板」。"
+            )
+        }
+        let clip = clipboardTracker.readTextExplicitly()
+        guard let text = clip.text, !text.isEmpty else {
+            return QuickReadTriggerPayload(
+                requestId: snapshot.requestId,
+                mode: .clipboard,
+                sourceKind: .none,
+                sourceBundleId: snapshot.bundleId,
+                sourceAppName: snapshot.appName,
+                extractorName: "clipboard",
+                clipboardAgeSec: clip.ageSec,
+                confidence: "low",
+                errorCode: "clipboard_empty",
+                errorMessage: "剪贴板里没有可朗读的文字。"
+            )
+        }
+        return QuickReadTriggerPayload(
+            requestId: snapshot.requestId,
+            mode: .clipboard,
+            sourceKind: .clipboard,
+            sourceBundleId: snapshot.bundleId,
+            sourceAppName: "剪贴板",
+            extractorName: "clipboard",
+            text: text,
+            blocks: [ExtractedBlock(kind: .paragraph, text: text)],
+            clipboardAgeSec: clip.ageSec,
+            confidence: "high"
+        )
+    }
+
+    // MARK: - Electron AX Wake-Up
+
+    private func ensureElectronAXAwake(axApp: AXUIElement, pid: pid_t, budgetSec: TimeInterval) {
+        wokenLock.lock()
+        let alreadyWoken = wokenPids.contains(pid)
+        wokenLock.unlock()
+        if alreadyWoken { return }
+
+        if let win = axElement(axApp, kAXFocusedWindowAttribute),
+           let web = findShallowWebArea(win, maxDepth: 10, budget: 100),
+           let ch = axChildren(web), !ch.isEmpty {
+            wokenLock.lock()
+            wokenPids.insert(pid)
+            wokenLock.unlock()
+            return
+        }
+
+        _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let intervals: [useconds_t] = [50_000, 100_000, 150_000, 200_000, 300_000, 400_000]
+        let end = Date().addingTimeInterval(budgetSec)
+        for us in intervals {
+            if Date() >= end { break }
+            usleep(us)
+            if let win = axElement(axApp, kAXFocusedWindowAttribute),
+               let web = findShallowWebArea(win, maxDepth: 10, budget: 150),
+               let ch = axChildren(web), !ch.isEmpty {
+                wokenLock.lock()
+                wokenPids.insert(pid)
+                wokenLock.unlock()
+                return
+            }
+        }
+    }
+
+    // MARK: - Chat App Extraction (Antigravity / Codex / DeepSeek Harness)
+
+    private func extractChatApp(
+        win: AXUIElement,
+        bundleId: String,
+        selectionText: String,
+        preceding: String?,
+        following: String?,
+        deadline: Date
+    ) -> AXExtractionOutput {
+        // Locate main transcript container structurally (weighted by landmarks, overflow-y-auto, thread container)
+        // Use generous maxDepth (64) because Electron/Chromium chat transcripts nest inline code/bold
+        // `AXStaticText` leaves at depths 35–42 beneath the root window!
+        var budget = 6000
+        var didTruncate = false
+        let rootNode = snapshotTree(win, depth: 0, maxDepth: 64, budget: &budget, deadline: deadline, didTruncate: &didTruncate)
+        let container = findMainTranscriptContainer(in: rootNode, bundleId: bundleId, selectionText: selectionText)
+
+        guard let mainContainer = container else {
+            return AXExtractionOutput(
+                blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil,
+                partialWarning: didTruncate || budget <= 0, confidence: "low", candidates: nil
+            )
+        }
+
+        let transcriptContainer = AXExtractionRules.findMessageListContainer(in: mainContainer, bundleId: bundleId)
+        let transcriptChildren = transcriptContainer.children.filter {
+            $0.subrole != "AXEmptyGroup" && !AXExtractionRules.isFooterOrComposer($0)
+        }
+        let turns = AXExtractionRules.partitionTranscriptTurns(children: transcriptChildren, bundleId: bundleId)
+
+        guard !turns.isEmpty else {
+            return AXExtractionOutput(blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil, partialWarning: didTruncate || budget <= 0, confidence: "low", candidates: nil)
+        }
+
+        let needle = selectionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var targetTurnIdx: Int?
+        var slicedBlocks: [ExtractedBlock] = []
+        var ambiguous: [QuickReadCandidate]?
+
+        if !needle.isEmpty {
+            // Search ALL assistant turns (never accidentally pick user prompts or silently pick latest duplicate!)
+            var assistantMatches: [(turnIdx: Int, sliced: [ExtractedBlock])] = []
+            for idx in turns.indices where turns[idx].role == "assistant" {
+                let res = AXExtractionRules.sliceFromAnchor(
+                    blocks: turns[idx].blocks,
+                    selectedText: needle,
+                    precedingContext: preceding,
+                    followingContext: following
+                )
+                if let cands = res.ambiguousCandidates, !cands.isEmpty {
+                    ambiguous = cands
+                    break
+                }
+                if !res.sliced.isEmpty {
+                    assistantMatches.append((idx, res.sliced))
+                }
+            }
+            if ambiguous != nil {
+                return AXExtractionOutput(blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil, partialWarning: didTruncate || budget <= 0, confidence: "low", candidates: ambiguous)
+            }
+            if assistantMatches.count == 1 {
+                targetTurnIdx = assistantMatches[0].turnIdx
+                slicedBlocks = assistantMatches[0].sliced
+            } else if assistantMatches.count > 1 {
+                // Multiple assistant replies contain this exact selection — surface candidates instead of guessing!
+                let cands = assistantMatches.prefix(5).enumerated().map { i, m -> QuickReadCandidate in
+                    let preview = String(turns[m.turnIdx].fullText.prefix(48)).replacingOccurrences(of: "\n", with: " ")
+                    return QuickReadCandidate(id: "turn-cand-\(i)", preview: preview, blockIndex: 0, charOffsetUtf16: 0)
+                }
+                return AXExtractionOutput(blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil, partialWarning: didTruncate || budget <= 0, confidence: "low", candidates: cands)
+            }
+        } else {
+            // No selection: read latest assistant reply in full
+            if let latestAssistantIdx = turns.lastIndex(where: { $0.role == "assistant" }) {
+                targetTurnIdx = latestAssistantIdx
+                slicedBlocks = turns[latestAssistantIdx].blocks
+            }
+        }
+
+        guard let tIdx = targetTurnIdx, !slicedBlocks.isEmpty else {
+            return AXExtractionOutput(blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil, partialWarning: didTruncate || budget <= 0, confidence: "low", candidates: nil)
+        }
+
+        // Bind saved turns to a unique snapshot UUID so stale next-reply buttons can never cross chats!
+        let snapshotId = UUID().uuidString
+        lastTranscriptLock.lock()
+        lastSnapshotId = snapshotId
+        lastBundleId = bundleId
+        lastTurns = turns
+        lastTranscriptLock.unlock()
+
+        let nextAssistant = turns[(tIdx + 1)...].first(where: { $0.role == "assistant" })
+        let slicedText = slicedBlocks.map(\.text).joined(separator: "\n")
+        return AXExtractionOutput(
+            blocks: slicedBlocks,
+            slicedText: slicedText,
+            hasNextReply: nextAssistant != nil,
+            nextReplyKey: nextAssistant.map { "\(snapshotId)|\($0.key)" },
+            partialWarning: didTruncate || budget <= 0,
+            confidence: "high",
+            candidates: nil
+        )
+    }
+
+    private func extractGenericApp(
+        win: AXUIElement,
+        anchor: AXUIElement?,
+        selectionText: String,
+        preceding: String?,
+        following: String?,
+        deadline: Date
+    ) -> AXExtractionOutput {
+        // Fast path for native text views (Notes / TextEdit): AXSelectedTextRange directly!
+        if let el = anchor, let role = axString(el, kAXRoleAttribute), role == "AXTextArea" || role == "AXStaticText" {
+            if let full = axString(el, kAXValueAttribute), !full.isEmpty {
+                var location = 0
+                if let rangeVal = axRawAttr(el, kAXSelectedTextRangeAttribute),
+                   CFGetTypeID(rangeVal as CFTypeRef) == AXValueGetTypeID() {
+                    var cfRange = CFRange(location: 0, length: 0)
+                    if AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 {
+                        location = min(cfRange.location, (full as NSString).length)
+                    }
+                } else if !selectionText.isEmpty {
+                    let r = (full as NSString).range(of: selectionText)
+                    if r.location != NSNotFound { location = r.location }
+                }
+                let sliced = AXExtractionRules.safeSubstringUtf16(full, location: location, length: (full as NSString).length - location)
+                if !sliced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let blocks = [ExtractedBlock(kind: .paragraph, text: sliced)]
+                    return AXExtractionOutput(blocks: blocks, slicedText: sliced, hasNextReply: false, nextReplyKey: nil, partialWarning: false, confidence: "medium", candidates: nil)
+                }
+            }
+        }
+
+        // Structured web / document fallback (`AXLandmarkMain` / `AXDocumentArticle`)
+        var budget = 3500
+        var didTruncate = false
+        let root = snapshotTree(win, depth: 0, maxDepth: 56, budget: &budget, deadline: deadline, didTruncate: &didTruncate)
+        let article = findLandmarkContainer(in: root, subroles: ["AXLandmarkMain", "AXDocumentArticle"])
+            ?? findMainTranscriptContainer(in: root, bundleId: "", selectionText: selectionText)
+
+        guard let target = article else {
+            return AXExtractionOutput(blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil, partialWarning: budget <= 0, confidence: "low", candidates: nil)
+        }
+        var blocks: [ExtractedBlock] = []
+        var cursor = 0
+        AXExtractionRules.collectBlocks(from: target, into: &blocks, utf16Cursor: &cursor)
+        let res = selectionText.isEmpty
+            ? (blocks, nil as [QuickReadCandidate]?)
+            : AXExtractionRules.sliceFromAnchor(blocks: blocks, selectedText: selectionText, precedingContext: preceding, followingContext: following)
+        return AXExtractionOutput(
+            blocks: res.0,
+            slicedText: res.0.map(\.text).joined(separator: "\n"),
+            hasNextReply: false,
+            nextReplyKey: nil,
+            partialWarning: budget <= 0,
+            confidence: res.0.isEmpty ? "low" : "medium",
+            candidates: res.1
+        )
+    }
+
+    private func findLandmarkContainer(in node: AXNodeSnapshot, subroles: Set<String>) -> AXNodeSnapshot? {
+        if subroles.contains(node.subrole) { return node }
+        for c in node.children {
+            if let hit = findLandmarkContainer(in: c, subroles: subroles) { return hit }
+        }
+        return nil
+    }
+
+    /// Scores candidate containers structurally (landmarks, scroll classes, text volume,
+    /// contains selection, excludes navigation/sidebar/banner/composer).
+    private func findMainTranscriptContainer(in root: AXNodeSnapshot, bundleId: String, selectionText: String) -> AXNodeSnapshot? {
+        var best: (score: Int, node: AXNodeSnapshot)?
+        let needle = selectionText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func visit(_ node: AXNodeSnapshot, inExcludedLandmark: Bool) {
+            let excluded = inExcludedLandmark
+                || node.subrole == "AXLandmarkNavigation"
+                || node.subrole == "AXLandmarkComplementary"
+                || node.subrole == "AXLandmarkBanner"
+                || node.subrole == "AXLandmarkContentInfo"
+                || node.domClasses.contains("toast-viewport")
+            if excluded { return }
+
+            let cls = node.domClasses.joined(separator: " ")
+            let isScrollable = cls.contains("overflow-y-auto") || cls.contains("thread-scroll-con") || cls.contains("scrollContainer") || node.role == "AXScrollArea"
+            let isMainLandmark = node.subrole == "AXLandmarkMain" || node.subrole == "AXDocumentArticle"
+
+            if isScrollable || isMainLandmark {
+                let textLen = approximateTextLength(node)
+                if textLen >= 10 {
+                    var score = 0
+                    if isScrollable { score += 50 }
+                    if isMainLandmark { score += 40 }
+                    if bundleId == "com.google.antigravity" && cls.contains("overscroll-y-none") { score += 40 }
+                    if bundleId == "com.openai.codex" && cls.contains("thread-scroll-con") { score += 60 }
+                    if node.frame.width >= 400 && node.frame.height >= 200 { score += 30 }
+                    if node.frame.origin.x >= 200 { score += 15 } // right of typical sidebar
+                    if !needle.isEmpty && subtreeContains(node, needle: needle) { score += 200 }
+                    score += min(40, textLen / 200)
+                    if best == nil || score > best!.score {
+                        best = (score, node)
+                    }
+                }
+            }
+            for child in node.children {
+                visit(child, inExcludedLandmark: false)
+            }
+        }
+        visit(root, inExcludedLandmark: false)
+        return best?.node
+    }
+
+    private func approximateTextLength(_ node: AXNodeSnapshot) -> Int {
+        if AXExtractionRules.isHiddenNode(node) || AXExtractionRules.isExcludedRole(node) { return 0 }
+        if node.children.isEmpty { return node.value.count }
+        return node.children.reduce(0) { $0 + approximateTextLength($1) }
+    }
+
+    private func subtreeContains(_ node: AXNodeSnapshot, needle: String) -> Bool {
+        if node.value.contains(needle) { return true }
+        let combined = node.children.map(\.value).joined()
+        if combined.contains(needle) { return true }
+        return node.children.contains { subtreeContains($0, needle: needle) }
+    }
+
+    // MARK: - Live AXUIElement Helpers
+
+    private func snapshotTree(_ el: AXUIElement, depth: Int, maxDepth: Int, budget: inout Int, deadline: Date, didTruncate: inout Bool) -> AXNodeSnapshot {
+        if budget <= 0 || depth > maxDepth || Date() >= deadline {
+            didTruncate = true
+            return AXNodeSnapshot(role: "AXGroup")
+        }
+        budget -= 1
+
+        let attrs: [String] = [
+            kAXRoleAttribute,
+            kAXSubroleAttribute,
+            kAXTitleAttribute,
+            kAXDescriptionAttribute,
+            kAXValueAttribute,
+            "AXDOMClassList",
+            kAXPositionAttribute,
+            kAXSizeAttribute,
+            kAXChildrenAttribute,
+        ]
+        var valuesRef: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(el, attrs as CFArray, [], &valuesRef)
+        guard err == .success, let arr = valuesRef as? [Any] else {
+            return AXNodeSnapshot(role: axString(el, kAXRoleAttribute) ?? "AXGroup")
+        }
+
+        let role = (arr.count > 0 ? arr[0] as? String : nil) ?? ""
+        let subrole = (arr.count > 1 ? arr[1] as? String : nil) ?? ""
+        let title = (arr.count > 2 ? arr[2] as? String : nil) ?? ""
+        let desc = (arr.count > 3 ? arr[3] as? String : nil) ?? ""
+        let value = (arr.count > 4 ? arr[4] as? String : nil) ?? ""
+        let classes = (arr.count > 5 ? arr[5] as? [String] : nil) ?? []
+
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        if arr.count > 6, CFGetTypeID(arr[6] as CFTypeRef) == AXValueGetTypeID() {
+            AXValueGetValue(arr[6] as! AXValue, .cgPoint, &pt)
+        }
+        if arr.count > 7, CFGetTypeID(arr[7] as CFTypeRef) == AXValueGetTypeID() {
+            AXValueGetValue(arr[7] as! AXValue, .cgSize, &sz)
+        }
+
+        let isSecure = subrole == "AXSecureTextField"
+        let isEditable = role == "AXTextField" || role == "AXComboBox" || role == "AXSearchField"
+            || (role == "AXTextArea" && isElementEditable(el))
+
+        var children: [AXNodeSnapshot] = []
+        let skipRecurse = isSecure
+            || role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton"
+            || role == "AXCheckBox" || role == "AXRadioButton" || role == "AXListMarker"
+            || subrole == "AXLandmarkNavigation" || subrole == "AXLandmarkBanner" || subrole == "AXLandmarkComplementary"
+
+        if !skipRecurse && arr.count > 8, let rawChildren = arr[8] as? [AXUIElement] {
+            children.reserveCapacity(rawChildren.count)
+            for childEl in rawChildren {
+                if budget <= 0 || Date() >= deadline {
+                    didTruncate = true
+                    break
+                }
+                children.append(snapshotTree(childEl, depth: depth + 1, maxDepth: maxDepth, budget: &budget, deadline: deadline, didTruncate: &didTruncate))
+            }
+        }
+
+        return AXNodeSnapshot(
+            role: role,
+            subrole: subrole,
+            title: title,
+            description: desc,
+            value: value,
+            domClasses: classes,
+            frame: CGRect(origin: pt, size: sz),
+            isEditable: isEditable,
+            isSecure: isSecure,
+            children: children
+        )
+    }
+
+    private func findShallowWebArea(_ root: AXUIElement, maxDepth: Int, budget: Int) -> AXUIElement? {
+        var queue: [(AXUIElement, Int)] = [(root, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < budget {
+            let (el, d) = queue.removeFirst()
+            visited += 1
+            if axString(el, kAXRoleAttribute) == "AXWebArea" {
+                return el
+            }
+            if d < maxDepth, let ch = axChildren(el) {
+                for c in ch { queue.append((c, d + 1)) }
+            }
+        }
+        return nil
+    }
+
+    private func readSelectedText(from el: AXUIElement) -> String? {
+        if let sel = axString(el, kAXSelectedTextAttribute), !sel.isEmpty {
+            return sel
+        }
+        // Chromium fallback via AXSelectedTextMarkerRange + AXStringForTextMarkerRange
+        var markerRange: AnyObject?
+        if AXUIElementCopyAttributeValue(el, "AXSelectedTextMarkerRange" as CFString, &markerRange) == .success,
+           let mr = markerRange {
+            var strVal: AnyObject?
+            if AXUIElementCopyParameterizedAttributeValue(el, "AXStringForTextMarkerRange" as CFString, mr, &strVal) == .success,
+               let s = strVal as? String, !s.isEmpty {
+                return s
+            }
+        }
+        return nil
+    }
+
+    private func readSelectionBounds(from el: AXUIElement) -> CGRect? {
+        var rangeVal: AnyObject?
+        if AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeVal) == .success,
+           let rv = rangeVal {
+            var boundsVal: AnyObject?
+            if AXUIElementCopyParameterizedAttributeValue(el, kAXBoundsForRangeParameterizedAttribute as CFString, rv, &boundsVal) == .success,
+               let bv = boundsVal, CFGetTypeID(bv as CFTypeRef) == AXValueGetTypeID() {
+                var rect = CGRect.zero
+                if AXValueGetValue(bv as! AXValue, .cgRect, &rect), rect != .zero {
+                    return rect
+                }
+            }
+        }
+        return nil
+    }
+
+    private func readSelectionContext(from el: AXUIElement?) -> (String?, String?) {
+        guard let el = el else { return (nil, nil) }
+        guard let full = axString(el, kAXValueAttribute), !full.isEmpty else { return (nil, nil) }
+        var rangeVal: AnyObject?
+        guard AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeVal) == .success,
+              let rv = rangeVal,
+              CFGetTypeID(rv as CFTypeRef) == AXValueGetTypeID() else { return (nil, nil) }
+        var cfRange = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(rv as! AXValue, .cfRange, &cfRange),
+              cfRange.location >= 0, cfRange.length >= 0 else { return (nil, nil) }
+        let ns = full as NSString
+        guard cfRange.location <= ns.length else { return (nil, nil) }
+        let clampedLen = min(cfRange.length, ns.length - cfRange.location)
+        let preRange = ns.rangeOfComposedCharacterSequences(for: NSRange(location: max(0, cfRange.location - 24), length: min(24, cfRange.location)))
+        let preEnd = min(cfRange.location, preRange.location + preRange.length)
+        let pre = preEnd > preRange.location ? ns.substring(with: NSRange(location: preRange.location, length: preEnd - preRange.location)) : ""
+        let postStart = cfRange.location + clampedLen
+        let rawPostLen = min(24, max(0, ns.length - postStart))
+        let post: String
+        if rawPostLen > 0 {
+            let postRange = ns.rangeOfComposedCharacterSequences(for: NSRange(location: postStart, length: rawPostLen))
+            post = ns.substring(with: postRange)
+        } else {
+            post = ""
+        }
+        return (pre.isEmpty ? nil : pre, post.isEmpty ? nil : post)
+    }
+
+    private func isElementEditable(_ el: AXUIElement) -> Bool {
+        var settable: DarwinBoolean = false
+        let err = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
+        return err == .success && settable.boolValue
+    }
+
+    private func axRawAttr(_ el: AXUIElement, _ attr: String) -> AnyObject? {
+        var val: AnyObject?
+        return AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success ? val : nil
+    }
+
+    private func axElement(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
+        guard let raw = axRawAttr(el, attr) else { return nil }
+        if CFGetTypeID(raw) == AXUIElementGetTypeID() {
+            return (raw as! AXUIElement)
+        }
+        return nil
+    }
+
+    private func axString(_ el: AXUIElement, _ attr: String) -> String? {
+        axRawAttr(el, attr) as? String
+    }
+
+    private func axChildren(_ el: AXUIElement) -> [AXUIElement]? {
+        axRawAttr(el, kAXChildrenAttribute) as? [AXUIElement]
+    }
+
+    private func appDisplayName(for bundleId: String) -> String {
+        switch bundleId {
+        case "com.google.antigravity": return "Antigravity"
+        case "com.openai.codex": return "Codex"
+        case "com.deepseek.dsh": return "DeepSeek Harness"
+        case "com.anthropic.claudefordesktop": return "Claude"
+        default:
+            return NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleId })?.localizedName ?? bundleId
+        }
+    }
+}

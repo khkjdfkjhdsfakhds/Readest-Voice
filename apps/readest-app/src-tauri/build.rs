@@ -21,6 +21,9 @@ fn main() {
     propagate_voice_build_flags();
     propagate_sentry_dsn();
     propagate_app_version();
+    if target_os == "macos" && is_voice_app_local_env() {
+        build_quick_read_mac_swift();
+    }
 
     // Gradle invokes Cargo again after the CLI builds the first ABI. Generate
     // the embedded assets before rustc starts so they aren't newer than the
@@ -53,6 +56,20 @@ fn main() {
             "get_webview_version",
             "is_updater_disabled",
             "allow_paths_in_scopes",
+            "claim_playback_owner",
+            "release_playback_owner",
+            "quick_read_ready",
+            "quick_read_sync_state",
+            "quick_read_sync_settings",
+            "quick_read_sync_voices",
+            "quick_read_trigger",
+            "quick_read_extract_next_reply",
+            "quick_read_get_ax_status",
+            "quick_read_prompt_ax_permission",
+            "quick_read_open_ax_settings",
+            "quick_read_play_earcon",
+            "quick_read_get_hotkey_status",
+            "quick_read_open_main_window",
             "optimize_cover_thumbnails",
             "get_explorer_thumbnails_enabled",
             "set_explorer_thumbnails_enabled",
@@ -161,6 +178,7 @@ fn is_voice_app_local_env() -> bool {
 /// explicit `true`/`false` value so stale shell env vars cannot leak across
 /// builds.
 fn propagate_voice_build_flags() {
+    println!("cargo::rustc-check-cfg=cfg(readest_voice_local)");
     println!("cargo:rerun-if-env-changed=NEXT_PUBLIC_VOICE_APP_LOCAL");
     println!("cargo:rerun-if-env-changed=READEST_DISABLE_UPDATER");
     let voice_local = is_voice_app_local_env();
@@ -168,6 +186,9 @@ fn propagate_voice_build_flags() {
         || env::var("READEST_DISABLE_UPDATER")
             .ok()
             .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    if voice_local {
+        println!("cargo:rustc-cfg=readest_voice_local");
+    }
     println!(
         "cargo:rustc-env=READEST_VOICE_APP_LOCAL={}",
         if voice_local { "true" } else { "false" }
@@ -176,6 +197,89 @@ fn propagate_voice_build_flags() {
         "cargo:rustc-env=READEST_BUILD_DISABLE_UPDATER={}",
         if disable_updater { "true" } else { "false" }
     );
+}
+
+fn build_quick_read_mac_swift() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let sources_dir = manifest_dir.join("swift").join("QuickReadMac").join("Sources");
+    println!("cargo:rerun-if-changed={}", sources_dir.display());
+
+    let mut swift_files: Vec<PathBuf> = fs::read_dir(&sources_dir)
+        .expect("Failed to read swift/QuickReadMac/Sources")
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("swift"))
+        .collect();
+    swift_files.sort();
+    for file in &swift_files {
+        println!("cargo:rerun-if-changed={}", file.display());
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let lib_path = out_dir.join("libQuickReadMac.a");
+
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "aarch64".into());
+    let swift_arch = if target_arch == "x86_64" {
+        "x86_64"
+    } else {
+        "arm64"
+    };
+    let deployment = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "13.0".into());
+    let swift_target = format!("{swift_arch}-apple-macosx{deployment}");
+
+    let sdk_output = Command::new("xcrun")
+        .args(["--show-sdk-path"])
+        .output()
+        .expect("Failed to query macOS SDK path via xcrun");
+    let sdk_path = String::from_utf8_lossy(&sdk_output.stdout).trim().to_string();
+
+    let mut cmd = Command::new("swiftc");
+    cmd.args([
+        "-swift-version",
+        "5",
+        "-parse-as-library",
+        "-emit-library",
+        "-static",
+        "-module-name",
+        "QuickReadMac",
+        "-target",
+        &swift_target,
+        "-sdk",
+        &sdk_path,
+        "-O",
+    ]);
+    for file in &swift_files {
+        cmd.arg(file);
+    }
+    cmd.arg("-o").arg(&lib_path);
+
+    let status = cmd
+        .status()
+        .expect("Failed to invoke swiftc for QuickReadMac");
+    if !status.success() {
+        panic!("swiftc failed compiling QuickReadMac static library");
+    }
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=QuickReadMac");
+    for fw in ["AppKit", "ApplicationServices", "Carbon", "CoreAudio", "Foundation"] {
+        println!("cargo:rustc-link-lib=framework={fw}");
+    }
+    println!("cargo:rustc-link-search=native=/usr/lib/swift");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+
+    // Link Swift toolchain resource dir so ld64 resolves Swift standard library symbols cleanly
+    if let Ok(tc_out) = Command::new("xcrun").args(["--find", "swiftc"]).output() {
+        let swiftc_path = PathBuf::from(String::from_utf8_lossy(&tc_out.stdout).trim().to_string());
+        if let Some(lib_dir) = swiftc_path
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("lib").join("swift").join("macosx"))
+        {
+            if lib_dir.exists() {
+                println!("cargo:rustc-link-search=native={}", lib_dir.display());
+            }
+        }
+    }
 }
 
 /// Bake the Sentry DSN into the crate at build time via `cargo:rustc-env`, so
