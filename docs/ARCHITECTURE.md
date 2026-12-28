@@ -83,22 +83,24 @@ All Phase 3 desktop WeRead-aligned controls and reading layout adjustments are s
 Strictly isolated behind `isVoiceAppLocal()` / `cfg(readest_voice_local)` and `main` window label so upstream Readest builds and detached reader windows are unaffected:
 
 - **Native macOS AppKit Module (`apps/readest-app/src-tauri/swift/QuickReadMac/`)**:
-  - `Models.swift`: JSON event/state structs and `ClipboardChangeTracker` (polls `NSPasteboard.changeCount` only; never passively reads clipboard contents).
+  - `Models.swift`: JSON event/state structs, `SelectionAction` key mappings, `QuickReadSettings` (`selectionBubbleActions` normalization with non-empty fallback, legacy Gemini prompt migration), and `ClipboardChangeTracker` (polls `NSPasteboard.changeCount` only; never passively reads clipboard contents).
   - `AXExtractor.swift`: `AXExtractionRules` + live Accessibility tree extractor implementing Edge-style forward reading from a selection/anchor to the end of the current AI reply, skipping sidebars, composers, toolbars, `sr-only` labels (`您说` / `智能体说`), standalone metadata timestamps, and multi-line code blocks. Supports Antigravity, Codex, and general Mac apps (`maxDepth: 64`, `budget: 6000`).
-  - FloatingPanel.swift hosts the draggable orb, capsule, player, and separate seven-action selection bar. The bar and orb use non-activating windows.
-  - HotkeysAndServices.swift combines passive mouse/key monitors with AXObserver notifications. Selection probes run separately from full extraction and skip editors, password fields, terminals, and disabled apps. System Services accept modern and legacy plain-text types.
-  - GeminiRouter.swift checks the destination and composer, preserves existing drafts, reads back the filled prompt, and restores saved pasteboard formats when it still owns the temporary contents.
-  - `StatusBarAndBridge.swift`: `NSStatusItem` menu (`读这段文字`, `从这里开始读`, `读剪贴板`, voice switcher, Accessibility status, `展开悬浮播放条`), optional earcon, and `@_cdecl` C ABI exports.
-  - `Tests/AXRulesTest.swift`: 11 unit tests for extraction rules and normalized-whitespace offset mapping.
+  - `PanelPlacement.swift`: edge-anchor positioning (`PanelAnchor`), screen-edge clamping, `CapsuleIdleTimer` (5s auto-collapse), and dismissal priority (`Escape` / outside clicks).
+  - `FloatingPanel.swift`: hosts the draggable orb, auto-collapsing capsule, mini-player, and Doubao-style selection bar (`bubblePanel`, `hasShadow = false`) wrapped in click-through `SelectionBubbleBackdropView` (`14pt` shadow inset) + adaptive `SelectionBubbleShadowView` + `SelectionBubbleContainerView` (`38pt` height, `10pt` radius, `0.5pt` hairline border, dynamic light/dark surfaces, uniform monochrome `SelectionBarItemView` controls with custom hollow vector `文/A` template icon, live `setSelectionBubbleActions(_:)` filtering/resizing, and unclipped `"已复制"` expansion).
+  - `HotkeysAndServices.swift`: combines passive mouse/key monitors with AXObserver notifications. Selection probes run separately from full extraction and skip editors, password fields, terminals, and disabled apps. System Services accept modern and legacy plain-text types.
+  - `QuickActionRouter.swift`, `QuickTranslation.swift`, `QuickResultPanel.swift`, & `TranslationSetupView.swift`: Doubao-style short prompts, invisible-character sanitization, and weak-linked `Translation.framework` / `NaturalLanguage` offline translation card (`QuickResultPanel`) beside the cursor with pin toggle, direct read-aloud (`result_read`), copy, offline language-pack download guide, Google Translate fallback, and deep-chat handoff to Gemini.
+  - `ComposerVerifier.swift` & `GeminiRouter.swift`: invisible-character-tolerant readback verification (`U+FFFC`/`U+200B`/`U+2060` stripped while preserving `U+200D` ZWJ emojis), draft protection, `AXSystemDialog` Mini Chat focus check, `Option+Space` / `AXRaise` launch preserving existing `Task` mode instead of forcing `Chat`, and multi-format pasteboard restore.
+  - `StatusBarAndBridge.swift`: `NSStatusItem` menu (`读这段文字`, `从这里开始读`, `读剪贴板`, voice switcher, Accessibility status, `展开悬浮播放条`), optional earcon, wires `setSelectionBubbleActions(_:)` on startup and `updateSettingsJSON(_:)`, routes `result_read`, and manages `QuickResultPanel` lifecycle.
+  - `Tests/`: `bash apps/readest-app/scripts/test-quick-read-macos.sh` builds and runs all 7 Swift test suites (`AXRulesTest`, `ComposerVerifierTest`, `PanelPlacementTest`, `PasteboardTransactionTest`, `QuickActionRouterTest`, `QuickReadSettingsTest`, `SelectionBubbleLayoutTest`).
 - **Rust Bridge & Playback Arbiter (`apps/readest-app/src-tauri/src/`)**:
   - `playback_arbiter.rs`: app-wide playback ownership coordinator (`claim_playback_owner`, `release_playback_owner`, `playback-yield` events) so Quick-Read and book reading never overlap.
-  - `macos/quick_read.rs`: one-time selection snapshot token, monotonic `request_id`, `quick_read_ready` cold-start queue, targeted `app.emit_to("main", ...)`, cache clearing on `stop`, and `build.rs` compilation of `libQuickReadMac.a`.
+  - `macos/quick_read.rs`: one-time selection snapshot token, monotonic `request_id`, `quick_read_ready` cold-start queue, `result_read -> qr_mac_read_result`, targeted `app.emit_to("main", ...)`, cache clearing on `stop`, and `build.rs` compilation of `libQuickReadMac.a` (weak-linking `Translation`, `_Translation_SwiftUI`, `SwiftUI`, `NaturalLanguage`, `CoreServices`).
   - `lib.rs`: checks `main` window visibility directly on `RunEvent::Reopen` so Dock reopen restores the main window even while the floating orb/player is visible. Reopen also repositions the enabled orb.
 - **TypeScript Core & UI (`apps/readest-app/src/`)**:
   - `services/tts/voicePolicy.ts`: fail-closed voice resolver filtering deleted/disabled services and recognizing bare Edge Neural IDs.
-  - `services/tts/quickRead/{types,textCleaner,QuickReadController}.ts`: text cleaner and streaming controller enforcing strict cloud confirmation, immutable target snapshots on mid-request voice switches, in-memory decoded PCM caching (0 extra synthesis on speed change / pause / reread), `WebAudioPlayer` clock verification before cloud lookahead, auto-pause across all active/in-flight states, and zero silent fallback from local offline engines to cloud.
-  - `components/QuickReadBridge.tsx`: mounted inside `<AuthProvider>` strictly on the `main` window; dynamically imports `TTSSessionManager` (avoids SSR `jieba-wasm` error) and discovers local-only MLX voices for the menu bar/orb.
-  - `components/QuickReadDrawer.tsx` & `components/settings/TTSPanel.tsx`: full-text drawer and macOS Quick-Read settings section. The settings store also feeds the library orb toggle and syncs native changes.
+  - `services/tts/quickRead/{types,settings,textCleaner,QuickReadController}.ts`: settings normalization (`selectionBubbleActions` canonical order + non-empty fallback, short Gemini prompt defaults/migration), text cleaner, and streaming controller enforcing strict cloud confirmation, immutable target snapshots on mid-request voice switches, in-memory decoded PCM caching (0 extra synthesis on speed change / pause / reread), `WebAudioPlayer` clock verification before cloud lookahead, auto-pause across all active/in-flight states, and zero silent fallback from local offline engines to cloud.
+  - `components/QuickReadBridge.tsx`: mounted inside `<AuthProvider>` strictly on the `main` window; dynamically imports `TTSSessionManager` (avoids SSR `jieba-wasm` error), discovers local-only MLX voices for the menu bar/orb, and syncs live `QuickReadSettings` JSON to Swift.
+  - `components/QuickReadDrawer.tsx` & `components/settings/TTSPanel.tsx`: full-text drawer and macOS Quick-Read settings section (`浮标显示按钮` per-action toggles with at-least-1 guard, Gemini target/auto-submit, prompt templates, orb/bubble mode, and AX status).
 
 ---
 
@@ -121,12 +123,8 @@ pnpm --filter @readest/readest-app exec dotenv -e .env -e .env.test.local -- vit
   src/__tests__/services/web-audio-player-listeners.test.ts \
   src/__tests__/services/tts-session-manager.test.ts
 
-# 4. Swift Quick-Read extraction rule tests
-swiftc -parse-as-library \
-  apps/readest-app/src-tauri/swift/QuickReadMac/Sources/Models.swift \
-  apps/readest-app/src-tauri/swift/QuickReadMac/Sources/AXExtractor.swift \
-  apps/readest-app/src-tauri/swift/QuickReadMac/Tests/AXRulesTest.swift \
-  -o /tmp/ax_rules_test && /tmp/ax_rules_test && rm -f /tmp/ax_rules_test
+# 4. Swift Quick-Read tests (all 7 suites: AXRules, ComposerVerifier, PanelPlacement, PasteboardTransaction, QuickActionRouter, QuickReadSettings, SelectionBubbleLayout)
+bash apps/readest-app/scripts/test-quick-read-macos.sh
 
 # 5. Rust arbiter, quick-read & reopen tests
 NEXT_PUBLIC_VOICE_APP_LOCAL=true cargo test --manifest-path apps/readest-app/src-tauri/Cargo.toml --lib -- playback_arbiter quick_read dock_reopen
