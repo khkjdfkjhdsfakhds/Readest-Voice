@@ -54,7 +54,15 @@ export type QuickReadStatus =
   | 'awaiting_cloud_confirm'
   | 'error';
 
-export type SelectionBubbleMode = 'off' | 'ai_apps_only' | 'manual';
+export type SelectionBubbleMode = 'off' | 'ai_apps_only' | 'all_apps';
+
+export type GeminiTarget = 'auto' | 'web_app' | 'native_app';
+
+export const DEFAULT_GEMINI_PROMPTS = {
+  explain: '请用通俗易懂的中文解释下面这段内容：',
+  translate: '请将下面这段内容翻译成自然流畅的中文（如果原文已是中文，则翻译成自然地道的英文）：',
+  summarize: '请用简洁清晰的要点总结下面这段内容的核心意思：',
+};
 
 export interface QuickReadSettings {
   orbVisible: boolean;
@@ -63,11 +71,19 @@ export interface QuickReadSettings {
   earconEnabled: boolean;
   cloudConfirmThreshold: number;
   aiBundleIds: string[];
+  disabledBubbleBundleIds: string[];
+  geminiTarget: GeminiTarget;
+  geminiAutoSubmit: boolean;
+  geminiPromptTemplates: typeof DEFAULT_GEMINI_PROMPTS;
 }
 
 export const DEFAULT_QUICK_READ_SETTINGS: QuickReadSettings = {
   orbVisible: true,
-  selectionBubbleMode: 'off',
+  selectionBubbleMode: 'all_apps',
+  disabledBubbleBundleIds: [],
+  geminiTarget: 'auto',
+  geminiAutoSubmit: true,
+  geminiPromptTemplates: DEFAULT_GEMINI_PROMPTS,
   skipCodeBlocks: true,
   earconEnabled: true,
   cloudConfirmThreshold: 2000,

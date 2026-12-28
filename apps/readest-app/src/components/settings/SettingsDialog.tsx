@@ -339,7 +339,10 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
   useEffect(() => {
     if (!activeSettingsItemId) return;
 
-    const targetPanel = getSettingsItemPanel(activeSettingsItemId);
+    const targetPanel =
+      activeSettingsItemId === 'settings.tts.quickRead'
+        ? 'TTS'
+        : getSettingsItemPanel(activeSettingsItemId);
     if (targetPanel && targetPanel !== activePanel) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- panel switch based on external navigation is intended
       setActivePanel(targetPanel);

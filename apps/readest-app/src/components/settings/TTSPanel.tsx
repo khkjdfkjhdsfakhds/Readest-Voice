@@ -12,12 +12,13 @@ import { saveViewSettings } from '@/helpers/settings';
 import { getLocale, getOSPlatform } from '@/utils/misc';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { isTauriAppPlatform } from '@/services/environment';
+import { useQuickReadSettings } from '@/services/tts/quickRead/useQuickReadSettings';
+import { updateQuickReadSettings as updateQuickRead } from '@/services/tts/quickRead/settings';
 import {
-  getQuickReadController,
-  loadQuickReadSettings,
-  saveQuickReadSettings,
-} from '@/components/QuickReadBridge';
-import type { QuickReadSettings, SelectionBubbleMode } from '@/services/tts/quickRead/types';
+  DEFAULT_GEMINI_PROMPTS,
+  type GeminiTarget,
+  type SelectionBubbleMode,
+} from '@/services/tts/quickRead/types';
 import { SettingsPanelPanelProp } from './SettingsDialog';
 import {
   TTSHighlightGranularity,
@@ -115,9 +116,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
 
   const [ttsCacheConfig, setTtsCacheConfigState] = useState(getTTSCacheConfig());
   const showMacQuickRead = isVoiceAppLocal() && isTauriAppPlatform() && getOSPlatform() === 'macos';
-  const [quickReadSettings, setQuickReadSettings] = useState<QuickReadSettings>(() =>
-    loadQuickReadSettings(),
-  );
+  const quickReadSettings = useQuickReadSettings(showMacQuickRead);
   const [axTrusted, setAxTrusted] = useState<boolean | null>(null);
   const [hotkeyStatus, setHotkeyStatus] = useState<
     Array<{ action: string; shortcut: string; registered: boolean }>
@@ -141,16 +140,6 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
         .catch(() => setHotkeyStatus([]));
     });
   }, [showMacQuickRead]);
-
-  const updateQuickRead = (patch: Partial<QuickReadSettings>) => {
-    const next = { ...quickReadSettings, ...patch };
-    setQuickReadSettings(next);
-    saveQuickReadSettings(next);
-    getQuickReadController()?.updateSettings(next);
-    void import('@tauri-apps/api/core').then(({ invoke }) =>
-      invoke('quick_read_sync_settings', { settingsJson: JSON.stringify(next) }).catch(() => {}),
-    );
-  };
 
   const updateTTSCacheConfig = (config: typeof ttsCacheConfig) => {
     setTtsCacheConfigState(config);
@@ -428,11 +417,88 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
               }
               ariaLabel='划词操作浮标'
               options={[
-                { value: 'off', label: '关闭（默认，不打扰）' },
+                { value: 'all_apps', label: '所有支持的应用' },
+                { value: 'off', label: '关闭' },
                 { value: 'ai_apps_only', label: '仅在 AI 应用内显示' },
               ]}
             />
           </SettingsRow>
+          {quickReadSettings.disabledBubbleBundleIds.map((id) => (
+            <SettingsRow key={id} label={id}>
+              <button
+                className='btn btn-sm'
+                onClick={() =>
+                  updateQuickRead({
+                    disabledBubbleBundleIds: quickReadSettings.disabledBubbleBundleIds.filter(
+                      (item) => item !== id,
+                    ),
+                  })
+                }
+              >
+                重新启用
+              </button>
+            </SettingsRow>
+          ))}
+          <SettingsRow
+            label='Gemini 目标'
+            className='flex-col items-start! gap-0 py-2 [&>div:last-child]:max-w-full'
+          >
+            <SettingsSelect
+              ariaLabel='Gemini 目标'
+              value={quickReadSettings.geminiTarget}
+              onChange={(event) =>
+                updateQuickRead({ geminiTarget: event.target.value as GeminiTarget })
+              }
+              options={[
+                { value: 'auto', label: '自动（网页版 App → Gemini 客户端 → 浏览器）' },
+                { value: 'web_app', label: '网页版 App / 浏览器' },
+                { value: 'native_app', label: 'Gemini 客户端' },
+              ]}
+            />
+          </SettingsRow>
+          <p className='text-base-content/65 py-2 pe-4 text-sm'>
+            点击解释、翻译或总结会将选中文字交给 Gemini。
+          </p>
+          <SettingsSwitchRow
+            label='自动发送给 Gemini'
+            description='关闭后只填写输入框，等待你手动发送。'
+            checked={quickReadSettings.geminiAutoSubmit}
+            onChange={() =>
+              updateQuickRead({ geminiAutoSubmit: !quickReadSettings.geminiAutoSubmit })
+            }
+          />
+          {(['explain', 'translate', 'summarize'] as const).map((key) => {
+            const label = {
+              explain: '解释提示词',
+              translate: '翻译提示词',
+              summarize: '总结提示词',
+            }[key];
+            const value = quickReadSettings.geminiPromptTemplates[key];
+            const save = (text: string) =>
+              updateQuickRead({
+                geminiPromptTemplates: {
+                  ...quickReadSettings.geminiPromptTemplates,
+                  [key]: text,
+                },
+              });
+            return (
+              <SettingsRow key={key} label={label}>
+                <div className='flex min-w-0 items-center gap-2'>
+                  <textarea
+                    key={value}
+                    aria-label={label}
+                    className='textarea w-full'
+                    rows={2}
+                    defaultValue={value}
+                    onBlur={(event) => save(event.target.value)}
+                  />
+                  <button className='btn btn-sm' onClick={() => save(DEFAULT_GEMINI_PROMPTS[key])}>
+                    恢复默认
+                  </button>
+                </div>
+              </SettingsRow>
+            );
+          })}
           <SettingsSwitchRow
             label='自动跳过多行代码块'
             description='从这里开始读时跳过大段代码（保留行内短命令）'

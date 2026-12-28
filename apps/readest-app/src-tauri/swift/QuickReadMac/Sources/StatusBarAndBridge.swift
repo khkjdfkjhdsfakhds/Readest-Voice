@@ -23,6 +23,10 @@ private final class QuickReadMacRuntime: NSObject {
     private var currentState: QuickReadPanelState = .initial
     private var voices: [QuickReadVoiceOption] = []
     private var started = false
+    private let gemini = GeminiRouter()
+    private var pendingSelection: (String, SelectionActionSnapshot)?
+    private var recentExternalApp: (NSRunningApplication, Date)?
+    private var applicationObserver: NSObjectProtocol?
     private let encoder = JSONEncoder()
 
     func start() {
@@ -35,6 +39,10 @@ private final class QuickReadMacRuntime: NSObject {
         setupHotkeys()
         setupServicesProvider()
         setupSystemMonitors()
+        recordExternalApp()
+        applicationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.recordExternalApp() }
         panelController.showInitialIfNeeded(orbVisible: settings.orbVisible)
     }
 
@@ -51,8 +59,11 @@ private final class QuickReadMacRuntime: NSObject {
         }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            self.currentState = decoded
-            self.panelController.updateState(decoded)
+            var state = decoded
+            state.orbVisible = self.settings.orbVisible
+            state.selectionBubbleMode = self.settings.selectionBubbleMode
+            self.currentState = state
+            self.panelController.updateState(state)
             self.rebuildStatusBarMenu()
         }
     }
@@ -66,7 +77,7 @@ private final class QuickReadMacRuntime: NSObject {
             guard let self = self else { return }
             self.settings = decoded
             self.panelController.setOrbVisible(decoded.orbVisible)
-            self.selectionBubbleMonitor?.configure(mode: decoded.selectionBubbleMode, aiBundleIds: decoded.aiBundleIds)
+            self.selectionBubbleMonitor?.configure(decoded)
             self.rebuildStatusBarMenu()
         }
     }
@@ -97,20 +108,25 @@ private final class QuickReadMacRuntime: NSObject {
 
     func triggerMode(requestId: String, mode: QuickReadMode, explicitServiceText: String? = nil) {
         // Capture lightweight source identity synchronously BEFORE expanding any UI!
-        let snapshot = axExtractor.captureSnapshot(requestId: requestId, clipboardTracker: clipboardTracker)
+        let recentApp = recentExternalApp.flatMap { app, date in
+            Date().timeIntervalSince(date) < 30 && !app.isTerminated ? app : nil
+        }
+        let snapshot = axExtractor.captureSnapshot(requestId: requestId, clipboardTracker: clipboardTracker, fallbackApp: recentApp)
 
-        if let serviceText = explicitServiceText, !serviceText.isEmpty, mode == .selection {
+        if let serviceText = explicitServiceText, !serviceText.isEmpty,
+           mode == .selection || (mode == .fromHere && !AXExtractor.isAccessibilityTrusted()) {
             let block = ExtractedBlock(kind: .paragraph, text: serviceText, isCodeBlock: false, startUtf16: 0, endUtf16: (serviceText as NSString).length)
             let payload = QuickReadTriggerPayload(
                 requestId: requestId,
-                mode: .selection,
+                mode: mode,
                 sourceKind: .selection,
                 sourceBundleId: snapshot.bundleId,
                 sourceAppName: snapshot.appName,
                 extractorName: "ns_service",
                 text: serviceText,
                 blocks: [block],
-                confidence: "high"
+                partialContentWarning: mode == .fromHere,
+                confidence: mode == .fromHere ? "selection_only" : "high"
             )
             emit(QuickReadNativeEvent(event: "extracted", payload: payload))
             return
@@ -149,6 +165,11 @@ private final class QuickReadMacRuntime: NSObject {
         hotkeyManager?.unregisterAll()
         audioSleepMonitor?.stop()
         selectionBubbleMonitor?.stop()
+        pendingSelection = nil
+        gemini.cancel()
+        if let applicationObserver { NSWorkspace.shared.notificationCenter.removeObserver(applicationObserver) }
+        applicationObserver = nil
+        recentExternalApp = nil
         panelController.shutdown()
         if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)
@@ -158,6 +179,10 @@ private final class QuickReadMacRuntime: NSObject {
     }
 
     private func setupPanelCallbacks() {
+        panelController.onSelectionAction = { [weak self] in self?.handleSelection($0, snapshot: $1) }
+        gemini.onRecovery = { [weak self] message, retry, copy in
+            self?.panelController.showTransientFeedback(message, actions: [("重试", retry), ("复制提示词", copy), ("关闭", {})])
+        }
         panelController.onAction = { [weak self] action in
             guard let self = self else { return }
             switch action {
@@ -184,7 +209,7 @@ private final class QuickReadMacRuntime: NSObject {
         panelController.onSetBubbleMode = { [weak self] mode in
             guard let self = self else { return }
             self.settings.selectionBubbleMode = mode
-            self.selectionBubbleMonitor?.configure(mode: mode, aiBundleIds: self.settings.aiBundleIds)
+            self.selectionBubbleMonitor?.configure(self.settings)
             self.emit(QuickReadNativeEvent(event: "setting_changed", settingKey: "selectionBubbleMode", settingValue: mode))
         }
         panelController.onOpenAccessibilitySettings = {
@@ -234,17 +259,89 @@ private final class QuickReadMacRuntime: NSObject {
         monitor.start()
         audioSleepMonitor = monitor
 
-        let bubble = SelectionBubbleMonitor(
-            onShowBubble: { [weak self] rect in
-                self?.panelController.showSelectionBubble(near: rect)
-            },
-            onHideBubble: { [weak self] in
-                self?.panelController.hideSelectionBubble()
-            }
+        selectionBubbleMonitor = SelectionBubbleMonitor(
+            extractor: axExtractor,
+            show: { [weak self] in self?.panelController.showSelectionBubble(snapshot: $0) },
+            hide: { [weak self] in self?.panelController.hideSelectionBubble() },
+            containsPanel: { [weak self] in self?.panelController.containsOwnPanelPoint($0) ?? false }
         )
-        bubble.configure(mode: settings.selectionBubbleMode, aiBundleIds: settings.aiBundleIds)
-        selectionBubbleMonitor = bubble
     }
+
+    private func recordExternalApp() {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        recentExternalApp = (app, Date())
+    }
+
+    private func handleSelection(_ action: SelectionAction, snapshot: SelectionActionSnapshot) {
+        switch action {
+        case .selection, .fromHere:
+            let token = UUID().uuidString
+            pendingSelection = (token, snapshot)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                if self?.pendingSelection?.0 == token { self?.pendingSelection = nil }
+            }
+            emit(QuickReadNativeEvent(event: "trigger_requested", action: action == .selection ? "selection" : "from_here", selectionToken: token))
+        case .explain, .translate, .summarize:
+            gemini.route(action: action, selection: snapshot, settings: settings) { [weak self] in
+                self?.panelController.showTransientFeedback($0)
+            }
+        case .disableApp:
+            guard !settings.disabledBubbleBundleIds.contains(snapshot.bundleId) else { return }
+            settings.disabledBubbleBundleIds.append(snapshot.bundleId)
+            selectionBubbleMonitor?.configure(settings)
+            guard let data = try? encoder.encode(settings.disabledBubbleBundleIds), let value = String(data: data, encoding: .utf8) else {
+                panelController.showTransientFeedback("无法保存禁用应用设置")
+                return
+            }
+            emit(QuickReadNativeEvent(event: "setting_changed", settingKey: "disabledBubbleBundleIds", settingValue: value))
+        default: break
+        }
+    }
+
+    func triggerSelection(requestId: String, mode: QuickReadMode, token: String) {
+        guard let (expected, selection) = pendingSelection, expected == token else {
+            emit(QuickReadNativeEvent(event: "extracted", payload: QuickReadTriggerPayload(
+                requestId: requestId, mode: mode, sourceKind: .none, sourceBundleId: "", sourceAppName: "",
+                extractorName: "selection_snapshot", errorCode: "selection_expired", errorMessage: "选区已过期，请重新选择文字。"
+            )))
+            return
+        }
+        pendingSelection = nil
+        let chat = ["com.google.antigravity", "com.openai.codex", "com.deepseek.dsh"].contains(selection.bundleId)
+        if mode == .selection || !chat || NSRunningApplication(processIdentifier: selection.pid) == nil {
+            let partial = mode == .fromHere
+            if partial { panelController.showTransientFeedback("未定位到本条回复末尾，仅读取选中内容") }
+            let payload = QuickReadTriggerPayload(
+                requestId: requestId, mode: mode, sourceKind: .selection,
+                sourceBundleId: selection.bundleId, sourceAppName: selection.appName,
+                extractorName: "selection_snapshot", text: selection.text,
+                blocks: [ExtractedBlock(kind: .paragraph, text: selection.text, endUtf16: selection.text.utf16.count)],
+                partialContentWarning: partial, confidence: partial ? "selection_only" : "high"
+            )
+            emit(QuickReadNativeEvent(event: "extracted", payload: payload))
+            return
+        }
+        var source = SourceSnapshot(requestId: requestId, pid: selection.pid, bundleId: selection.bundleId,
+                                    appName: selection.appName, windowElement: selection.window, focusedElement: selection.anchor,
+                                    focusedIsEditable: false, focusedIsSecure: false, selectionText: selection.text,
+                                    selectionBounds: selection.bounds, mouseLocation: selection.cursor,
+                                    pasteboardChangeCount: 0, capturedAt: selection.capturedAt)
+        source.capturedSelectionRange = selection.selectedRange
+        emit(QuickReadNativeEvent(event: "control", action: "begin_extract", reason: requestId))
+        axExtractor.extractAsync(snapshot: source, mode: mode, clipboardTracker: clipboardTracker, verifyFrontmost: false) { [weak self] payload in
+            self?.emit(QuickReadNativeEvent(event: "extracted", payload: payload))
+        }
+    }
+
+    func revealOrb() {
+        settings.orbVisible = true
+        panelController.revealOrb()
+        rebuildStatusBarMenu()
+        emit(QuickReadNativeEvent(event: "setting_changed", settingKey: "orbVisible", settingValue: "true"))
+    }
+
+    func ensureOrbVisible() { panelController.ensureOrbVisible() }
 
     private func setupStatusBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -265,6 +362,8 @@ private final class QuickReadMacRuntime: NSObject {
         guard let item = statusItem else { return }
         let menu = NSMenu()
 
+        let reveal = menu.addItem(withTitle: "显示 / 展开悬浮球", action: #selector(menuRevealOrb), keyEquivalent: "")
+        reveal.target = self
         let readSel = NSMenuItem(title: "读这段文字（⌃⇧⌘1）", action: #selector(menuReadSelection), keyEquivalent: "")
         readSel.target = self
         menu.addItem(readSel)
@@ -352,6 +451,7 @@ private final class QuickReadMacRuntime: NSObject {
         item.menu = menu
     }
 
+    @objc private func menuRevealOrb() { revealOrb() }
     @objc private func menuReadSelection() { emit(QuickReadNativeEvent(event: "trigger_requested", action: "selection")) }
     @objc private func menuReadFromHere() { emit(QuickReadNativeEvent(event: "trigger_requested", action: "from_here")) }
     @objc private func menuReadClipboard() { emit(QuickReadNativeEvent(event: "trigger_requested", action: "clipboard")) }
@@ -488,4 +588,23 @@ public func qr_mac_shutdown() {
     DispatchQueue.main.async {
         QuickReadMacRuntime.shared.shutdown()
     }
+}
+
+@_cdecl("qr_mac_trigger_selection")
+public func qr_mac_trigger_selection(_ request: UnsafePointer<CChar>?, _ mode: UnsafePointer<CChar>?, _ token: UnsafePointer<CChar>?) {
+    guard let request, let mode, let token, let kind = QuickReadMode(rawValue: String(cString: mode)),
+          kind == .selection || kind == .fromHere else { return }
+    let id = String(cString: request)
+    let value = String(cString: token)
+    DispatchQueue.main.async { QuickReadMacRuntime.shared.triggerSelection(requestId: id, mode: kind, token: value) }
+}
+
+@_cdecl("qr_mac_reveal_orb")
+public func qr_mac_reveal_orb() {
+    DispatchQueue.main.async { QuickReadMacRuntime.shared.revealOrb() }
+}
+
+@_cdecl("qr_mac_ensure_orb_visible")
+public func qr_mac_ensure_orb_visible() {
+    DispatchQueue.main.async { QuickReadMacRuntime.shared.ensureOrbVisible() }
 }

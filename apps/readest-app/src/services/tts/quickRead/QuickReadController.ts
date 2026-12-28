@@ -40,6 +40,8 @@ const MODEL_WARMUP_NOTICE_MS = 600;
 const CLAUSE_GAP_SEC = 0.08;
 const AUDIO_CLOCK_VERIFY_TIMEOUT_MS = 1200;
 
+import { normalizeQuickReadSettings } from './settings';
+
 export interface QuickReadAudioDriver {
   ensureContext(): Promise<unknown>;
   getAudioClockTime?(): number;
@@ -189,11 +191,11 @@ export class QuickReadController {
   }
 
   getSettings(): QuickReadSettings {
-    return { ...this.#settings, aiBundleIds: [...this.#settings.aiBundleIds] };
+    return normalizeQuickReadSettings(this.#settings);
   }
 
   updateSettings(patch: Partial<QuickReadSettings>): void {
-    this.#settings = { ...this.#settings, ...patch };
+    this.#settings = normalizeQuickReadSettings({ ...this.#settings, ...patch });
     this.#emit();
   }
 

@@ -1,3 +1,4 @@
+use super::quick_read;
 use crate::allow_file_in_scopes;
 use std::path::PathBuf;
 use tauri::menu::MenuEvent;
@@ -36,6 +37,20 @@ pub fn setup_macos_menu(app: &AppHandle) -> tauri::Result<()> {
         }
     }
 
+    if quick_read::is_voice_bundle(app) {
+        global_menu.append(
+            &SubmenuBuilder::new(app, "随手朗读")
+                .text("quick_read_reveal_orb", "显示 / 展开悬浮球")
+                .separator()
+                .text("quick_read_selection", "读这段文字（⌃⇧⌘1）")
+                .text("quick_read_from_here", "从这里开始读（⌃⇧⌘2）")
+                .text("quick_read_clipboard", "读剪贴板")
+                .separator()
+                .text("quick_read_open_ax_settings", "打开辅助功能设置…")
+                .build()?,
+        )?;
+    }
+
     global_menu.append(
         &SubmenuBuilder::new(app, "Help")
             .text("privacy_policy", "Privacy Policy")
@@ -53,6 +68,26 @@ pub fn setup_macos_menu(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn handle_menu_event(app: &AppHandle, event: &MenuEvent) {
+    if quick_read::is_voice_bundle(app) {
+        let mode = match event.id().as_ref() {
+            "quick_read_reveal_orb" => {
+                let _ = quick_read::quick_read_reveal_orb(app.clone());
+                return;
+            }
+            "quick_read_open_ax_settings" => {
+                quick_read::quick_read_open_ax_settings();
+                return;
+            }
+            "quick_read_selection" => Some("selection"),
+            "quick_read_from_here" => Some("from_here"),
+            "quick_read_clipboard" => Some("clipboard"),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            let _ = quick_read::quick_read_trigger(app.clone(), mode.to_owned());
+            return;
+        }
+    }
     let opener = app.opener();
     if event.id() == "open_file" {
         handle_open_file(app);

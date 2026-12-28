@@ -58,7 +58,7 @@ public final class QuickReadFloatingPanelController: NSObject {
 
     // Subviews
     private let cardView = NSView()
-    private let orbButton = NSButton()
+    private let orbButton = OrbGlyphButton()
     private let capsuleStack = NSStackView()
     private let readSelBtn = NSButton()
     private let readFromBtn = NSButton()
@@ -82,7 +82,7 @@ public final class QuickReadFloatingPanelController: NSObject {
     private let primaryActionBtn = NSButton()
     private let secondaryActionBtn = NSButton()
 
-    // Selection Bubble Panel (separate tiny non-activating panel, default OFF)
+    // Separate, non-activating panel for selection actions
     private let bubblePanel: NonActivatingPanel
     private var bubbleDismissTimer: Timer?
 
@@ -90,7 +90,7 @@ public final class QuickReadFloatingPanelController: NSObject {
         let initialOrigin = QuickReadFloatingPanelController.defaultOrigin(size: NSSize(width: 44, height: 44))
         self.panel = NonActivatingPanel(contentRect: NSRect(origin: initialOrigin, size: NSSize(width: 44, height: 44)))
         self.rootView = NSView(frame: NSRect(x: 0, y: 0, width: 44, height: 44))
-        self.bubblePanel = NonActivatingPanel(contentRect: NSRect(x: 0, y: 0, width: 176, height: 38))
+        self.bubblePanel = NonActivatingPanel(contentRect: NSRect(x: 0, y: 0, width: 484, height: 44))
         super.init()
 
         if let saved = loadSavedOrigin() {
@@ -106,7 +106,7 @@ public final class QuickReadFloatingPanelController: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.ensureOnScreen()
+            self?.ensureOrbVisible()
         }
     }
 
@@ -147,21 +147,108 @@ public final class QuickReadFloatingPanelController: NSObject {
         self.voices = newVoices
     }
 
-    public func showSelectionBubble(near rect: CGRect) {
-        let sz = NSSize(width: 176, height: 38)
-        let origin = clampOrigin(CGPoint(x: rect.midX - sz.width / 2, y: rect.minY - 8), size: sz)
-        bubblePanel.setFrame(NSRect(origin: origin, size: sz), display: true)
+    var onSelectionAction: ((SelectionAction, SelectionActionSnapshot) -> Void)?
+    private var selection: SelectionActionSnapshot?
+    private var selectionMenuOpen = false
+    private var bubbleWidth: CGFloat = 484
+    private var feedbackPanel: NonActivatingPanel?
+    private var feedbackTimer: Timer?
+
+    func showSelectionBubble(snapshot: SelectionActionSnapshot) {
+        guard !selectionMenuOpen else { return }
+        selection = snapshot
+        let size = NSSize(width: bubbleWidth, height: 44)
+        let cursor = snapshot.cursor
+        let screen = NSScreen.screens.first { $0.frame.contains(cursor) } ?? NSScreen.main
+        guard let frame = screen?.visibleFrame else { return }
+        let offset: CGFloat = snapshot.rightClick ? 38 : 12
+        let x = min(max(frame.minX + 6, cursor.x - size.width / 2), frame.maxX - size.width - 6)
+        let above = cursor.y + offset
+        let y = above + size.height + 6 <= frame.maxY ? above : max(frame.minY + 6, cursor.y - size.height - offset)
+        bubblePanel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
         bubblePanel.orderFrontRegardless()
+        startBubbleTimer()
+    }
+
+    private func startBubbleTimer() {
         bubbleDismissTimer?.invalidate()
-        bubbleDismissTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
-            self?.hideSelectionBubble()
+        bubbleDismissTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            if self.selectionMenuOpen || self.bubblePanel.frame.contains(NSEvent.mouseLocation) {
+                self.startBubbleTimer()
+            } else { self.hideSelectionBubble() }
         }
     }
 
     public func hideSelectionBubble() {
+        guard !selectionMenuOpen else { return }
         bubbleDismissTimer?.invalidate()
         bubbleDismissTimer = nil
+        selection = nil
         bubblePanel.orderOut(nil)
+    }
+
+    func containsOwnPanelPoint(_ point: CGPoint) -> Bool {
+        selectionMenuOpen || (panel.isVisible && panel.frame.contains(point)) ||
+            (bubblePanel.isVisible && bubblePanel.frame.contains(point))
+    }
+
+    func showTransientFeedback(_ message: String, actions: [(String, () -> Void)] = []) {
+        feedbackTimer?.invalidate()
+        feedbackPanel?.orderOut(nil)
+        let label = NSTextField(labelWithString: message)
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        let size = NSSize(width: max(label.fittingSize.width + 28, CGFloat(actions.count * 94 + 20)),
+                          height: actions.isEmpty ? 34 : 73)
+        let cursor = NSEvent.mouseLocation
+        let position = clampOrigin(CGPoint(x: cursor.x - size.width / 2, y: cursor.y + 18), size: size)
+        let toast = NonActivatingPanel(contentRect: NSRect(origin: position, size: size))
+        let background = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        background.material = .popover
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 10
+        background.layer?.masksToBounds = true
+        label.frame = NSRect(x: 14, y: size.height - 26, width: size.width - 28, height: 18)
+        background.addSubview(label)
+        for (index, entry) in actions.enumerated() {
+            let (title, action) = entry
+            let button = FeedbackButton(title: title, target: nil, action: nil)
+            button.frame = NSRect(x: 10 + 94 * CGFloat(index), y: 7, width: 91, height: 30)
+            button.target = button
+            button.action = #selector(FeedbackButton.performCallback)
+            button.callback = { [weak self] in
+                self?.dismissFeedback()
+                action()
+            }
+            background.addSubview(button)
+        }
+        toast.contentView = background
+        toast.ignoresMouseEvents = actions.isEmpty
+        feedbackPanel = toast
+        toast.orderFrontRegardless()
+        feedbackTimer = Timer.scheduledTimer(withTimeInterval: actions.isEmpty ? 2.8 : 30, repeats: false) { [weak self] _ in
+            self?.dismissFeedback()
+        }
+    }
+
+    private func dismissFeedback() {
+        feedbackTimer?.invalidate()
+        feedbackTimer = nil
+        feedbackPanel?.orderOut(nil)
+        feedbackPanel = nil
+    }
+
+    func revealOrb() {
+        state.orbVisible = true
+        mode = state.status == "idle" ? .capsule : .player
+        render()
+        ensureOrbVisible()
+    }
+
+    func ensureOrbVisible() {
+        ensureOnScreen()
+        if state.orbVisible || state.status != "idle" { panel.orderFrontRegardless() }
     }
 
     public func setOrbVisible(_ visible: Bool) {
@@ -192,8 +279,9 @@ public final class QuickReadFloatingPanelController: NSObject {
     }
 
     public func shutdown() {
-        bubbleDismissTimer?.invalidate()
-        bubblePanel.orderOut(nil)
+        hideSelectionBubble()
+        feedbackTimer?.invalidate()
+        feedbackPanel?.orderOut(nil)
         panel.orderOut(nil)
         if let obs = screenObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -221,8 +309,8 @@ public final class QuickReadFloatingPanelController: NSObject {
         orbButton.title = ""
         orbButton.font = .systemFont(ofSize: 18, weight: .semibold)
         orbButton.wantsLayer = true
-        orbButton.isEnabled = false // handled by OrbDragView for clean click-vs-drag
         orbButton.setAccessibilityLabel("Readest Voice 随手朗读悬浮球")
+        dragView.toolTip = "随手朗读 · 点击展开，拖动调整位置"
         dragView.addSubview(orbButton)
         orbButton.frame = dragView.bounds
         cardView.addSubview(dragView)
@@ -347,21 +435,81 @@ public final class QuickReadFloatingPanelController: NSObject {
     }
 
     private func buildBubbleUI() {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 176, height: 38))
+        let container = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 484, height: 44))
+        container.material = .popover
+        container.blendingMode = .withinWindow
+        container.state = .active
         container.wantsLayer = true
-        container.layer?.cornerRadius = 19
-        container.layer?.borderWidth = 1
-        container.layer?.backgroundColor = NSColor(srgbRed: 0.11, green: 0.12, blue: 0.15, alpha: 0.99).cgColor
-        container.layer?.borderColor = NSColor(white: 1.0, alpha: 0.18).cgColor
-
-        let b1 = NSButton(frame: NSRect(x: 8, y: 5, width: 76, height: 28))
-        stylePillButton(b1, title: "读这段", target: self, action: #selector(handleBubbleReadSelection))
-        let b2 = NSButton(frame: NSRect(x: 92, y: 5, width: 76, height: 28))
-        stylePillButton(b2, title: "从这读", target: self, action: #selector(handleBubbleReadFromHere), primary: true)
-
-        container.addSubview(b1)
-        container.addSubview(b2)
+        container.layer?.cornerRadius = 12
+        container.layer?.masksToBounds = true
+        let labels = ["解释", "复制", "翻译", "总结", "朗读", "从这读", ""]
+        let symbols = ["book.closed", "square.on.square", "character.bubble", "text.alignleft",
+                       "speaker.wave.2", "play.circle", "ellipsis"]
+        var x: CGFloat = 8
+        for (index, title) in labels.enumerated() {
+            if index == 6 {
+                let divider = NSBox(frame: NSRect(x: x + 5, y: 11, width: 1, height: 22))
+                divider.boxType = .separator
+                container.addSubview(divider)
+                x += 12
+            }
+            let button = SelectionBarButton(title: title, target: self, action: #selector(handleSelectionAction(_:)))
+            button.tag = index
+            button.isBordered = false
+            button.font = .systemFont(ofSize: 13, weight: .medium)
+            button.image = NSImage(systemSymbolName: symbols[index], accessibilityDescription: title.isEmpty ? "更多操作" : title)
+            button.imagePosition = title.isEmpty ? .imageOnly : .imageLeft
+            button.contentTintColor = index == 4 ? .controlAccentColor : .labelColor
+            button.setAccessibilityLabel(title.isEmpty ? "更多操作" : title)
+            let width = max(index == 6 ? 34 : index == 5 ? 82 : 68, ceil(button.fittingSize.width) + 10)
+            button.frame = NSRect(x: x, y: 5, width: width, height: 34)
+            container.addSubview(button)
+            x += width
+        }
+        bubbleWidth = min(520, max(484, x + 8))
         bubblePanel.contentView = container
+    }
+
+    @objc private func handleSelectionAction(_ sender: NSButton) {
+        guard let snapshot = selection, let action = SelectionAction(rawValue: sender.tag) else { return }
+        if action == .more {
+            let menu = NSMenu()
+            for (title, selector) in [("读剪贴板", #selector(selectionReadClipboard)),
+                                      ("在此应用中禁用（\(snapshot.appName)）", #selector(selectionDisableApp)),
+                                      ("更多设置…", #selector(selectionOpenSettings))] {
+                let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: "")
+                item.target = self
+                if selector == #selector(selectionReadClipboard) { menu.addItem(.separator()) }
+            }
+            selectionMenuOpen = true
+            let origin = NSPoint(x: bubblePanel.frame.maxX - menu.size.width, y: bubblePanel.frame.minY - 24)
+            menu.popUp(positioning: menu.items.first, at: origin, in: nil)
+            selectionMenuOpen = false
+            hideSelectionBubble()
+        } else if action == .copy {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            guard pasteboard.setString(snapshot.text, forType: .string) else {
+                showTransientFeedback("复制失败")
+                return
+            }
+            sender.title = "已复制"
+            sender.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self, weak sender] in
+                sender?.title = "复制"
+                sender?.image = NSImage(systemSymbolName: "square.on.square", accessibilityDescription: nil)
+                if self?.selection?.id == snapshot.id { self?.hideSelectionBubble() }
+            }
+        } else {
+            hideSelectionBubble()
+            onSelectionAction?(action, snapshot)
+        }
+    }
+
+    @objc private func selectionReadClipboard() { onAction?("read_clipboard") }
+    @objc private func selectionOpenSettings() { onAction?("open_quick_read_settings") }
+    @objc private func selectionDisableApp() {
+        if let selection { onSelectionAction?(.disableApp, selection) }
     }
 
     // MARK: - Rendering
@@ -413,7 +561,10 @@ public final class QuickReadFloatingPanelController: NSObject {
             .foregroundColor: state.status == "error" ? NSColor.systemOrange : NSColor.white,
             .font: NSFont.systemFont(ofSize: state.status == "playing" ? 13 : 16, weight: .bold),
         ]
-        orbButton.attributedTitle = NSAttributedString(string: orbTitle, attributes: attrs)
+        orbButton.attributedTitle = NSAttributedString(string: state.status == "idle" ? "" : orbTitle, attributes: attrs)
+        orbButton.image = state.status == "idle" ? NSImage(systemSymbolName: "waveform", accessibilityDescription: nil) : nil
+        orbButton.imagePosition = state.status == "idle" ? .imageOnly : .noImage
+        orbButton.contentTintColor = .white
 
         if mode == .capsule {
             capsuleStack.frame = cardView.bounds
@@ -554,7 +705,11 @@ public final class QuickReadFloatingPanelController: NSObject {
     }
 
     private func ensureOnScreen() {
-        let clamped = clampOrigin(panel.frame.origin, size: panel.frame.size)
+        let frame = panel.frame
+        let midpoint = CGPoint(x: frame.midX, y: frame.midY)
+        let origin = NSScreen.screens.contains(where: { $0.frame.contains(midpoint) })
+            ? frame.origin : Self.defaultOrigin(size: frame.size)
+        let clamped = clampOrigin(origin, size: frame.size)
         panel.setFrameOrigin(clamped)
     }
 
@@ -605,20 +760,6 @@ public final class QuickReadFloatingPanelController: NSObject {
     }
 
     @objc private func handleReadFromHereClick() {
-        mode = .player
-        render()
-        onAction?("read_from_here")
-    }
-
-    @objc private func handleBubbleReadSelection() {
-        hideSelectionBubble()
-        mode = .player
-        render()
-        onAction?("read_selection")
-    }
-
-    @objc private func handleBubbleReadFromHere() {
-        hideSelectionBubble()
         mode = .player
         render()
         onAction?("read_from_here")
@@ -751,7 +892,8 @@ public final class QuickReadFloatingPanelController: NSObject {
     private func buildBubbleSubmenu() -> NSMenu {
         let menu = NSMenu()
         let options: [(String, String)] = [
-            ("off", "关闭（默认）"),
+            ("off", "关闭"),
+            ("all_apps", "所有支持的应用"),
             ("ai_apps_only", "仅 AI 应用"),
         ]
         for (val, label) in options {
@@ -864,6 +1006,10 @@ public final class QuickReadFloatingPanelController: NSObject {
     }
 }
 
+private final class OrbGlyphButton: NSButton {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 private final class OrbDragView: NSView {
     var onMouseDown: ((NSEvent) -> Void)?
     var onMouseDragged: ((NSEvent) -> Void)?
@@ -872,4 +1018,28 @@ private final class OrbDragView: NSView {
     override func mouseDown(with event: NSEvent) { onMouseDown?(event) }
     override func mouseDragged(with event: NSEvent) { onMouseDragged?(event) }
     override func mouseUp(with event: NSEvent) { onMouseUp?(event) }
+}
+
+private final class SelectionBarButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeAlways], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.09).cgColor
+    }
+
+    override func mouseExited(with event: NSEvent) { layer?.backgroundColor = nil }
+}
+
+private final class FeedbackButton: NSButton {
+    var callback: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    @objc func performCallback() { callback?() }
 }

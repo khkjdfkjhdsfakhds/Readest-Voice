@@ -240,6 +240,7 @@
     "allow-quick-read-play-earcon",
     "allow-quick-read-get-hotkey-status",
     "allow-quick-read-open-main-window",
+    "allow-quick-read-reveal-orb",
     "allow-optimize-cover-thumbnails",
     "allow-get-explorer-thumbnails-enabled",
     "allow-set-explorer-thumbnails-enabled",

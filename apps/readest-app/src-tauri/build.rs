@@ -70,6 +70,7 @@ fn main() {
             "quick_read_play_earcon",
             "quick_read_get_hotkey_status",
             "quick_read_open_main_window",
+            "quick_read_reveal_orb",
             "optimize_cover_thumbnails",
             "get_explorer_thumbnails_enabled",
             "set_explorer_thumbnails_enabled",

@@ -31,6 +31,13 @@ mod ffi {
 
     extern "C" {
         pub fn qr_mac_init();
+        pub fn qr_mac_reveal_orb();
+        pub fn qr_mac_ensure_orb_visible();
+        pub fn qr_mac_trigger_selection(
+            request: *const c_char,
+            mode: *const c_char,
+            token: *const c_char,
+        );
         pub fn qr_mac_set_callback(cb: Option<EventCallback>);
         pub fn qr_mac_trigger(
             request_id: *const c_char,
@@ -106,6 +113,7 @@ struct NativeEventEnvelope {
     engine: Option<String>,
     rate: Option<f64>,
     reason: Option<String>,
+    selection_token: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -115,6 +123,8 @@ struct BridgeInner {
     next_seq: u64,
     active_request_id: Option<String>,
     pending_payloads: VecDeque<QuickReadTriggerPayload>,
+    pending_navigation: bool,
+    pending_settings: std::collections::BTreeMap<String, String>,
 }
 
 pub struct QuickReadBridgeState {
@@ -146,7 +156,10 @@ impl QuickReadBridgeState {
         inner.pending_payloads.clear();
     }
 
-    pub fn enqueue_or_deliver(&self, payload: QuickReadTriggerPayload) -> Option<QuickReadTriggerPayload> {
+    pub fn enqueue_or_deliver(
+        &self,
+        payload: QuickReadTriggerPayload,
+    ) -> Option<QuickReadTriggerPayload> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.active_request_id.as_deref() != Some(payload.request_id.as_str()) {
             // Superseded by a newer trigger or stopped while AX extraction was in flight.
@@ -208,6 +221,20 @@ fn handle_native_event(app: &AppHandle, raw_json: &str) {
                 let c_id = CString::new(request_id).unwrap();
                 let c_mode = CString::new(mode).unwrap();
                 let c_text = evt.reason.as_deref().and_then(|s| CString::new(s).ok());
+                if let Some(token) = evt.selection_token {
+                    if matches!(mode, "selection" | "from_here") {
+                        if let Ok(token) = CString::new(token) {
+                            unsafe {
+                                ffi::qr_mac_trigger_selection(
+                                    c_id.as_ptr(),
+                                    c_mode.as_ptr(),
+                                    token.as_ptr(),
+                                )
+                            };
+                        }
+                    }
+                    return;
+                }
                 unsafe {
                     ffi::qr_mac_trigger(
                         c_id.as_ptr(),
@@ -243,6 +270,13 @@ fn handle_native_event(app: &AppHandle, raw_json: &str) {
             } else if action == "open_main_window" {
                 show_main_window(app);
                 return;
+            } else if action == "open_quick_read_settings" {
+                show_main_window(app);
+                let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !inner.frontend_ready {
+                    inner.pending_navigation = true;
+                    return;
+                }
             }
             let _ = app.emit_to(
                 "main",
@@ -273,6 +307,13 @@ fn handle_native_event(app: &AppHandle, raw_json: &str) {
         }
         "setting_changed" => {
             if let (Some(key), Some(val)) = (evt.setting_key, evt.setting_value) {
+                {
+                    let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if !inner.frontend_ready {
+                        inner.pending_settings.insert(key, val);
+                        return;
+                    }
+                }
                 let _ = app.emit_to(
                     "main",
                     QUICK_READ_SETTING_EVENT,
@@ -294,7 +335,7 @@ pub fn show_main_window(app: &AppHandle) {
 }
 
 pub fn init_if_voice_local(app: &AppHandle, voice_app_local: bool) {
-    if !voice_app_local {
+    if !voice_app_local || !is_voice_bundle(app) {
         return;
     }
     let _ = GLOBAL_APP_HANDLE.set(app.clone());
@@ -314,6 +355,32 @@ pub fn init_if_voice_local(app: &AppHandle, voice_app_local: bool) {
     log::info!("[quick_read] macOS native quick-read initialized");
 }
 
+pub fn is_voice_bundle(app: &AppHandle) -> bool {
+    cfg!(readest_voice_local) && app.config().identifier == "com.readest.voice.local"
+}
+
+pub fn ensure_orb_visible(app: &AppHandle) {
+    if !is_voice_bundle(app) {
+        return;
+    }
+    #[cfg(readest_voice_local)]
+    unsafe {
+        ffi::qr_mac_ensure_orb_visible()
+    };
+}
+
+#[tauri::command]
+pub fn quick_read_reveal_orb(app: AppHandle) -> Result<(), String> {
+    if !is_voice_bundle(&app) {
+        return Err("随手朗读仅适用于 Readest Voice".into());
+    }
+    #[cfg(readest_voice_local)]
+    unsafe {
+        ffi::qr_mac_reveal_orb()
+    };
+    Ok(())
+}
+
 pub fn shutdown() {
     #[cfg(readest_voice_local)]
     unsafe {
@@ -327,6 +394,27 @@ pub fn shutdown() {
 pub fn quick_read_ready(app: AppHandle) -> Result<(), String> {
     let state = app.state::<QuickReadBridgeState>();
     let pending = state.mark_ready_and_drain();
+    let (navigation, settings) = {
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            std::mem::take(&mut inner.pending_navigation),
+            std::mem::take(&mut inner.pending_settings),
+        )
+    };
+    for (key, value) in settings {
+        let _ = app.emit_to(
+            "main",
+            QUICK_READ_SETTING_EVENT,
+            serde_json::json!({ "key": key, "value": value }),
+        );
+    }
+    if navigation {
+        let _ = app.emit_to(
+            "main",
+            QUICK_READ_CONTROL_EVENT,
+            serde_json::json!({ "action": "open_quick_read_settings" }),
+        );
+    }
     for payload in pending {
         if !payload.text.is_empty() && payload.error_code.is_none() {
             playback_arbiter::claim_and_broadcast(&app, QUICK_READ_OWNER_ID);
@@ -388,7 +476,10 @@ pub fn quick_read_trigger(app: AppHandle, mode: String) -> Result<String, String
 }
 
 #[tauri::command]
-pub fn quick_read_extract_next_reply(app: AppHandle, next_reply_key: String) -> Result<String, String> {
+pub fn quick_read_extract_next_reply(
+    app: AppHandle,
+    next_reply_key: String,
+) -> Result<String, String> {
     let state = app.state::<QuickReadBridgeState>();
     let request_id = state.allocate_request_id();
     #[cfg(readest_voice_local)]
@@ -469,7 +560,7 @@ pub fn quick_read_open_main_window(app: AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{QuickReadBridgeState, QuickReadTriggerPayload};
+    use super::{NativeEventEnvelope, QuickReadBridgeState, QuickReadTriggerPayload};
 
     fn make_payload(id: &str, text: &str) -> QuickReadTriggerPayload {
         QuickReadTriggerPayload {
@@ -495,11 +586,29 @@ mod tests {
     }
 
     #[test]
+    fn native_selection_events_accept_one_time_tokens_and_legacy_service_text() {
+        let selection: NativeEventEnvelope = serde_json::from_value(serde_json::json!({
+            "event": "trigger_requested", "action": "from_here", "selectionToken": "snapshot-123"
+        }))
+        .unwrap();
+        assert_eq!(selection.selection_token.as_deref(), Some("snapshot-123"));
+        assert!(selection.reason.is_none());
+        let service: NativeEventEnvelope = serde_json::from_value(serde_json::json!({
+            "event": "trigger_requested", "action": "selection", "reason": "service selection"
+        }))
+        .unwrap();
+        assert!(service.selection_token.is_none());
+        assert_eq!(service.reason.as_deref(), Some("service selection"));
+    }
+
+    #[test]
     fn superseded_extraction_is_dropped() {
         let state = QuickReadBridgeState::default();
         let id1 = state.allocate_request_id();
         let id2 = state.allocate_request_id();
-        assert!(state.enqueue_or_deliver(make_payload(&id1, "old")).is_none());
+        assert!(state
+            .enqueue_or_deliver(make_payload(&id1, "old"))
+            .is_none());
         let drained = state.mark_ready_and_drain();
         assert!(drained.is_empty());
 
@@ -511,10 +620,14 @@ mod tests {
     fn cold_start_buffers_only_latest_trigger_until_ready() {
         let state = QuickReadBridgeState::default();
         let id1 = state.allocate_request_id();
-        assert!(state.enqueue_or_deliver(make_payload(&id1, "first")).is_none());
+        assert!(state
+            .enqueue_or_deliver(make_payload(&id1, "first"))
+            .is_none());
 
         let id2 = state.allocate_request_id();
-        assert!(state.enqueue_or_deliver(make_payload(&id2, "second")).is_none());
+        assert!(state
+            .enqueue_or_deliver(make_payload(&id2, "second"))
+            .is_none());
 
         let drained = state.mark_ready_and_drain();
         assert_eq!(drained.len(), 1);
@@ -525,7 +638,9 @@ mod tests {
     fn stop_after_buffering_clears_cold_start_queue() {
         let state = QuickReadBridgeState::default();
         let id1 = state.allocate_request_id();
-        assert!(state.enqueue_or_deliver(make_payload(&id1, "buffered")).is_none());
+        assert!(state
+            .enqueue_or_deliver(make_payload(&id1, "buffered"))
+            .is_none());
         state.clear_active_request();
         let drained = state.mark_ready_and_drain();
         assert!(drained.is_empty());
@@ -537,6 +652,8 @@ mod tests {
         let id1 = state.allocate_request_id();
         state.mark_ready_and_drain();
         state.clear_active_request();
-        assert!(state.enqueue_or_deliver(make_payload(&id1, "late")).is_none());
+        assert!(state
+            .enqueue_or_deliver(make_payload(&id1, "late"))
+            .is_none());
     }
 }

@@ -767,6 +767,8 @@ pub fn run() {
             macos::quick_read::quick_read_get_hotkey_status,
             #[cfg(target_os = "macos")]
             macos::quick_read::quick_read_open_main_window,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_reveal_orb,
             cover_thumbnail::optimize_cover_thumbnails,
             #[cfg(target_os = "windows")]
             windows::get_explorer_thumbnails_enabled,
@@ -1318,6 +1320,7 @@ pub fn run() {
                     // `has_visible_windows: false` (a persistent floating Quick-Read
                     // NSPanel keeps `has_visible_windows` true even when `main` is hidden).
                     tauri::RunEvent::Reopen { .. } => {
+                        macos::quick_read::ensure_orb_visible(app_handle);
                         if let Some(window) = app_handle.get_webview_window("main") {
                             let is_visible = window.is_visible().unwrap_or(false);
                             if should_restore_main_window_on_reopen(is_visible) {

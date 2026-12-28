@@ -32,6 +32,11 @@ import { useSearchPlaceholder } from '../hooks/useSearchPlaceholder';
 import SettingsMenu from './SettingsMenu';
 import ImportMenu from './ImportMenu';
 import LibrarySearchOptionsMenu from './LibrarySearchOptionsMenu';
+import { isTauriAppPlatform } from '@/services/environment';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
+import { getOSPlatform } from '@/utils/misc';
+import { useQuickReadSettings } from '@/services/tts/quickRead/useQuickReadSettings';
+import { updateQuickReadSettings } from '@/services/tts/quickRead/settings';
 import ViewMenu from './ViewMenu';
 
 interface LibraryHeaderProps {
@@ -80,6 +85,8 @@ const LibraryHeader: React.FC<LibraryHeaderProps> = ({
   onSearchTargetChange,
 }) => {
   const _ = useTranslation();
+  const showQuickReadOrb = isVoiceAppLocal() && isTauriAppPlatform() && getOSPlatform() === 'macos';
+  const { orbVisible } = useQuickReadSettings(showQuickReadOrb);
   const { appService } = useEnv();
   const { systemUIVisible, statusBarHeight } = useThemeStore();
   const currentBookshelf = useLibraryStore((s) => s.currentBookshelf);
@@ -454,6 +461,28 @@ const LibraryHeader: React.FC<LibraryHeaderProps> = ({
           </div>
         ) : (
           <div className='flex h-full items-center gap-x-2 sm:gap-x-4'>
+            {showQuickReadOrb && (
+              <button
+                type='button'
+                aria-pressed={orbVisible}
+                title={orbVisible ? '隐藏悬浮球' : '显示悬浮球'}
+                className={clsx(
+                  'exclude-title-bar-mousedown btn btn-sm h-8 min-h-8 shrink-0 rounded-full whitespace-nowrap',
+                  orbVisible ? 'btn-primary' : 'btn-outline',
+                )}
+                onClick={() => {
+                  if (orbVisible) {
+                    updateQuickReadSettings({ orbVisible: false });
+                  } else {
+                    void import('@tauri-apps/api/core')
+                      .then(({ invoke }) => invoke('quick_read_reveal_orb'))
+                      .catch(() => window.alert('无法显示悬浮球'));
+                  }
+                }}
+              >
+                <span aria-hidden='true'>◉</span>悬浮球
+              </button>
+            )}
             <Dropdown
               label={_('View Menu')}
               className='exclude-title-bar-mousedown dropdown-bottom dropdown-end'

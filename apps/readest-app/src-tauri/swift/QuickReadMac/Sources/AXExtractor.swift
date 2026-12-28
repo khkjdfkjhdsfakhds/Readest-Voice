@@ -717,6 +717,7 @@ public struct SourceSnapshot {
     public let mouseLocation: CGPoint
     public let pasteboardChangeCount: Int
     public let capturedAt: Date
+    var capturedSelectionRange: CFRange? = nil
 }
 
 public final class AXExtractor {
@@ -730,6 +731,71 @@ public final class AXExtractor {
     private var lastTurns: [AXCollectedTurn] = []
 
     public init() {}
+
+    private let selectionQueue = DispatchQueue(label: "com.readest.voice.quickread.selection", qos: .userInteractive)
+
+    func prewarmSelection(pid: pid_t, bundleId: String) {
+        guard AXExtractionRules.knownElectronBundles.contains(bundleId) else { return }
+        selectionQueue.async {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.08)
+            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+    }
+
+    func captureFastSelection(pid: pid_t, bundleId: String, name: String, cursor: CGPoint,
+                              rightClick: Bool, previous: SelectionActionSnapshot? = nil,
+                              completion: @escaping (SelectionActionSnapshot?) -> Void) {
+        let deadline = Date().addingTimeInterval(0.31)
+        selectionQueue.async {
+            let result = self.fastSelection(pid: pid, bundleId: bundleId, name: name, cursor: cursor,
+                                            rightClick: rightClick, previous: previous, deadline: deadline)
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func fastSelection(pid: pid_t, bundleId: String, name: String, cursor: CGPoint,
+                               rightClick: Bool, previous: SelectionActionSnapshot?, deadline: Date) -> SelectionActionSnapshot? {
+        guard Date() < deadline else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.045)
+        guard let window = axElement(app, kAXFocusedWindowAttribute) else { return nil }
+        let focused = axElement(app, kAXFocusedUIElementAttribute)
+        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        if rightClick, let previous,
+           previous.pid == pid, previous.matchesRightClick(at: CGPoint(x: cursor.x, y: primaryHeight - cursor.y), window: window) {
+            let role = focused.flatMap { axString($0, kAXRoleAttribute) }
+            if role == nil || role == "AXMenu" || role == "AXMenuItem" {
+                return SelectionActionSnapshot(pid: pid, bundleId: bundleId, appName: name, text: previous.text,
+                                               window: window, anchor: previous.anchor, bounds: previous.bounds,
+                                               selectedRange: previous.selectedRange, cursor: cursor, rightClick: true)
+            }
+        }
+        guard let focused else { return nil }
+        var ancestor: AXUIElement? = focused
+        for _ in 0..<12 {
+            guard let element = ancestor else { break }
+            guard Date() < deadline, let role = axString(element, kAXRoleAttribute) else { return nil }
+            if ["AXTextField", "AXComboBox", "AXSearchField", "AXSecureTextField"].contains(role) ||
+                axString(element, kAXSubroleAttribute) == "AXSecureTextField" ||
+                ((role == "AXTextArea" || role == "AXWebArea") &&
+                    (isElementEditable(element) || axRawAttr(element, "AXEditable") as? Bool == true)) { return nil }
+            if role == "AXWindow" { break }
+            ancestor = axElement(element, kAXParentAttribute)
+        }
+        guard Date() < deadline else { return nil }
+        var anchor = focused
+        var text = readSelectedText(from: focused)
+        if text == nil, let web = findShallowWebArea(window, maxDepth: 10, budget: 150, deadline: deadline),
+           Date() < deadline, !isElementEditable(web), axRawAttr(web, "AXEditable") as? Bool != true {
+            anchor = web
+            text = readSelectedText(from: web)
+        }
+        guard Date() < deadline, let text, text.lazy.filter({ !$0.isWhitespace }).prefix(2).count == 2 else { return nil }
+        let bounds = readSelectionBounds(from: anchor)
+        return SelectionActionSnapshot(pid: pid, bundleId: bundleId, appName: name, text: text,
+                                       window: window, anchor: anchor, bounds: bounds, selectedRange: selectedRange(from: anchor), cursor: cursor, rightClick: rightClick)
+    }
 
     public func clearCachedTurns() {
         lastTranscriptLock.lock()
@@ -753,14 +819,14 @@ public final class AXExtractor {
 
     /// Lightweight main-thread source identity capture BEFORE any panel activates or expands.
     /// Avoids multi-node AX tree walks on the AppKit main thread so clicking buttons never stalls.
-    public func captureSnapshot(requestId: String, clipboardTracker: ClipboardChangeTracker) -> SourceSnapshot {
+    public func captureSnapshot(requestId: String, clipboardTracker: ClipboardChangeTracker, fallbackApp: NSRunningApplication? = nil) -> SourceSnapshot {
         let mouse = NSEvent.mouseLocation
         let pbSnap = clipboardTracker.snapshot()
         let myPid = ProcessInfo.processInfo.processIdentifier
 
         var targetApp = NSWorkspace.shared.frontmostApplication
         if targetApp?.processIdentifier == myPid {
-            targetApp = nil
+            targetApp = fallbackApp
         }
 
         let pid = targetApp?.processIdentifier ?? 0
@@ -1038,7 +1104,7 @@ public final class AXExtractor {
         }
 
         // Try extracting structured main content by app-specific strategy
-        let (preceding, following) = readSelectionContext(from: anchorElement)
+        let (preceding, following) = readSelectionContext(from: anchorElement, capturedRange: snapshot.capturedSelectionRange)
         let extracted: (output: AXExtractionOutput, extractorName: String)?
 
         if snapshot.bundleId == "com.google.antigravity" {
@@ -1525,17 +1591,16 @@ public final class AXExtractor {
         )
     }
 
-    private func findShallowWebArea(_ root: AXUIElement, maxDepth: Int, budget: Int) -> AXUIElement? {
+    private func findShallowWebArea(_ root: AXUIElement, maxDepth: Int, budget: Int,
+                                    deadline: Date = .distantFuture) -> AXUIElement? {
         var queue: [(AXUIElement, Int)] = [(root, 0)]
-        var visited = 0
-        while !queue.isEmpty && visited < budget {
-            let (el, d) = queue.removeFirst()
-            visited += 1
-            if axString(el, kAXRoleAttribute) == "AXWebArea" {
-                return el
-            }
-            if d < maxDepth, let ch = axChildren(el) {
-                for c in ch { queue.append((c, d + 1)) }
+        var index = 0
+        while index < queue.count && Date() < deadline {
+            let (element, depth) = queue[index]
+            index += 1
+            if axString(element, kAXRoleAttribute) == "AXWebArea" { return element }
+            if depth < maxDepth, queue.count < budget, let children = axChildren(element) {
+                queue.append(contentsOf: children.prefix(budget - queue.count).map { ($0, depth + 1) })
             }
         }
         return nil
@@ -1574,15 +1639,16 @@ public final class AXExtractor {
         return nil
     }
 
-    private func readSelectionContext(from el: AXUIElement?) -> (String?, String?) {
+    private func selectedRange(from element: AXUIElement) -> CFRange? {
+        guard let raw = axRawAttr(element, kAXSelectedTextRangeAttribute), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        return AXValueGetValue(raw as! AXValue, .cfRange, &range) ? range : nil
+    }
+
+    private func readSelectionContext(from el: AXUIElement?, capturedRange: CFRange? = nil) -> (String?, String?) {
         guard let el = el else { return (nil, nil) }
         guard let full = axString(el, kAXValueAttribute), !full.isEmpty else { return (nil, nil) }
-        var rangeVal: AnyObject?
-        guard AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeVal) == .success,
-              let rv = rangeVal,
-              CFGetTypeID(rv as CFTypeRef) == AXValueGetTypeID() else { return (nil, nil) }
-        var cfRange = CFRange(location: 0, length: 0)
-        guard AXValueGetValue(rv as! AXValue, .cfRange, &cfRange),
+        guard let cfRange = capturedRange ?? selectedRange(from: el),
               cfRange.location >= 0, cfRange.length >= 0 else { return (nil, nil) }
         let ns = full as NSString
         guard cfRange.location <= ns.length else { return (nil, nil) }

@@ -85,19 +85,20 @@ Strictly isolated behind `isVoiceAppLocal()` / `cfg(readest_voice_local)` and `m
 - **Native macOS AppKit Module (`apps/readest-app/src-tauri/swift/QuickReadMac/`)**:
   - `Models.swift`: JSON event/state structs and `ClipboardChangeTracker` (polls `NSPasteboard.changeCount` only; never passively reads clipboard contents).
   - `AXExtractor.swift`: `AXExtractionRules` + live Accessibility tree extractor implementing Edge-style forward reading from a selection/anchor to the end of the current AI reply, skipping sidebars, composers, toolbars, `sr-only` labels (`您说` / `智能体说`), standalone metadata timestamps, and multi-line code blocks. Supports Antigravity, Codex, and general Mac apps (`maxDepth: 64`, `budget: 6000`).
-  - `FloatingPanel.swift`: single non-activating `NSPanel` (`44×44` draggable orb, `288×52` action capsule, `372×184` mini-player with 2-line wrapped subtitle, explicit right-edge icon/progress alignment, plus optional default-OFF selection bubble).
-  - `HotkeysAndServices.swift`: Carbon global hotkeys (`⌃⇧⌘1`, `⌃⇧⌘2`, `⌃⇧⌘Space`, `⌃⇧⌘.`), `NSServices` provider (paired with `Info-macos-voice.plist`), sleep/audio-route auto-pause, and optional `AXObserver` selection bubble.
+  - FloatingPanel.swift hosts the draggable orb, capsule, player, and separate seven-action selection bar. The bar and orb use non-activating windows.
+  - HotkeysAndServices.swift combines passive mouse/key monitors with AXObserver notifications. Selection probes run separately from full extraction and skip editors, password fields, terminals, and disabled apps. System Services accept modern and legacy plain-text types.
+  - GeminiRouter.swift checks the destination and composer, preserves existing drafts, reads back the filled prompt, and restores saved pasteboard formats when it still owns the temporary contents.
   - `StatusBarAndBridge.swift`: `NSStatusItem` menu (`读这段文字`, `从这里开始读`, `读剪贴板`, voice switcher, Accessibility status, `展开悬浮播放条`), optional earcon, and `@_cdecl` C ABI exports.
   - `Tests/AXRulesTest.swift`: 11 unit tests for extraction rules and normalized-whitespace offset mapping.
 - **Rust Bridge & Playback Arbiter (`apps/readest-app/src-tauri/src/`)**:
   - `playback_arbiter.rs`: app-wide playback ownership coordinator (`claim_playback_owner`, `release_playback_owner`, `playback-yield` events) so Quick-Read and book reading never overlap.
-  - `macos/quick_read.rs`: monotonic `request_id`, `quick_read_ready` cold-start queue, targeted `app.emit_to("main", ...)`, cache clearing on `stop`, and `build.rs` compilation of `libQuickReadMac.a`.
-  - `lib.rs`: checks `main` window visibility directly on `RunEvent::Reopen` so Dock reopen restores the main window even while the floating orb/player is visible.
+  - `macos/quick_read.rs`: one-time selection snapshot token, monotonic `request_id`, `quick_read_ready` cold-start queue, targeted `app.emit_to("main", ...)`, cache clearing on `stop`, and `build.rs` compilation of `libQuickReadMac.a`.
+  - `lib.rs`: checks `main` window visibility directly on `RunEvent::Reopen` so Dock reopen restores the main window even while the floating orb/player is visible. Reopen also repositions the enabled orb.
 - **TypeScript Core & UI (`apps/readest-app/src/`)**:
   - `services/tts/voicePolicy.ts`: fail-closed voice resolver filtering deleted/disabled services and recognizing bare Edge Neural IDs.
   - `services/tts/quickRead/{types,textCleaner,QuickReadController}.ts`: text cleaner and streaming controller enforcing strict cloud confirmation, immutable target snapshots on mid-request voice switches, in-memory decoded PCM caching (0 extra synthesis on speed change / pause / reread), `WebAudioPlayer` clock verification before cloud lookahead, auto-pause across all active/in-flight states, and zero silent fallback from local offline engines to cloud.
   - `components/QuickReadBridge.tsx`: mounted inside `<AuthProvider>` strictly on the `main` window; dynamically imports `TTSSessionManager` (avoids SSR `jieba-wasm` error) and discovers local-only MLX voices for the menu bar/orb.
-  - `components/QuickReadDrawer.tsx` & `components/settings/TTSPanel.tsx`: full-text drawer and macOS Quick-Read settings section.
+  - `components/QuickReadDrawer.tsx` & `components/settings/TTSPanel.tsx`: full-text drawer and macOS Quick-Read settings section. The settings store also feeds the library orb toggle and syncs native changes.
 
 ---
 
@@ -134,7 +135,9 @@ NEXT_PUBLIC_VOICE_APP_LOCAL=true cargo test --manifest-path apps/readest-app/src
 ~/.local/share/koodo-local-tts/.venv/bin/python -m unittest discover -s tools/local-tts-hub/tests
 
 # 7. Build standalone Readest Voice.app (macOS)
-pnpm --filter @readest/readest-app build:macos-voice
+pnpm --filter @readest/readest-app install:macos-voice
+bash apps/readest-app/scripts/test-quick-read-macos.sh
+bash apps/readest-app/scripts/tests/install-macos-voice.test.sh
 
 # 8. Build signed standalone Readest-Voice-arm64.apk (Android arm64)
 pnpm --filter @readest/readest-app build:android-voice

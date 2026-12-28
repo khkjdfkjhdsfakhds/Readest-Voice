@@ -161,13 +161,25 @@ public final class QuickReadServicesProvider: NSObject {
         super.init()
     }
 
+    private func serviceText(_ pboard: NSPasteboard) -> String? {
+        for type in [NSPasteboard.PasteboardType.string, .init("NSPasteboardTypeString"), .init("NSStringPboardType")] {
+            if let text = pboard.string(forType: type), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+
     @objc public func readSelectionService(
         _ pboard: NSPasteboard,
         userData: String?,
         error: AutoreleasingUnsafeMutablePointer<NSString?>?
     ) {
-        let text = pboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        onReadSelection(text?.isEmpty == true ? nil : text)
+        guard let text = serviceText(pboard) else {
+            error?.pointee = "服务未收到选中文字。"
+            return
+        }
+        onReadSelection(text)
     }
 
     @objc public func readFromHereService(
@@ -175,8 +187,11 @@ public final class QuickReadServicesProvider: NSObject {
         userData: String?,
         error: AutoreleasingUnsafeMutablePointer<NSString?>?
     ) {
-        let text = pboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        onReadFromHere(text?.isEmpty == true ? nil : text)
+        guard let text = serviceText(pboard) else {
+            error?.pointee = "服务未收到选中文字。"
+            return
+        }
+        onReadFromHere(text)
     }
 }
 
@@ -283,159 +298,160 @@ public final class SystemAudioAndSleepMonitor {
     }
 }
 
-// MARK: - Optional Read-Only AXObserver Selection Bubble Monitor (Default OFF)
-// NEVER simulates Cmd+C, NEVER reads clipboard text, NEVER triggers TTS or network.
+// MARK: - Passive selection detection
 
-public final class SelectionBubbleMonitor {
+final class SelectionBubbleMonitor {
+    private let extractor: AXExtractor
+    private let show: (SelectionActionSnapshot) -> Void
+    private let hide: () -> Void
+    private let containsPanel: (CGPoint) -> Bool
+    private var settings = QuickReadSettings.default
     private var observer: AXObserver?
-    private var observedPid: pid_t = 0
-    private var debounceWork: DispatchWorkItem?
-    private var lastSelectionFingerprint: String = ""
-    private var mode: String = "off" // "off" | "ai_apps_only" | "manual"
-    private var aiBundleIds: Set<String> = Set(QuickReadSettings.default.aiBundleIds)
-    private var appSwitchObserver: NSObjectProtocol?
-    private let onShowBubble: (CGRect) -> Void
-    private let onHideBubble: () -> Void
+    private var activation: NSObjectProtocol?
+    private var monitors: [Any] = []
+    private var pending: DispatchWorkItem?
+    private var generation = 0
+    private var suppressedUntil = Date.distantPast
+    private var lastRightClick = Date.distantPast
+    private var lastSelection: SelectionActionSnapshot?
 
-    public init(
-        onShowBubble: @escaping (CGRect) -> Void,
-        onHideBubble: @escaping () -> Void
-    ) {
-        self.onShowBubble = onShowBubble
-        self.onHideBubble = onHideBubble
+    init(extractor: AXExtractor, show: @escaping (SelectionActionSnapshot) -> Void,
+         hide: @escaping () -> Void, containsPanel: @escaping (CGPoint) -> Bool) {
+        self.extractor = extractor
+        self.show = show
+        self.hide = hide
+        self.containsPanel = containsPanel
     }
 
-    public func configure(mode: String, aiBundleIds: [String]) {
-        self.mode = mode
-        self.aiBundleIds = Set(aiBundleIds)
-        if mode != "ai_apps_only" {
-            stop()
-            onHideBubble()
-        } else {
-            start()
-        }
+    private func eligible(_ app: NSRunningApplication) -> Bool {
+        guard settings.selectionBubbleMode != "off", let id = app.bundleIdentifier,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+              !AXExtractionRules.terminalBundles.contains(id),
+              !settings.disabledBubbleBundleIds.contains(id) else { return false }
+        return settings.selectionBubbleMode == "all_apps" || settings.aiBundleIds.contains(id)
     }
 
-    public func start() {
-        guard appSwitchObserver == nil else { return }
-        appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            self?.onHideBubble()
-            self?.lastSelectionFingerprint = ""
-            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
-                self?.attachIfEligible(app)
+    func configure(_ next: QuickReadSettings) {
+        let changed = next.selectionBubbleMode != settings.selectionBubbleMode ||
+            next.aiBundleIds != settings.aiBundleIds || next.disabledBubbleBundleIds != settings.disabledBubbleBundleIds
+        settings = next
+        guard next.selectionBubbleMode != "off" else { stop(); return }
+        if activation == nil {
+            activation = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { [weak self] _ in self?.attach() }
+            let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseUp, .scrollWheel, .keyDown]
+            if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] in self?.handle($0) }) {
+                monitors.append(global)
             }
-        }
-        if let front = NSWorkspace.shared.frontmostApplication {
-            attachIfEligible(front)
-        }
-    }
-
-    public func stop() {
-        debounceWork?.cancel()
-        debounceWork = nil
-        detachObserver()
-        if let o = appSwitchObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(o)
-            appSwitchObserver = nil
+            if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
+                self?.handle(event)
+                return event
+            }) { monitors.append(local) }
+            attach()
+        } else if changed || observer == nil {
+            attach()
         }
     }
 
-    private func attachIfEligible(_ app: NSRunningApplication) {
-        detachObserver()
-        guard mode == "ai_apps_only",
-              AXExtractor.isAccessibilityTrusted(prompt: false),
-              let bid = app.bundleIdentifier,
-              bid != Bundle.main.bundleIdentifier,
-              aiBundleIds.contains(bid) else {
-            return
-        }
+    func stop() {
+        dismiss()
+        detach()
+        if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
+        activation = nil
+        monitors.forEach(NSEvent.removeMonitor)
+        monitors.removeAll()
+    }
 
+    private func dismiss() {
+        generation += 1
+        pending?.cancel()
+        pending = nil
+        lastSelection = nil
+        hide()
+    }
+
+    private func detach() {
+        if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
+        observer = nil
+    }
+
+    private func attach() {
+        dismiss()
+        detach()
+        guard let app = NSWorkspace.shared.frontmostApplication, eligible(app), AXExtractor.isAccessibilityTrusted() else { return }
         let pid = app.processIdentifier
-        var obs: AXObserver?
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let err = AXObserverCreate(pid, { _, element, _, refcon in
-            guard let refcon = refcon else { return }
-            let monitor = Unmanaged<SelectionBubbleMonitor>.fromOpaque(refcon).takeUnretainedValue()
-            monitor.scheduleSelectionCheck(element: element)
-        }, &obs)
-        guard err == .success, let obs = obs else { return }
-
-        let axApp = AXUIElementCreateApplication(pid)
-        AXObserverAddNotification(obs, axApp, kAXSelectedTextChangedNotification as CFString, selfPtr)
-        AXObserverAddNotification(obs, axApp, kAXFocusedUIElementChangedNotification as CFString, selfPtr)
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-        self.observer = obs
-        self.observedPid = pid
-    }
-
-    private func detachObserver() {
-        if let obs = observer {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-            observer = nil
+        extractor.prewarmSelection(pid: pid, bundleId: app.bundleIdentifier ?? "")
+        var created: AXObserver?
+        guard AXObserverCreate(pid, { _, _, notification, ref in
+            guard let ref else { return }
+            let monitor = Unmanaged<SelectionBubbleMonitor>.fromOpaque(ref).takeUnretainedValue()
+            if notification as String == kAXFocusedUIElementChangedNotification {
+                monitor.dismiss()
+            } else if Date() >= monitor.suppressedUntil {
+                monitor.schedule(rightClick: false)
+            }
+        }, &created) == .success, let created else { return }
+        observer = created
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.08)
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        for name in [kAXSelectedTextChangedNotification, kAXFocusedUIElementChangedNotification] {
+            AXObserverAddNotification(created, element, name as CFString, context)
         }
-        observedPid = 0
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
     }
 
-    private func scheduleSelectionCheck(element: AXUIElement) {
-        debounceWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.checkSelectionStability(element: element)
-        }
-        debounceWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
-    }
-
-    private func checkSelectionStability(element: AXUIElement) {
-        guard mode == "ai_apps_only" else { return }
-        AXUIElementSetMessagingTimeout(element, 0.2)
-
-        var roleVal: AnyObject?
-        var subroleVal: AnyObject?
-        _ = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleVal)
-        _ = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleVal)
-        let role = roleVal as? String ?? ""
-        let subrole = subroleVal as? String ?? ""
-
-        // Never show bubble inside editable fields, passwords, or terminals
-        if subrole == "AXSecureTextField" || role == "AXTextField" || role == "AXComboBox" || role == "AXSearchField" {
-            onHideBubble()
+    private func handle(_ event: NSEvent) {
+        if event.type == .keyDown && event.keyCode != 53 {
+            if event.modifierFlags.contains(.shift) && [115, 116, 119, 121, 123, 124, 125, 126].contains(event.keyCode) {
+                suppressedUntil = .distantPast
+                schedule(rightClick: false)
+            }
             return
         }
-        if role == "AXTextArea" {
-            var settable: DarwinBoolean = false
-            if AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue {
-                onHideBubble()
-                return
+        switch event.type {
+        case .leftMouseUp, .rightMouseUp:
+            guard !containsPanel(NSEvent.mouseLocation) else { return }
+            if observer == nil { attach() }
+            suppressedUntil = .distantPast
+            if event.type == .rightMouseUp { lastRightClick = Date() }
+            schedule(rightClick: event.type == .rightMouseUp)
+        case .leftMouseDown, .scrollWheel, .keyDown:
+            if event.type == .leftMouseDown && containsPanel(NSEvent.mouseLocation) { return }
+            suppressedUntil = Date().addingTimeInterval(0.4)
+            dismiss()
+        default: break
+        }
+    }
+
+    private func schedule(rightClick: Bool) {
+        guard NSEvent.pressedMouseButtons & 1 == 0, AXExtractor.isAccessibilityTrusted(),
+              let app = NSWorkspace.shared.frontmostApplication, eligible(app), let id = app.bundleIdentifier else { return }
+        pending?.cancel()
+        generation += 1
+        let sequence = generation
+        let pid = app.processIdentifier
+        let name = app.localizedName ?? id
+        let cursor = NSEvent.mouseLocation
+        let rightClick = rightClick || Date().timeIntervalSince(lastRightClick) < 0.2
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == sequence else { return }
+            self.extractor.captureFastSelection(pid: pid, bundleId: id, name: name, cursor: cursor, rightClick: rightClick, previous: self.lastSelection) { [weak self] snapshot in
+                guard let self, self.generation == sequence,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                self.lastSelection = snapshot
+                if let snapshot {
+                    self.show(snapshot)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+                        if self?.lastSelection?.id == snapshot.id { self?.lastSelection = nil }
+                    }
+                } else {
+                    self.hide()
+                }
             }
         }
-
-        // Read selection length & bounds ONLY (never copy, never send to TTS)
-        var selVal: AnyObject?
-        var selLen = 0
-        if AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &selVal) == .success,
-           let s = selVal as? String {
-            selLen = s.trimmingCharacters(in: .whitespacesAndNewlines).count
-        }
-        guard selLen >= 2 else {
-            onHideBubble()
-            lastSelectionFingerprint = ""
-            return
-        }
-
-        let mouse = NSEvent.mouseLocation
-        let fp = "\(observedPid):\(selLen):\(Int(mouse.x / 24)):\(Int(mouse.y / 24))"
-        guard fp != lastSelectionFingerprint else { return }
-        lastSelectionFingerprint = fp
-
-        let anchorRect = CGRect(x: mouse.x - 8, y: mouse.y - 46, width: 16, height: 16)
-        onShowBubble(anchorRect)
-    }
-
-    deinit {
-        stop()
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.055, execute: work)
     }
 }

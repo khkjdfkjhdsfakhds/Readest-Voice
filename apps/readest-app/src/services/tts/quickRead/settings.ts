@@ -1,0 +1,125 @@
+import { DEFAULT_QUICK_READ_SETTINGS as defaults, type QuickReadSettings } from './types';
+
+const key = 'readestVoiceQuickReadSettings';
+const object = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+const ids = (value: unknown, fallback: string[] = []) => [
+  ...new Set(
+    Array.isArray(value)
+      ? value.filter((id): id is string => typeof id === 'string' && /^[a-zA-Z0-9_.-]+$/.test(id))
+      : fallback,
+  ),
+];
+
+export function normalizeQuickReadSettings(raw: unknown): QuickReadSettings {
+  const value = object(raw);
+  const prompts = object(value['geminiPromptTemplates']);
+  const prompt = (name: keyof QuickReadSettings['geminiPromptTemplates']) => {
+    const text = prompts[name];
+    return typeof text === 'string' && text.trim() ? text : defaults.geminiPromptTemplates[name];
+  };
+  const bool = (name: 'orbVisible' | 'skipCodeBlocks' | 'earconEnabled' | 'geminiAutoSubmit') =>
+    typeof value[name] === 'boolean' ? value[name] : defaults[name];
+  const mode = value['selectionBubbleMode'];
+  return {
+    orbVisible: bool('orbVisible'),
+    selectionBubbleMode:
+      mode === 'manual' || mode === 'off'
+        ? 'off'
+        : mode === 'ai_apps_only'
+          ? mode
+          : defaults.selectionBubbleMode,
+    skipCodeBlocks: bool('skipCodeBlocks'),
+    earconEnabled: bool('earconEnabled'),
+    cloudConfirmThreshold:
+      typeof value['cloudConfirmThreshold'] === 'number' &&
+      Number.isSafeInteger(value['cloudConfirmThreshold']) &&
+      value['cloudConfirmThreshold'] > 0
+        ? value['cloudConfirmThreshold']
+        : defaults.cloudConfirmThreshold,
+    aiBundleIds: ids(value['aiBundleIds'], defaults.aiBundleIds),
+    disabledBubbleBundleIds: ids(value['disabledBubbleBundleIds']),
+    geminiTarget:
+      value['geminiTarget'] === 'web_app' || value['geminiTarget'] === 'native_app'
+        ? value['geminiTarget']
+        : defaults.geminiTarget,
+    geminiAutoSubmit: bool('geminiAutoSubmit'),
+    geminiPromptTemplates: {
+      explain: prompt('explain'),
+      translate: prompt('translate'),
+      summarize: prompt('summarize'),
+    },
+  };
+}
+
+export const defaultQuickReadSnapshot = normalizeQuickReadSettings(null);
+let current: QuickReadSettings | undefined;
+const listeners = new Set<() => void>();
+export function getQuickReadSettings(): QuickReadSettings {
+  if (current) return current;
+  if (typeof window === 'undefined') return defaultQuickReadSnapshot;
+  try {
+    current = normalizeQuickReadSettings(JSON.parse(window.localStorage.getItem(key) ?? 'null'));
+  } catch {
+    current = defaultQuickReadSnapshot;
+  }
+  return current;
+}
+
+export function subscribeQuickReadSettings(listener: () => void) {
+  if (listeners.size === 0 && typeof window !== 'undefined') {
+    window.addEventListener('storage', syncStoredSettings);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0 && typeof window !== 'undefined') {
+      window.removeEventListener('storage', syncStoredSettings);
+      current = undefined;
+    }
+  };
+}
+
+function syncStoredSettings(event: StorageEvent) {
+  if (event.storageArea !== window.localStorage || (event.key !== null && event.key !== key))
+    return;
+  const previous = current;
+  current = undefined;
+  if (JSON.stringify(getQuickReadSettings()) === JSON.stringify(previous)) return;
+  listeners.forEach((listener) => listener());
+}
+
+export function updateQuickReadSettings(patch: Partial<QuickReadSettings>) {
+  const previous = getQuickReadSettings();
+  const next = normalizeQuickReadSettings({ ...previous, ...patch });
+  const json = JSON.stringify(next);
+  if (json === JSON.stringify(previous)) return;
+  try {
+    localStorage.setItem(key, json);
+  } catch {
+    window.alert('无法保存随手朗读设置。本次运行期间仍会应用修改。');
+  }
+  current = next;
+  listeners.forEach((listener) => listener());
+}
+
+export function parseNativeSettingChange(
+  key: string,
+  value: string,
+): Partial<QuickReadSettings> | null {
+  if (key === 'orbVisible' || key === 'skipCodeBlocks' || key === 'earconEnabled') {
+    return value === 'true' || value === 'false' ? { [key]: value === 'true' } : null;
+  }
+  if (key === 'selectionBubbleMode' && ['off', 'ai_apps_only', 'all_apps'].includes(value)) {
+    return { selectionBubbleMode: value as QuickReadSettings['selectionBubbleMode'] };
+  }
+  if (key === 'disabledBubbleBundleIds') {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return Array.isArray(parsed) ? { disabledBubbleBundleIds: ids(parsed) } : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}

@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Foundation
 
 // MARK: - Block & Extraction Models (JSON-compatible with Rust & TypeScript)
@@ -151,7 +152,7 @@ public struct QuickReadPanelState: Codable {
     public var clipboardCharEstimate: Int
     public var clipboardAgeSec: Double?
     public var orbVisible: Bool
-    public var selectionBubbleMode: String // "off" | "ai_apps_only" | "manual"
+    public var selectionBubbleMode: String // "off" | "ai_apps_only" | "all_apps"
     public var earconEnabled: Bool
 
     public static let initial = QuickReadPanelState(
@@ -176,32 +177,70 @@ public struct QuickReadPanelState: Codable {
         clipboardCharEstimate: 0,
         clipboardAgeSec: nil,
         orbVisible: true,
-        selectionBubbleMode: "off",
+        selectionBubbleMode: "all_apps",
         earconEnabled: true
     )
 }
 
-public struct QuickReadSettings: Codable {
-    public var orbVisible: Bool
-    public var selectionBubbleMode: String // "off" | "ai_apps_only" | "manual"
-    public var skipCodeBlocks: Bool
-    public var earconEnabled: Bool
-    public var cloudConfirmThreshold: Int
-    public var aiBundleIds: [String]
+struct SelectionActionSnapshot {
+    let id = UUID()
+    let pid: pid_t
+    let bundleId: String
+    let appName: String
+    let text: String
+    let window: AXUIElement
+    let anchor: AXUIElement
+    let bounds: CGRect?
+    let selectedRange: CFRange?
+    let cursor: CGPoint
+    let capturedAt = Date()
+    let rightClick: Bool
 
-    public static let `default` = QuickReadSettings(
-        orbVisible: true,
-        selectionBubbleMode: "off",
-        skipCodeBlocks: true,
-        earconEnabled: true,
-        cloudConfirmThreshold: 2000,
-        aiBundleIds: [
-            "com.google.antigravity",
-            "com.openai.codex",
-            "com.deepseek.dsh",
-            "com.anthropic.claudefordesktop",
-        ]
-    )
+    func matchesRightClick(at point: CGPoint, window: AXUIElement) -> Bool {
+        rightClick == false && Date().timeIntervalSince(capturedAt) < 6 &&
+            CFEqual(self.window, window) && bounds?.insetBy(dx: -4, dy: -4).contains(point) == true
+    }
+}
+
+enum SelectionAction: Int, CaseIterable {
+    case explain, copy, translate, summarize, selection, fromHere, more, disableApp
+}
+
+struct GeminiPromptTemplates: Codable {
+    var explain = "请用通俗易懂的中文解释下面这段内容："
+    var translate = "请将下面这段内容翻译成自然流畅的中文（如果原文已是中文，则翻译成自然地道的英文）："
+    var summarize = "请用简洁清晰的要点总结下面这段内容的核心意思："
+}
+
+struct QuickReadSettings: Codable {
+    var orbVisible: Bool = true
+    var selectionBubbleMode: String = "all_apps"
+    var skipCodeBlocks: Bool = true
+    var earconEnabled: Bool = true
+    var cloudConfirmThreshold: Int = 2000
+    var aiBundleIds: [String] = ["com.google.antigravity", "com.openai.codex", "com.deepseek.dsh", "com.anthropic.claudefordesktop"]
+    var disabledBubbleBundleIds: [String] = []
+    var geminiTarget: String = "auto"
+    var geminiAutoSubmit: Bool = true
+    var geminiPromptTemplates: GeminiPromptTemplates = GeminiPromptTemplates()
+
+    static let `default` = QuickReadSettings()
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        orbVisible = try data.decodeIfPresent(Bool.self, forKey: .orbVisible) ?? orbVisible
+        selectionBubbleMode = try data.decodeIfPresent(String.self, forKey: .selectionBubbleMode) ?? selectionBubbleMode
+        skipCodeBlocks = try data.decodeIfPresent(Bool.self, forKey: .skipCodeBlocks) ?? skipCodeBlocks
+        earconEnabled = try data.decodeIfPresent(Bool.self, forKey: .earconEnabled) ?? earconEnabled
+        cloudConfirmThreshold = try data.decodeIfPresent(Int.self, forKey: .cloudConfirmThreshold) ?? cloudConfirmThreshold
+        aiBundleIds = try data.decodeIfPresent([String].self, forKey: .aiBundleIds) ?? aiBundleIds
+        disabledBubbleBundleIds = try data.decodeIfPresent([String].self, forKey: .disabledBubbleBundleIds) ?? disabledBubbleBundleIds
+        geminiTarget = try data.decodeIfPresent(String.self, forKey: .geminiTarget) ?? geminiTarget
+        geminiAutoSubmit = try data.decodeIfPresent(Bool.self, forKey: .geminiAutoSubmit) ?? geminiAutoSubmit
+        geminiPromptTemplates = try data.decodeIfPresent(GeminiPromptTemplates.self, forKey: .geminiPromptTemplates) ?? geminiPromptTemplates
+        if selectionBubbleMode == "manual" { selectionBubbleMode = "off" }
+    }
 }
 
 public struct HotkeyRegistrationStatus: Codable {
@@ -282,6 +321,7 @@ public struct QuickReadNativeEvent: Codable {
     public let rate: Double?
     public let nextReplyKey: String?
     public let reason: String?
+    public let selectionToken: String?
 
     public init(
         event: String,
@@ -293,7 +333,8 @@ public struct QuickReadNativeEvent: Codable {
         engine: String? = nil,
         rate: Double? = nil,
         nextReplyKey: String? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        selectionToken: String? = nil
     ) {
         self.event = event
         self.action = action
@@ -305,5 +346,6 @@ public struct QuickReadNativeEvent: Codable {
         self.rate = rate
         self.nextReplyKey = nextReplyKey
         self.reason = reason
+        self.selectionToken = selectionToken
     }
 }
