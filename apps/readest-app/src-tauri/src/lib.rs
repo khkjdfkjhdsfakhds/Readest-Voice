@@ -746,6 +746,22 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             macos::quick_read::quick_read_ready,
             #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_request_state,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_get_billing_state,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_confirm_cloud,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_set_billing_state,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_clear_billing_state,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_cancel_dispatch,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_dispatch,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_claim_playback,
+            #[cfg(target_os = "macos")]
             macos::quick_read::quick_read_sync_state,
             #[cfg(target_os = "macos")]
             macos::quick_read::quick_read_sync_settings,

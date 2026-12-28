@@ -17,9 +17,60 @@ export interface QuickReadBlock {
 
 export type QuickReadMode = 'selection' | 'from_here' | 'clipboard' | 'next_reply';
 export type QuickReadSourceKind = 'selection' | 'main_content' | 'clipboard' | 'none';
+export type QuickReadSourceOrigin =
+  | 'ax_selection'
+  | 'clipboard'
+  | 'macos_service'
+  | 'derived_translation'
+  | 'quick_result'
+  | 'unknown';
 
-export interface QuickReadTriggerPayload {
+export interface QuickReadSourcePrivacy {
+  sourceOrigin: QuickReadSourceOrigin;
+  originChain?: QuickReadSourceOrigin[];
+  allowDiskCache: boolean;
+}
+
+export function quickReadSourcePrivacy(
+  source: Partial<QuickReadSourcePrivacy> & {
+    mode?: QuickReadMode;
+    sourceKind?: QuickReadSourceKind;
+  },
+): QuickReadSourcePrivacy {
+  const { originChain, allowDiskCache } = source;
+  const sourceOrigin =
+    source.mode === 'clipboard' || source.sourceKind === 'clipboard'
+      ? 'clipboard'
+      : (source.sourceOrigin ?? 'unknown');
+  const derived = sourceOrigin === 'quick_result' || sourceOrigin === 'derived_translation';
+  const trustedChain =
+    originChain?.[0] === 'ax_selection' &&
+    originChain.every(
+      (origin) =>
+        origin === 'ax_selection' || origin === 'derived_translation' || origin === 'quick_result',
+    );
+  return {
+    sourceOrigin,
+    originChain,
+    allowDiskCache:
+      allowDiskCache === true &&
+      ((sourceOrigin === 'ax_selection' && !originChain?.length) ||
+        ((sourceOrigin === 'ax_selection' || derived) && trustedChain === true)),
+  };
+}
+
+export type QuickReadLifecycle = 'active' | 'frozen' | 'cancelled';
+
+export interface QuickReadRequestState {
   requestId: string;
+  stateSeq: number;
+  lifecycle: QuickReadLifecycle;
+  actualDispatchedChars?: number;
+}
+
+export interface QuickReadTriggerPayload
+  extends QuickReadRequestState,
+    Partial<QuickReadSourcePrivacy> {
   mode: QuickReadMode;
   sourceKind: QuickReadSourceKind;
   sourceBundleId: string;
@@ -94,7 +145,19 @@ export const DEFAULT_GEMINI_PROMPTS = {
   summarize: '总结以下内容：',
 };
 
+export const CLOUD_PREFETCH_MODES = ['smart_tail', 'zero_prefetch', 'eager'] as const;
+export type CloudPrefetchMode = (typeof CLOUD_PREFETCH_MODES)[number];
+export const CLOUD_PREFETCH_CHAR_LIMIT = 300;
+
+export interface QuickReadUsage {
+  estimatedSpokenChars: number;
+  actualDispatchedChars: number;
+  cacheReusedChars: number;
+  pendingPrefetchChars: number;
+}
+
 export interface QuickReadSettings {
+  cloudPrefetchMode: CloudPrefetchMode;
   orbVisible: boolean;
   selectionBubbleMode: SelectionBubbleMode;
   selectionBubbleActions: SelectionBubbleActionKey[];
@@ -119,6 +182,7 @@ export const DEFAULT_QUICK_READ_SETTINGS: QuickReadSettings = {
   skipCodeBlocks: true,
   earconEnabled: true,
   cloudConfirmThreshold: 2000,
+  cloudPrefetchMode: 'smart_tail',
   aiBundleIds: [
     'com.google.antigravity',
     'com.openai.codex',
@@ -134,7 +198,13 @@ export interface QuickReadClause {
   isCodePlaceholder?: boolean;
 }
 
-export interface QuickReadPanelState {
+export interface QuickReadPanelState extends QuickReadUsage {
+  requestId: string | null;
+  stateSeq: number;
+  lifecycle: QuickReadLifecycle;
+  cloudPrefetchMode: CloudPrefetchMode;
+  paidCloud: boolean;
+  modelUsage: Array<QuickReadUsage & { model: string }>;
   status: QuickReadStatus;
   sourceLabel: string;
   engineBadge: string;
@@ -169,8 +239,7 @@ export interface QuickReadVoiceOption {
   isFavorite: boolean;
 }
 
-export interface QuickReadSnapshot extends QuickReadPanelState {
-  requestId: string | null;
+export interface QuickReadSnapshot extends QuickReadPanelState, QuickReadSourcePrivacy {
   clauses: QuickReadClause[];
   nextReplyKey: string | null;
   rawBlocks: QuickReadBlock[];

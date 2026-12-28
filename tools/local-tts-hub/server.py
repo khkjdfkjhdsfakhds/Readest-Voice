@@ -244,9 +244,9 @@ class TTSRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
-            except Exception as exc:
-                log.exception("Koodo /tts synthesis failed")
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"Synthesis failed: {exc}"})
+            except Exception:
+                log.error("tts_synthesis_failed route=legacy_tts")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "Synthesis failed"})
                 return
             self._send_audio(audio_bytes, "audio/wav", headers)
             return
@@ -289,11 +289,11 @@ class TTSRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": str(exc), "type": "invalid_request_error"}})
                 return
-            except Exception as exc:
-                log.exception("OpenAI /v1/audio/speech synthesis failed")
+            except Exception:
+                log.error("tts_synthesis_failed route=openai")
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
-                    {"error": {"message": f"Synthesis failed: {exc}", "type": "server_error"}},
+                    {"error": {"message": "Synthesis failed", "type": "server_error"}},
                 )
                 return
             self._send_audio(audio_bytes, content_type, headers)
@@ -335,11 +335,11 @@ class TTSRequestHandler(BaseHTTPRequestHandler):
                     {"error": {"code": "invalid_request", "message": str(exc), "type": "invalid_request_error"}},
                 )
                 return
-            except Exception as exc:
-                log.exception("Canonical /engines/%s/v1/audio/speech synthesis failed", engine_slug)
+            except Exception:
+                log.error("tts_synthesis_failed route=canonical")
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
-                    {"error": {"code": "server_error", "message": f"Synthesis failed: {exc}", "type": "server_error"}},
+                    {"error": {"code": "server_error", "message": "Synthesis failed", "type": "server_error"}},
                 )
                 return
             self._send_audio(audio_bytes, content_type, headers)

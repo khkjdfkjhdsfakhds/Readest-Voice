@@ -578,6 +578,23 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
             checked={quickReadSettings.earconEnabled}
             onChange={() => updateQuickRead({ earconEnabled: !quickReadSettings.earconEnabled })}
           />
+          <SettingsRow label='付费云端预加载'>
+            <SettingsSelect
+              value={quickReadSettings.cloudPrefetchMode}
+              onChange={(event) => {
+                const mode = event.target.value;
+                if (mode === 'smart_tail' || mode === 'zero_prefetch' || mode === 'eager') {
+                  updateQuickRead({ cloudPrefetchMode: mode });
+                }
+              }}
+              ariaLabel='付费云端预加载'
+              options={[
+                { value: 'smart_tail', label: '临近结尾自动预加载（默认）' },
+                { value: 'zero_prefetch', label: '极省零预取' },
+                { value: 'eager', label: '始终提前预加载' },
+              ]}
+            />
+          </SettingsRow>
           <SettingsRow label='云端长文本确认阈值'>
             <SettingsSelect
               value={String(quickReadSettings.cloudConfirmThreshold)}
@@ -588,8 +605,6 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
               options={[
                 { value: '1000', label: '1,000 字' },
                 { value: '2000', label: '2,000 字（推荐）' },
-                { value: '4000', label: '4,000 字' },
-                { value: '8000', label: '8,000 字' },
               ]}
             />
           </SettingsRow>

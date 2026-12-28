@@ -31,6 +31,78 @@ const setup = () => {
 };
 
 describe('WebAudioPlayer scheduling', () => {
+  test('reports actual audible start and finish on the same clock as the media offset', async () => {
+    vi.useFakeTimers();
+    const { ctx, player, events, onEvent } = setup();
+    try {
+      ctx.outputLatency = 0.2;
+      await player.ensureContext();
+      const gen = player.startSession(onEvent, { audibleEvents: true });
+      player.scheduleChunk(gen, makeBuffer(1), { trimStartSec: 0.4, mediaScale: 1.5, gapSec: 0 });
+      player.endSession(gen);
+      const types = () => events.map((event) => event.type);
+      expect(types()).toEqual(['chunk-scheduled', 'chunk-start']);
+
+      await ctx.advanceTo(SAFETY + 0.1);
+      await vi.advanceTimersByTimeAsync(230);
+      expect(types()).not.toContain('chunk-audible');
+      expect(player.getAudibleChunkElapsed(gen, 0)).toBeLessThan(0);
+
+      await ctx.advanceTo(SAFETY + 0.5);
+      await vi.advanceTimersByTimeAsync(110);
+      expect(types()).toContain('chunk-audible');
+      expect(player.getAudibleChunkElapsed(gen, 0)).toBeCloseTo(0.3);
+      expect(player.getPlaybackPosition(gen)?.mediaTimeSec).toBeCloseTo(0.85);
+      ctx.outputLatency = 0.4;
+      expect(player.getPlaybackPosition(gen)?.mediaTimeSec).toBeCloseTo(0.85);
+      expect(player.getAudibleChunkElapsed(gen, 0)).toBeCloseTo(0.3);
+
+      await ctx.advanceTo(SAFETY + 1);
+      expect(types()).not.toContain('chunk-end');
+      await ctx.advanceTo(SAFETY + 1.41);
+      await vi.advanceTimersByTimeAsync(420);
+      expect(types()).toEqual([
+        'chunk-scheduled',
+        'chunk-start',
+        'chunk-audible',
+        'chunk-end',
+        'session-end',
+      ]);
+    } finally {
+      await player.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  test('reports cancellation on pause and abort without reporting a natural ending', async () => {
+    vi.useFakeTimers();
+    const { ctx, player, events, onEvent } = setup();
+    try {
+      ctx.outputLatency = 0.2;
+      await player.ensureContext();
+      const gen = player.startSession(onEvent, { audibleEvents: true });
+      player.scheduleChunk(gen, makeBuffer(2), { trimStartSec: 0, mediaScale: 1, gapSec: 0 });
+      await ctx.advanceTo(SAFETY + 0.7);
+      await vi.advanceTimersByTimeAsync(240);
+      const pause = player.pauseContext();
+      await vi.advanceTimersByTimeAsync(500);
+      await pause;
+      expect(player.getPlaybackPosition(gen)?.mediaTimeSec).toBeCloseTo(0.5);
+      expect(events.at(-1)?.type).toBe('chunk-cancelled');
+      await player.resumeContext();
+      expect(ctx.sources[1]?.offset).toBeCloseTo(0.5);
+      expect(events.at(-1)?.type).toBe('chunk-scheduled');
+      player.abortSession();
+      expect(events.filter((event) => event.type === 'chunk-cancelled')).toHaveLength(2);
+      expect(
+        events.some((event) => event.type === 'chunk-end' || event.type === 'session-end'),
+      ).toBe(false);
+    } finally {
+      await player.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
   test('chunks are scheduled contiguously with the requested gap', async () => {
     const { ctx, player, onEvent } = setup();
     await player.ensureContext();
@@ -52,6 +124,7 @@ describe('WebAudioPlayer scheduling', () => {
     await ctx.advanceTo(SAFETY + 2);
     expect(events).toEqual([
       { type: 'chunk-start', chunkIndex: 0 },
+      { type: 'chunk-end', generation: gen, chunkIndex: 0 },
       { type: 'chunk-start', chunkIndex: 1 },
     ]);
   });
@@ -65,12 +138,32 @@ describe('WebAudioPlayer scheduling', () => {
     const gen = player.startSession(onEvent);
     player.scheduleChunk(gen, makeBuffer(2), { trimStartSec: 0, mediaScale: 1, gapSec: 0.2 });
     await ctx.advanceTo(SAFETY + 3);
-    expect(events).toEqual([{ type: 'chunk-start', chunkIndex: 0 }]);
+    expect(events).toEqual([
+      { type: 'chunk-start', chunkIndex: 0 },
+      { type: 'chunk-end', generation: gen, chunkIndex: 0 },
+    ]);
     player.scheduleChunk(gen, makeBuffer(1), { trimStartSec: 0, mediaScale: 1, gapSec: 0.2 });
     expect(events).toEqual([
       { type: 'chunk-start', chunkIndex: 0 },
+      { type: 'chunk-end', generation: gen, chunkIndex: 0 },
       { type: 'chunk-start', chunkIndex: 1 },
     ]);
+  });
+
+  test('pause and abort ignore a queued ending from an old source', async () => {
+    const { ctx, player, events, onEvent } = setup();
+    await player.ensureContext();
+    const generation = player.startSession(onEvent);
+    player.scheduleChunk(generation, makeBuffer(2), { trimStartSec: 0, mediaScale: 1, gapSec: 0 });
+    const oldEnd = ctx.sources[0]!.onended;
+    await player.pauseContext();
+    oldEnd?.();
+    await player.resumeContext();
+    oldEnd?.();
+    const rescheduledEnd = ctx.sources[1]!.onended;
+    player.abortSession();
+    rescheduledEnd?.();
+    expect(events).toEqual([{ type: 'chunk-start', chunkIndex: 0 }]);
   });
 
   test('stale-generation scheduleChunk is a no-op', async () => {

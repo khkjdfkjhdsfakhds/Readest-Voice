@@ -149,12 +149,12 @@ public final class GlobalHotkeyManager {
 // MARK: - macOS System Services Provider (Right-Click -> Services)
 
 public final class QuickReadServicesProvider: NSObject {
-    private let onReadSelection: (String?) -> Void
-    private let onReadFromHere: (String?) -> Void
+    private let onReadSelection: (String, QuickReadSourcePrivacy) -> Void
+    private let onReadFromHere: (String, QuickReadSourcePrivacy) -> Void
 
     public init(
-        onReadSelection: @escaping (String?) -> Void,
-        onReadFromHere: @escaping (String?) -> Void
+        onReadSelection: @escaping (String, QuickReadSourcePrivacy) -> Void,
+        onReadFromHere: @escaping (String, QuickReadSourcePrivacy) -> Void
     ) {
         self.onReadSelection = onReadSelection
         self.onReadFromHere = onReadFromHere
@@ -179,7 +179,7 @@ public final class QuickReadServicesProvider: NSObject {
             error?.pointee = "服务未收到选中文字。"
             return
         }
-        onReadSelection(text)
+        onReadSelection(text, QuickReadSourcePrivacy(.macosService))
     }
 
     @objc public func readFromHereService(
@@ -191,7 +191,7 @@ public final class QuickReadServicesProvider: NSObject {
             error?.pointee = "服务未收到选中文字。"
             return
         }
-        onReadFromHere(text)
+        onReadFromHere(text, QuickReadSourcePrivacy(.macosService))
     }
 }
 

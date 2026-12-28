@@ -118,6 +118,53 @@ const QuickReadDrawer: React.FC<QuickReadDrawerProps> = ({ controller, snapshot 
           </div>
         )}
 
+        {snapshot.status === 'awaiting_cloud_confirm' && (
+          <div className='border-b border-base-content/10 px-5 py-3 text-sm' role='status'>
+            <p>
+              {snapshot.engineBadge} · 预计 {snapshot.estimatedSpokenChars} 字，命中缓存可复用。
+            </p>
+            {snapshot.paidCloud && (
+              <p>
+                {snapshot.cloudPrefetchMode === 'zero_prefetch'
+                  ? '极省 · 读完本句再请求下一句'
+                  : (snapshot.cloudPrefetchMode === 'smart_tail'
+                      ? '临近结尾预加载'
+                      : '始终提前预加载') + ' · 最多 1 句 / 300 字'}
+              </p>
+            )}
+            <button
+              type='button'
+              className='btn btn-primary btn-sm mt-2'
+              onClick={() => void controller.confirmCloud()}
+            >
+              继续云端朗读
+            </button>
+          </div>
+        )}
+        {snapshot.status === 'error' && snapshot.canRetry && (
+          <div className='border-b border-base-content/10 px-5 py-3 text-sm' role='alert'>
+            <p>{snapshot.errorMessage}</p>
+            <button
+              type='button'
+              className='btn btn-primary btn-sm mt-2'
+              onClick={() => void controller.retryClause()}
+            >
+              {snapshot.errorCode === 'uncertain_billing' ||
+              snapshot.errorCode === 'succeeded_but_decode_failed'
+                ? '重新请求这句'
+                : '重试'}
+            </button>
+            {snapshot.canSkip && (
+              <button
+                type='button'
+                className='btn btn-ghost btn-sm mt-2'
+                onClick={() => void controller.skipClause()}
+              >
+                跳过这句
+              </button>
+            )}
+          </div>
+        )}
         <div className='flex items-center justify-between gap-3 border-t border-base-content/10 px-5 py-3'>
           <div className='text-xs text-base-content/60'>
             {snapshot.totalClauses > 0

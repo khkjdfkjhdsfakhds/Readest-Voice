@@ -58,10 +58,38 @@ public struct QuickReadCandidate: Codable, Equatable {
     public let charOffsetUtf16: Int
 }
 
+public enum QuickReadSourceOrigin: String, Codable {
+    case axSelection = "ax_selection"
+    case clipboard
+    case macosService = "macos_service"
+    case derivedTranslation = "derived_translation"
+    case quickResult = "quick_result"
+    case unknown
+}
+
+public struct QuickReadSourcePrivacy: Codable {
+    public let sourceOrigin: QuickReadSourceOrigin
+    public let originChain: [QuickReadSourceOrigin]?
+    public let allowDiskCache: Bool
+
+    public init(_ origin: QuickReadSourceOrigin, parent: QuickReadSourcePrivacy? = nil) {
+        sourceOrigin = origin
+        originChain = parent.map { ($0.originChain ?? []) + [$0.sourceOrigin] }
+        switch origin {
+        case .axSelection: allowDiskCache = parent?.allowDiskCache ?? true
+        case .derivedTranslation, .quickResult: allowDiskCache = parent?.allowDiskCache ?? false
+        default: allowDiskCache = false
+        }
+    }
+}
+
 public struct QuickReadTriggerPayload: Codable {
     public let requestId: String
     public let mode: QuickReadMode
     public let sourceKind: QuickReadSourceKind
+    public let sourceOrigin: QuickReadSourceOrigin
+    public let originChain: [QuickReadSourceOrigin]?
+    public let allowDiskCache: Bool
     public let sourceBundleId: String
     public let sourceAppName: String
     public let extractorName: String
@@ -85,6 +113,7 @@ public struct QuickReadTriggerPayload: Codable {
         sourceBundleId: String,
         sourceAppName: String,
         extractorName: String,
+        privacy: QuickReadSourcePrivacy = QuickReadSourcePrivacy(.unknown),
         text: String = "",
         blocks: [ExtractedBlock] = [],
         charCount: Int? = nil,
@@ -101,12 +130,16 @@ public struct QuickReadTriggerPayload: Codable {
         self.requestId = requestId
         self.mode = mode
         self.sourceKind = sourceKind
+        let source = sourceKind == .clipboard || mode == .clipboard ? QuickReadSourcePrivacy(.clipboard) : privacy
+        self.sourceOrigin = source.sourceOrigin
+        self.originChain = source.originChain
+        self.allowDiskCache = errorCode == nil && source.allowDiskCache
         self.sourceBundleId = sourceBundleId
         self.sourceAppName = sourceAppName
         self.extractorName = extractorName
         self.text = text
         self.blocks = blocks
-        self.charCount = charCount ?? text.count
+        self.charCount = charCount ?? text.utf16.count
         self.clipboardAgeSec = clipboardAgeSec
         self.selectionTruncatedToReplyEnd = selectionTruncatedToReplyEnd
         self.partialContentWarning = partialContentWarning
@@ -130,7 +163,43 @@ public struct QuickReadVoiceOption: Codable {
     public let isFavorite: Bool
 }
 
+public enum CloudPrefetchMode: String, Codable {
+    case smartTail = "smart_tail"
+    case zeroPrefetch = "zero_prefetch"
+    case eager
+
+    var description: String {
+        switch self {
+        case .smartTail: return "临近结尾预加载 · 最多 1 句 / 300 字"
+        case .zeroPrefetch: return "极省 · 读完本句再请求下一句"
+        case .eager: return "始终提前预加载 · 最多 1 句 / 300 字"
+        }
+    }
+}
+
+public struct QuickReadModelUsage: Codable {
+    let model: String
+    let estimatedSpokenChars: Int
+    let actualDispatchedChars: Int
+    let cacheReusedChars: Int
+    let pendingPrefetchChars: Int
+
+    var summary: String {
+        "\(model) · 预计 \(estimatedSpokenChars) · 已发送 \(actualDispatchedChars) · 缓存复用 \(cacheReusedChars) · 待播预取 \(pendingPrefetchChars)"
+    }
+}
+
 public struct QuickReadPanelState: Codable {
+    public var requestId: String?
+    public var stateSeq: UInt64
+    public var lifecycle: String
+    public var cloudPrefetchMode: CloudPrefetchMode
+    public var paidCloud: Bool
+    public var estimatedSpokenChars: Int
+    public var actualDispatchedChars: Int
+    public var cacheReusedChars: Int
+    public var pendingPrefetchChars: Int
+    public var modelUsage: [QuickReadModelUsage]
     public var status: String // "idle" | "extracting" | "loading_model" | "playing" | "paused" | "finished_reply" | "awaiting_cloud_confirm" | "error"
     public var sourceLabel: String
     public var engineBadge: String
@@ -156,6 +225,16 @@ public struct QuickReadPanelState: Codable {
     public var earconEnabled: Bool
 
     public static let initial = QuickReadPanelState(
+        requestId: nil,
+        stateSeq: 0,
+        lifecycle: "cancelled",
+        cloudPrefetchMode: .smartTail,
+        paidCloud: false,
+        estimatedSpokenChars: 0,
+        actualDispatchedChars: 0,
+        cacheReusedChars: 0,
+        pendingPrefetchChars: 0,
+        modelUsage: [],
         status: "idle",
         sourceLabel: "",
         engineBadge: "默认音色",
@@ -195,6 +274,7 @@ struct SelectionActionSnapshot {
     let cursor: CGPoint
     let capturedAt = Date()
     let rightClick: Bool
+    let sourcePrivacy = QuickReadSourcePrivacy(.axSelection)
 
     func matchesRightClick(at point: CGPoint, window: AXUIElement) -> Bool {
         rightClick == false && Date().timeIntervalSince(capturedAt) < 6 &&
@@ -273,6 +353,7 @@ struct QuickReadSettings: Codable {
     var skipCodeBlocks: Bool = true
     var earconEnabled: Bool = true
     var cloudConfirmThreshold: Int = 2000
+    var cloudPrefetchMode: CloudPrefetchMode = .smartTail
     var aiBundleIds: [String] = ["com.google.antigravity", "com.openai.codex", "com.deepseek.dsh", "com.anthropic.claudefordesktop"]
     var disabledBubbleBundleIds: [String] = []
     var geminiTarget: String = "auto"
@@ -292,6 +373,7 @@ struct QuickReadSettings: Codable {
         skipCodeBlocks = try data.decodeIfPresent(Bool.self, forKey: .skipCodeBlocks) ?? skipCodeBlocks
         earconEnabled = try data.decodeIfPresent(Bool.self, forKey: .earconEnabled) ?? earconEnabled
         cloudConfirmThreshold = try data.decodeIfPresent(Int.self, forKey: .cloudConfirmThreshold) ?? cloudConfirmThreshold
+        cloudPrefetchMode = (try? data.decode(CloudPrefetchMode.self, forKey: .cloudPrefetchMode)) ?? .smartTail
         aiBundleIds = try data.decodeIfPresent([String].self, forKey: .aiBundleIds) ?? aiBundleIds
         disabledBubbleBundleIds = try data.decodeIfPresent([String].self, forKey: .disabledBubbleBundleIds) ?? disabledBubbleBundleIds
         geminiTarget = try data.decodeIfPresent(String.self, forKey: .geminiTarget) ?? geminiTarget
@@ -379,7 +461,10 @@ public struct QuickReadNativeEvent: Codable {
     public let rate: Double?
     public let nextReplyKey: String?
     public let reason: String?
+    public let explicitText: String?
+    public let requestId: String?
     public let selectionToken: String?
+    public let sourcePrivacy: QuickReadSourcePrivacy?
 
     public init(
         event: String,
@@ -392,7 +477,10 @@ public struct QuickReadNativeEvent: Codable {
         rate: Double? = nil,
         nextReplyKey: String? = nil,
         reason: String? = nil,
-        selectionToken: String? = nil
+        explicitText: String? = nil,
+        requestId: String? = nil,
+        selectionToken: String? = nil,
+        sourcePrivacy: QuickReadSourcePrivacy? = nil
     ) {
         self.event = event
         self.action = action
@@ -404,6 +492,9 @@ public struct QuickReadNativeEvent: Codable {
         self.rate = rate
         self.nextReplyKey = nextReplyKey
         self.reason = reason
+        self.explicitText = explicitText
+        self.requestId = requestId
         self.selectionToken = selectionToken
+        self.sourcePrivacy = sourcePrivacy
     }
 }

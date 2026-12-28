@@ -243,5 +243,8 @@ export const buildQuickReadClauses = (input: {
   return result;
 };
 
-export const estimateSpokenChars = (clauses: QuickReadClause[]): number =>
-  clauses.reduce((sum, c) => sum + c.text.length, 0);
+// String length counts UTF-16 code units, including two units for astral characters.
+export const estimateSpokenChars = (
+  clauses: QuickReadClause[],
+  effectiveText: (text: string) => string = (text) => text,
+): number => clauses.reduce((sum, clause) => sum + effectiveText(clause.text).length, 0);

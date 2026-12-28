@@ -117,6 +117,8 @@ export const isElevenLabsService = (service: Pick<CustomTTSService, 'baseUrl'>):
 };
 
 // Statuses that no later request can get past (bad key, wrong URL or model).
+class EmptySpeechResponseError extends Error {}
+
 const FATAL_STATUSES = new Set([401, 403, 404]);
 // Statuses worth retrying; any other 4xx is about this sentence.
 const TRANSIENT_STATUSES = new Set([408, 409, 425, 429]);
@@ -375,7 +377,7 @@ const decodeMiMoAudio = async (res: Response): Promise<ArrayBuffer> => {
   const data = body.choices?.[0]?.message?.audio?.data;
   const binary = atob(typeof data === 'string' ? data : '');
   const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-  if (!bytes.length) throw new Error('MiMo returned no audio data');
+  if (!bytes.length) throw new EmptySpeechResponseError('MiMo returned no audio data');
   return bytes.buffer;
 };
 
@@ -413,7 +415,7 @@ const decodeFishStream = async (res: Response, text: string): Promise<SpeechSynt
       })),
     );
   }
-  if (!binary) throw new Error('Fish Audio returned no audio');
+  if (!binary) throw new EmptySpeechResponseError('Fish Audio returned no audio');
   const audio = Uint8Array.from(binary, (c) => c.charCodeAt(0));
   // Fish writes a curly apostrophe straight (`can’t` as `can't`), so each word
   // is found in the text sent and spelled as there, to match the book.
@@ -444,7 +446,7 @@ interface ElevenLabsTimedSpeech {
 const decodeElevenLabs = async (res: Response, text: string): Promise<SpeechSynthesisResult> => {
   const { audio_base64, alignment } = (await res.json()) as ElevenLabsTimedSpeech;
   const binary = atob(audio_base64 ?? '');
-  if (!binary) throw new Error('ElevenLabs returned no audio');
+  if (!binary) throw new EmptySpeechResponseError('ElevenLabs returned no audio');
   const audio = Uint8Array.from(binary, (c) => c.charCodeAt(0)).buffer;
   if (!alignment || !('Segmenter' in Intl)) return { audio, boundaries: [] };
   const { characters, character_start_times_seconds: starts } = alignment;
@@ -501,6 +503,12 @@ const unwrapNestedWav = (audio: ArrayBuffer): ArrayBuffer => {
   }
   return audio;
 };
+
+export interface QuickReadSpeechObserver {
+  onSubmitted(chars: number): void;
+  onDefinitiveError(): void;
+  dispatchHttp?(url: string, request: RequestInit, chars: number): Promise<Response>;
+}
 
 export class OpenAICompatibleSpeechProvider implements SpeechProvider {
   readonly id = CUSTOM_TTS_PROVIDER_ID;
@@ -698,6 +706,11 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     return savedVoices(service)?.find((entry) => entry.name === voice)?.version;
   }
 
+  voiceVersion(voiceId: string): string | undefined {
+    const resolved = this.#resolve(voiceId);
+    return resolved ? this.#voiceVersion(resolved.service, resolved.voice) : undefined;
+  }
+
   cacheScope(req: SpeechSynthesisRequest): string {
     const resolved = this.#resolve(req.voice);
     const service = resolved?.service;
@@ -777,9 +790,45 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     return null;
   }
 
-  async synthesize(
+  effectiveText(req: SpeechSynthesisRequest): string {
+    const resolved = this.#resolve(req.voice);
+    if (!resolved || (!isFishService(resolved.service) && !isElevenLabsService(resolved.service))) {
+      return req.text;
+    }
+    return req.text
+      .replace(/[[\]]/g, ' ')
+      .replace(
+        /<\/?(?!\p{L}[-/][\p{L}\p{N}]>)(\p{L}(?:[\p{L}\p{M}\p{N}_.'’/-]|:(?!\/)|&(?!&))*?[!?]*(?:\s+[\p{L}\p{N}][^\s<>]*?)?)\s*\/?>/gu,
+        ' $1 ',
+      );
+  }
+
+  synthesize(req: SpeechSynthesisRequest, signal: AbortSignal): Promise<SpeechSynthesisResult> {
+    return this.#synthesize(req, signal);
+  }
+
+  async synthesizeQuickRead(
     req: SpeechSynthesisRequest,
     signal: AbortSignal,
+    observer: QuickReadSpeechObserver,
+  ): Promise<SpeechSynthesisResult> {
+    try {
+      return await this.#synthesize(req, signal, observer);
+    } catch (error) {
+      if (error instanceof TTSVoiceFatalError) {
+        throw new TTSVoiceFatalError(error.code, error.code, {
+          localOnly: error.localOnly,
+          status: error.status,
+        });
+      }
+      throw new Error('speech_request_failed');
+    }
+  }
+
+  async #synthesize(
+    req: SpeechSynthesisRequest,
+    signal: AbortSignal,
+    quickRead?: QuickReadSpeechObserver,
   ): Promise<SpeechSynthesisResult> {
     const resolved = this.#resolve(req.voice);
     if (!resolved) {
@@ -791,7 +840,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           { serviceId: parsed.serviceId, voiceId: req.voice, localOnly: true },
         );
       }
-      throw new SpeechSynthesisPermanentError(`Unknown voice: ${req.voice}`);
+      throw new SpeechSynthesisPermanentError('unknown_voice');
     }
     if (signal.aborted) throw abortError();
     const { service, voice } = resolved;
@@ -809,9 +858,10 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
         { serviceId: service.id, voiceId: req.voice, localOnly: false },
       );
     }
-    const synthesisKey = isMiniMax
-      ? computeTTSCacheKey(`${this.id}#${this.cacheScope(req)}`, req)
-      : null;
+    const synthesisKey =
+      isMiniMax && !quickRead
+        ? computeTTSCacheKey(`${this.id}#${this.cacheScope(req)}`, req)
+        : null;
     if (synthesisKey) {
       const priorFailure = getAmbiguousBillingFailure(synthesisKey);
       if (priorFailure) throw priorFailure;
@@ -819,7 +869,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     const throwAmbiguousMiniMaxError = (
       code: TTSFatalErrorCode,
       message: string,
-      details: { status?: number; cause?: unknown } = {},
+      details: { status?: number } = {},
     ): never => {
       const fatal = new TTSVoiceFatalError(code, message, {
         serviceId: service.id,
@@ -827,7 +877,6 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
         status: details.status,
         localOnly: false,
         billingFailureKey: synthesisKey ?? undefined,
-        cause: details.cause,
       });
       if (synthesisKey) recordAmbiguousBillingFailure(synthesisKey, fatal);
       throw fatal;
@@ -860,12 +909,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
       // voice (`[whispers]`) and a word or two in angle brackets as markup
       // (`<break/>`), but in a book it is text to read. Anything else between
       // `<` and `>` is read as it is, as in `x<y, then z>w` and `x<y-z>w`.
-      const text = req.text
-        .replace(/[[\]]/g, ' ')
-        .replace(
-          /<\/?(?!\p{L}[-/][\p{L}\p{N}]>)(\p{L}(?:[\p{L}\p{M}\p{N}_.'’/-]|:(?!\/)|&(?!&))*?[!?]*(?:\s+[\p{L}\p{N}][^\s<>]*?)?)\s*\/?>/gu,
-          ' $1 ',
-        );
+      const text = this.effectiveText(req);
       const targetUrl = speechEndpoint(service, encodeURIComponent(voice));
       if (isLocalOnly) {
         assertLocalOnlyDispatchUrl(service, targetUrl, req.voice);
@@ -874,7 +918,8 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
       }
       let res: Response;
       try {
-        res = await getAIFetch()(targetUrl, {
+        const fetchAudio = getAIFetch();
+        const request: RequestInit = {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -892,10 +937,17 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
                   : body,
           ),
           signal: controller.signal,
-          ...(isLocalOnly || isDirectMiniMax
+          ...(isLocalOnly || isDirectMiniMax || quickRead
             ? ({ redirect: 'error' as RequestRedirect, maxRedirections: 0 } as RequestInit)
             : {}),
-        });
+        };
+        if (signal.aborted) throw abortError();
+        if (quickRead?.dispatchHttp && !isLocalOnly) {
+          res = await quickRead.dispatchHttp(targetUrl, request, text.length);
+        } else {
+          quickRead?.onSubmitted(text.length);
+          res = await fetchAudio(targetUrl, request);
+        }
       } catch (err) {
         if (err instanceof TTSVoiceFatalError) throw err;
         if (signal.aborted) throw abortError();
@@ -905,23 +957,22 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
             throw new TTSVoiceFatalError(
               'local_privacy_blocked',
               `${service.name}: blocked redirect on local-only TTS service`,
-              { serviceId: service.id, voiceId: req.voice, localOnly: true, cause: err },
+              { serviceId: service.id, voiceId: req.voice, localOnly: true },
             );
           }
           throw new TTSVoiceFatalError(
             'local_hub_unreachable',
             `${service.name}: local TTS hub is unreachable`,
-            { serviceId: service.id, voiceId: req.voice, localOnly: true, cause: err },
+            { serviceId: service.id, voiceId: req.voice, localOnly: true },
           );
         }
         if (isMiniMax) {
           throwAmbiguousMiniMaxError(
             'upstream_timeout',
             `${service.name}: upstream request failed or timed out`,
-            { cause: err },
           );
         }
-        throw err;
+        throw new Error('speech_transport_failed');
       }
       if (isLocalOnly && res.status >= 300 && res.status < 400) {
         throw new TTSVoiceFatalError(
@@ -930,7 +981,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           { serviceId: service.id, voiceId: req.voice, status: res.status, localOnly: true },
         );
       }
-      if (isDirectMiniMax && res.status >= 300 && res.status < 400) {
+      if ((isDirectMiniMax || quickRead) && res.status >= 300 && res.status < 400) {
         throwAmbiguousMiniMaxError(
           'service_error',
           `${service.name}: blocked HTTP ${res.status} redirect on direct MiniMax request`,
@@ -941,17 +992,20 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
         assertLocalOnlyDispatchUrl(service, res.url, req.voice);
       }
       if (!res.ok) {
-        const detail = (await res.text().catch(() => '')).slice(0, 300);
-        let errorCode: string | undefined;
-        try {
-          const parsedErr = JSON.parse(detail) as { error?: { code?: unknown } };
-          if (typeof parsedErr?.error?.code === 'string') {
-            errorCode = parsedErr.error.code;
-          }
-        } catch {
-          // Non-JSON error body.
+        if ([400, 401, 403, 404, 405, 413, 415, 422].includes(res.status)) {
+          quickRead?.onDefinitiveError();
         }
-        const message = `${service.name}: HTTP ${res.status}${detail ? ` ${detail}` : ''}`;
+        let errorCode: unknown;
+        if (isLocalOnly || isMiniMax) {
+          try {
+            const body = (await res.json()) as { error?: { code?: unknown } };
+            errorCode = body?.error?.code;
+          } catch {
+            // Only the known codes below may leave this response boundary.
+          }
+        }
+        if (!isLocalOnly && !isMiniMax) await res.body?.cancel().catch(() => {});
+        const message = 'TTS HTTP ' + res.status;
         if (res.status === 404 && errorCode === 'unknown_voice') {
           throw new TTSVoiceFatalError('unknown_voice', message, {
             serviceId: service.id,
@@ -1015,8 +1069,15 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
         }
         throw new Error(message);
       }
-      if (isFish) return await decodeFishStream(res, text);
-      if (isElevenLabs) return await decodeElevenLabs(res, text);
+      if (isFish || isElevenLabs) {
+        try {
+          return isFish ? await decodeFishStream(res, text) : await decodeElevenLabs(res, text);
+        } catch (error) {
+          if (signal.aborted) throw abortError();
+          if (error instanceof EmptySpeechResponseError) throw error;
+          throw new Error('speech_response_invalid');
+        }
+      }
       if (isDirectMiniMax) {
         try {
           const jsonBody = await res.json();
@@ -1025,19 +1086,24 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
         } catch (err) {
           if (err instanceof TTSVoiceFatalError) {
             if (err.code === 'minimax_credentials_invalid') {
+              quickRead?.onDefinitiveError();
               const serviceKey = `${service.id} ${service.baseUrl}`;
               this.#authStateByKey.set(serviceKey, 'invalid_key');
               this.#lists.delete(serviceKey);
               clearSavedVoices(service);
               notifyCustomTTSVoicesRefreshed();
             }
-            throw err;
+            throw new TTSVoiceFatalError(err.code, err.code, {
+              serviceId: service.id,
+              voiceId: req.voice,
+              localOnly: false,
+            });
           }
           if (signal.aborted) throw abortError();
           throwAmbiguousMiniMaxError(
             'upstream_timeout',
             `${service.name}: MiniMax response stream interrupted or invalid`,
-            { status: res.status, cause: err },
+            { status: res.status },
           );
         }
       }
@@ -1069,13 +1135,14 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           }
         }
         return { audio, boundaries: [] };
-      } catch (err) {
+      } catch (error) {
         if (signal.aborted) throw abortError();
+        if (error instanceof EmptySpeechResponseError) throw error;
         if (isMiniMax) {
           throwAmbiguousMiniMaxError(
             'upstream_timeout',
             `${service.name}: audio stream interrupted or incomplete`,
-            { status: res.status, cause: err },
+            { status: res.status },
           );
         }
         if (isLocalOnly) {
@@ -1087,11 +1154,10 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
               voiceId: req.voice,
               status: res.status,
               localOnly: true,
-              cause: err,
             },
           );
         }
-        throw err;
+        throw new Error('speech_response_invalid');
       }
     } finally {
       signal.removeEventListener('abort', onAbort);

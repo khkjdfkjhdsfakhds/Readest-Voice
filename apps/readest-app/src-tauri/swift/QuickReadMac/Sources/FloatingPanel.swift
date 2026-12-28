@@ -106,6 +106,7 @@ public final class QuickReadFloatingPanelController: NSObject {
     }
     private var copyFeedbackGeneration = 0
     private var bubbleDismissTimer: Timer?
+    private var bubbleAnchorMidX: CGFloat?
 
     public override init() {
         let initialOrigin = QuickReadFloatingPanelController.defaultOrigin(size: NSSize(width: 44, height: 44))
@@ -147,6 +148,7 @@ public final class QuickReadFloatingPanelController: NSObject {
 
     public func updateState(_ newState: QuickReadPanelState) {
         let prevStatus = state.status
+        let isNewRequest = state.requestId != newState.requestId
         state = newState
 
         if !state.orbVisible && (state.status == "idle") {
@@ -156,7 +158,7 @@ public final class QuickReadFloatingPanelController: NSObject {
         }
 
         let isActiveSession = ["extracting", "loading_model", "playing", "paused", "finished_reply", "awaiting_cloud_confirm", "error"].contains(state.status)
-        if isActiveSession && prevStatus == "idle" {
+        if isActiveSession && (prevStatus == "idle" || isNewRequest || (prevStatus != state.status && ["awaiting_cloud_confirm", "error"].contains(state.status))) {
             dragStartScreen = nil
             dragStartOrigin = nil
             mode = .player
@@ -198,6 +200,7 @@ public final class QuickReadFloatingPanelController: NSObject {
         let above = cursor.y + offset
         let y = above + size.height + 6 <= frame.maxY ? above : max(frame.minY + 6, cursor.y - size.height - offset)
         let cardRect = NSRect(x: x, y: y, width: size.width, height: size.height)
+        bubbleAnchorMidX = cardRect.midX
         bubblePanel.setFrame(cardRect.insetBy(dx: -bubbleShadowInset, dy: -bubbleShadowInset), display: true)
         bubblePanel.orderFrontRegardless()
         startBubbleTimer()
@@ -218,6 +221,7 @@ public final class QuickReadFloatingPanelController: NSObject {
         bubbleDismissTimer?.invalidate()
         bubbleDismissTimer = nil
         selection = nil
+        bubbleAnchorMidX = nil
         bubblePanel.orderOut(nil)
     }
 
@@ -517,9 +521,10 @@ public final class QuickReadFloatingPanelController: NSObject {
                                         width: bubbleWidth, height: bubbleHeight)
         bubbleContainer.frame = bubbleShadowView.bounds
         guard resizeVisiblePanel else { return }
-        let mid = CGPoint(x: old.midX, y: old.midY)
+        let anchorMidX = bubbleAnchorMidX ?? old.midX
+        let mid = CGPoint(x: anchorMidX, y: old.midY)
         let visible = (bubblePanel.screen ?? NSScreen.screens.first { $0.frame.contains(mid) })?.visibleFrame
-        let centered = old.midX - bubbleWidth / 2
+        let centered = anchorMidX - bubbleWidth / 2
         let x = visible.map { min(max($0.minX, centered), max($0.minX, $0.maxX - bubbleWidth)) } ?? centered
         let cardRect = NSRect(x: x, y: old.minY, width: bubbleWidth, height: bubbleHeight)
         bubblePanel.setFrame(cardRect.insetBy(dx: -bubbleShadowInset, dy: -bubbleShadowInset), display: true)
@@ -631,7 +636,11 @@ public final class QuickReadFloatingPanelController: NSObject {
 
         if mode == .player {
             let prefix = state.localOnly ? "本地" : "云端"
-            setCompactTitle(engineBtn, attributed("\(prefix) · \(state.engineBadge)", color: state.localOnly ? NSColor(srgbRed: 0.52, green: 0.90, blue: 0.65, alpha: 1) : NSColor(srgbRed: 0.99, green: 0.78, blue: 0.42, alpha: 1), size: 11.5, weight: .semibold))
+            let usage = state.cloudPrefetchMode == .zeroPrefetch ? "极省" : "已发送约 \(state.actualDispatchedChars) 字"
+            let engineTitle = state.paidCloud ? "\(state.engineBadge) · \(usage)" : "\(prefix) · \(state.engineBadge)"
+            let totals = "预计 \(state.estimatedSpokenChars) · 已发送 \(state.actualDispatchedChars) · 缓存复用 \(state.cacheReusedChars) · 待播预取 \(state.pendingPrefetchChars)"
+            engineBtn.toolTip = state.paidCloud ? ([totals] + state.modelUsage.map { $0.summary } + [state.cloudPrefetchMode.description, "字数按 UTF-16 估算，实际费用以服务商账单为准。"]).joined(separator: "\n") : nil
+            setCompactTitle(engineBtn, attributed(engineTitle, color: state.localOnly ? NSColor(srgbRed: 0.52, green: 0.90, blue: 0.65, alpha: 1) : NSColor(srgbRed: 0.99, green: 0.78, blue: 0.42, alpha: 1), size: 11.5, weight: .semibold))
             setCompactTitle(speedBtn, attributed(Self.formatRate(state.rate), color: .white, size: 11.5, weight: .medium))
             setCompactTitle(codeToggleBtn, attributed(state.skipCodeBlocks ? "跳代码" : "读代码", color: state.skipCodeBlocks ? NSColor(white: 0.85, alpha: 1) : NSColor(srgbRed: 0.55, green: 0.78, blue: 1, alpha: 1), size: 11, weight: .medium))
 
@@ -653,7 +662,7 @@ public final class QuickReadFloatingPanelController: NSObject {
                 setPillTitle(primaryActionBtn, "取消", weight: .semibold)
                 secondaryActionBtn.isHidden = true
             case "awaiting_cloud_confirm":
-                subtitleLabel.stringValue = "云端朗读约 \(state.pendingCloudChars) 字（将消耗云端额度）"
+                subtitleLabel.stringValue = "\(state.engineBadge) · 预计 \(state.estimatedSpokenChars) 字，命中缓存可复用。" + (state.paidCloud ? "\n\(state.cloudPrefetchMode.description)" : "")
                 setPillTitle(primaryActionBtn, "继续云端朗读", weight: .semibold)
                 secondaryActionBtn.isHidden = false
                 setPillTitle(secondaryActionBtn, "取消", weight: .medium)
@@ -671,7 +680,7 @@ public final class QuickReadFloatingPanelController: NSObject {
                     secondaryActionBtn.isHidden = false
                     setPillTitle(secondaryActionBtn, "读剪贴板", weight: .medium)
                 } else if state.canRetry {
-                    setPillTitle(primaryActionBtn, "重试", weight: .semibold)
+                    setPillTitle(primaryActionBtn, ["uncertain_billing", "succeeded_but_decode_failed"].contains(state.errorCode ?? "") ? "重新请求这句" : "重试", weight: .semibold)
                     secondaryActionBtn.isHidden = !state.canSkip
                     setPillTitle(secondaryActionBtn, "跳过这句", weight: .medium)
                 } else if state.canReadClipboard {

@@ -81,6 +81,7 @@ export interface ChunkTiming {
 }
 
 export interface SessionOptions {
+  audibleEvents?: boolean;
   // Silence to leave between the previous session's last sample and this
   // session's first one, scheduled on the audio clock. A paragraph is one
   // session, so this is the inter-paragraph pause: putting it here (rather
@@ -91,6 +92,12 @@ export interface SessionOptions {
 
 export type WebAudioPlayerEvent =
   | { type: 'chunk-start'; chunkIndex: number }
+  | {
+      type: 'chunk-scheduled' | 'chunk-audible' | 'chunk-cancelled';
+      generation: number;
+      chunkIndex: number;
+    }
+  | { type: 'chunk-end'; generation: number; chunkIndex: number }
   | { type: 'session-end' }
   | { type: 'context-error'; message: string };
 
@@ -102,11 +109,14 @@ interface ScheduledChunk {
     source: TTSAudioBufferSourceNode;
     gainNode: TTSAudioGainNode;
     gain: TTSAudioGainNode['gain'];
+    startTime: number;
   } | null;
   startTime: number;
   duration: number;
   timing: ChunkTiming;
   ended: boolean;
+  audible: boolean;
+  renderEnded: boolean;
 }
 
 interface PlayerSession {
@@ -118,6 +128,8 @@ interface PlayerSession {
   pausedAt: number | null;
   // Audio-clock time of the latest sound reported as heard.
   heardAt: number;
+  audibleEvents: boolean;
+  audibleTimer?: ReturnType<typeof setTimeout>;
   ended: boolean;
   endedEmitted: boolean;
   waiters: Array<(ready: boolean) => void>;
@@ -406,7 +418,8 @@ export class WebAudioPlayer implements TTSAudioPlayer {
       chunks: [],
       nextStartTime: carryOver > 0 ? carryOver + Math.max(0, opts?.startAfterPreviousSec ?? 0) : 0,
       pausedAt: null,
-      heardAt: 0,
+      heardAt: -Infinity,
+      audibleEvents: opts?.audibleEvents ?? false,
       ended: false,
       endedEmitted: false,
       waiters: [],
@@ -432,6 +445,8 @@ export class WebAudioPlayer implements TTSAudioPlayer {
       duration: buffer.duration,
       timing,
       ended: false,
+      audible: false,
+      renderEnded: false,
     };
     session.chunks.push(chunk);
     session.nextStartTime = start + buffer.duration + Math.max(0, timing.gapSec);
@@ -461,6 +476,7 @@ export class WebAudioPlayer implements TTSAudioPlayer {
     const session = this.#session;
     if (!session) return;
     this.#session = null;
+    this.#cancelAudibleEvents(session);
     // A session cut short (stop, seek, skip to another sentence) has no end to
     // hand over: its scheduled tail never sounds, so the next session must
     // start from the live clock. The handover between two paragraphs aborts
@@ -491,7 +507,9 @@ export class WebAudioPlayer implements TTSAudioPlayer {
     const session = this.#session;
     if (ctx?.state !== 'running') return;
     if (session) {
+      this.#heardTime(ctx, session);
       const pausedAt = (session.pausedAt ??= ctx.currentTime);
+      this.#cancelAudibleEvents(session);
       this.#fadeOut(ctx, session);
       await new Promise((resolve) => setTimeout(resolve, SUSPEND_DELAY_MS));
       // Played, paused again, stopped or skipped meanwhile.
@@ -558,18 +576,37 @@ export class WebAudioPlayer implements TTSAudioPlayer {
     master.gain.linearRampToValueAtTime(clamped, now + FADE_SEC);
   }
 
+  getAudibleChunkElapsed(generation: number, chunkIndex: number): number | null {
+    const session = this.#session;
+    const ctx = this.#ctx;
+    const chunk = session?.chunks[chunkIndex];
+    if (!ctx || session?.generation !== generation || !chunk || session.pausedAt !== null)
+      return null;
+    return this.#elapsed(chunk, this.#heardTime(ctx, session));
+  }
+
+  #heardTime(ctx: TTSAudioContext, session: PlayerSession): number {
+    // Keep latency changes from sending the audible position backwards.
+    if (session.pausedAt === null || session.heardAt === -Infinity) {
+      session.heardAt = Math.max(
+        session.heardAt,
+        (session.pausedAt ?? ctx.currentTime) - (ctx.outputLatency ?? 0),
+      );
+    }
+    return session.heardAt;
+  }
+
+  #elapsed(chunk: ScheduledChunk, heardAt: number): number {
+    return Math.min(heardAt - chunk.startTime, chunk.duration);
+  }
+
   getPlaybackPosition(generation: number): { chunkIndex: number; mediaTimeSec: number } | null {
     const session = this.#session;
     const ctx = this.#ctx;
     if (!session || session.generation !== generation || !ctx) return null;
     const first = session.chunks[0];
     if (!first) return null;
-    // What the speakers play now: the clock runs ahead of them by the output
-    // latency, which would light each word before it is heard.
-    // Never back: outputLatency reads too low for a moment on Play.
-    const heardNow = (session.pausedAt ?? ctx.currentTime) - (ctx.outputLatency ?? 0);
-    const t = Math.max(session.heardAt, heardNow);
-    session.heardAt = t;
+    const t = this.#heardTime(ctx, session);
     let active = first;
     for (const chunk of session.chunks) {
       if (chunk.startTime <= t) active = chunk;
@@ -577,7 +614,7 @@ export class WebAudioPlayer implements TTSAudioPlayer {
     }
     // Negative only before the first chunk starts, so its first word waits
     // for its audio instead of lighting during the pause before it.
-    const within = Math.min(t - active.startTime, active.duration);
+    const within = this.#elapsed(active, t);
     return {
       chunkIndex: active.index,
       mediaTimeSec: active.timing.trimStartSec + within * active.timing.mediaScale,
@@ -611,20 +648,93 @@ export class WebAudioPlayer implements TTSAudioPlayer {
     const destination =
       this.#masterGain || this.#volume !== 1 ? this.#ensureMasterGain(ctx) : ctx.destination;
     gainNode.connect(destination);
-    source.onended = () => this.#handleChunkEnded(session, chunk);
+    source.onended = () => {
+      if (session.pausedAt === null && chunk.output?.source === source) {
+        if (!session.audibleEvents) {
+          this.#handleChunkEnded(session, chunk);
+          return;
+        }
+        chunk.renderEnded = true;
+        this.#pollAudibleEvents(ctx, session);
+      }
+    };
     if (offset > 0) {
       gain.setValueAtTime(0, ctx.currentTime);
       gain.setValueAtTime(0, start);
       gain.linearRampToValueAtTime(1, start + FADE_SEC);
     }
     source.start(start, offset);
-    chunk.output = { source, gainNode, gain };
+    chunk.output = { source, gainNode, gain, startTime: start };
+    if (session.audibleEvents) {
+      chunk.audible = false;
+      chunk.renderEnded = false;
+      session.onEvent({
+        type: 'chunk-scheduled',
+        generation: session.generation,
+        chunkIndex: chunk.index,
+      });
+      this.#pollAudibleEvents(ctx, session);
+    }
+  }
+
+  #pollAudibleEvents(ctx: TTSAudioContext, session: PlayerSession): void {
+    clearTimeout(session.audibleTimer);
+    if (this.#session !== session || session.pausedAt !== null) return;
+    const heardAt = this.#heardTime(ctx, session);
+    let next = Infinity;
+    for (const chunk of session.chunks) {
+      if (!chunk.output || chunk.ended) continue;
+      const elapsed = this.#elapsed(chunk, heardAt);
+      if (!chunk.audible) {
+        if (heardAt < chunk.output.startTime) {
+          next = Math.min(next, chunk.output.startTime - heardAt);
+          break;
+        }
+        chunk.audible = true;
+        session.onEvent({
+          type: 'chunk-audible',
+          generation: session.generation,
+          chunkIndex: chunk.index,
+        });
+        if (this.#session !== session || session.pausedAt !== null) return;
+      }
+      if (chunk.renderEnded) {
+        if (elapsed < chunk.duration) {
+          next = Math.min(next, chunk.duration - elapsed);
+          break;
+        }
+        this.#handleChunkEnded(session, chunk);
+        if (this.#session !== session || session.pausedAt !== null) return;
+      }
+    }
+    if (Number.isFinite(next)) {
+      session.audibleTimer = setTimeout(
+        () => this.#pollAudibleEvents(ctx, session),
+        Math.max(4, next * 1000),
+      );
+    }
+  }
+
+  #cancelAudibleEvents(session: PlayerSession): void {
+    clearTimeout(session.audibleTimer);
+    if (!session.audibleEvents) return;
+    for (const chunk of session.chunks) {
+      if (!chunk.ended && chunk.output) {
+        session.onEvent({
+          type: 'chunk-cancelled',
+          generation: session.generation,
+          chunkIndex: chunk.index,
+        });
+      }
+    }
   }
 
   #fadeOut(ctx: TTSAudioContext, session: PlayerSession): void {
     const now = ctx.currentTime;
-    for (const { output } of session.chunks) {
+    for (const chunk of session.chunks) {
+      const { output } = chunk;
       if (!output) continue;
+      if (session.audibleEvents) chunk.output = null;
       const { source, gain } = output;
       // From where it is: another fade may still be running.
       const level = gain.value;
@@ -642,12 +752,15 @@ export class WebAudioPlayer implements TTSAudioPlayer {
     const { pausedAt } = session;
     if (pausedAt === null) return;
     session.pausedAt = null;
-    const pausedFor = ctx.currentTime + SCHEDULE_SAFETY_SEC - pausedAt;
+    const positionAtPause = session.audibleEvents ? session.heardAt : pausedAt;
+    const pausedFor = ctx.currentTime + SCHEDULE_SAFETY_SEC - positionAtPause;
     session.nextStartTime += pausedFor;
-    session.heardAt += pausedFor;
+    session.heardAt = session.audibleEvents
+      ? ctx.currentTime - (ctx.outputLatency ?? 0)
+      : session.heardAt + pausedFor;
     for (const chunk of session.chunks) {
       if (chunk.ended) continue;
-      const played = Math.max(0, pausedAt - chunk.startTime);
+      const played = Math.max(0, Math.min(chunk.duration, positionAtPause - chunk.startTime));
       chunk.startTime += pausedFor;
       this.#startChunk(ctx, session, chunk, played);
     }
@@ -668,11 +781,13 @@ export class WebAudioPlayer implements TTSAudioPlayer {
   }
 
   #handleChunkEnded(session: PlayerSession, chunk: ScheduledChunk): void {
-    if (this.#session !== session) return;
+    if (this.#session !== session || chunk.ended) return;
     chunk.ended = true;
     const waiters = session.waiters;
     session.waiters = [];
     for (const waiter of waiters) waiter(true);
+    session.onEvent({ type: 'chunk-end', generation: session.generation, chunkIndex: chunk.index });
+    if (this.#session !== session) return;
     const next = session.chunks[chunk.index + 1];
     if (next) {
       session.onEvent({ type: 'chunk-start', chunkIndex: next.index });
@@ -701,9 +816,11 @@ export class WebAudioPlayer implements TTSAudioPlayer {
     // playback: try to keep going. If the OS refuses, the next user action
     // surfaces the failure through resumeContext().
     console.log(`[TTS] audio context ${ctx.state}; attempting auto-resume`);
-    this.#resume(ctx).catch((err) => {
-      console.warn('[TTS] audio context auto-resume failed', err);
-      this.#session?.onEvent({
+    const session = this.#session;
+    this.#resume(ctx).catch(() => {
+      if (this.#session !== session) return;
+      console.warn('[TTS] audio context auto-resume failed');
+      session.onEvent({
         type: 'context-error',
         message: `AudioContext ${ctx.state}`,
       });

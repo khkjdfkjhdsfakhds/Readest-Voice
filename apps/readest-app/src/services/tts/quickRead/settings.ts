@@ -1,6 +1,8 @@
 import {
   DEFAULT_QUICK_READ_SETTINGS as defaults,
   DEFAULT_SELECTION_BUBBLE_ACTIONS,
+  CLOUD_PREFETCH_MODES,
+  type CloudPrefetchMode,
   LEGACY_GEMINI_PROMPTS,
   SELECTION_BUBBLE_ACTION_KEYS,
   type QuickReadSettings,
@@ -16,6 +18,9 @@ const ids = (value: unknown, fallback: string[] = []) => [
       : fallback,
   ),
 ];
+
+const isCloudPrefetchMode = (value: unknown): value is CloudPrefetchMode =>
+  CLOUD_PREFETCH_MODES.some((mode) => mode === value);
 
 export function normalizeQuickReadSettings(raw: unknown): QuickReadSettings {
   const value = object(raw);
@@ -37,6 +42,9 @@ export function normalizeQuickReadSettings(raw: unknown): QuickReadSettings {
   const selectionBubbleActions = SELECTION_BUBBLE_ACTION_KEYS.filter((key) => actionKeys.has(key));
   return {
     orbVisible: bool('orbVisible'),
+    cloudPrefetchMode: isCloudPrefetchMode(value['cloudPrefetchMode'])
+      ? value['cloudPrefetchMode']
+      : defaults.cloudPrefetchMode,
     selectionBubbleMode:
       mode === 'manual' || mode === 'off'
         ? 'off'
@@ -52,7 +60,7 @@ export function normalizeQuickReadSettings(raw: unknown): QuickReadSettings {
       typeof value['cloudConfirmThreshold'] === 'number' &&
       Number.isSafeInteger(value['cloudConfirmThreshold']) &&
       value['cloudConfirmThreshold'] > 0
-        ? value['cloudConfirmThreshold']
+        ? Math.min(value['cloudConfirmThreshold'], defaults.cloudConfirmThreshold)
         : defaults.cloudConfirmThreshold,
     aiBundleIds: ids(value['aiBundleIds'], defaults.aiBundleIds),
     disabledBubbleBundleIds: ids(value['disabledBubbleBundleIds']),
@@ -124,6 +132,8 @@ export function parseNativeSettingChange(
   key: string,
   value: string,
 ): Partial<QuickReadSettings> | null {
+  if (key === 'cloudPrefetchMode' && isCloudPrefetchMode(value))
+    return { cloudPrefetchMode: value };
   if (key === 'orbVisible' || key === 'skipCodeBlocks' || key === 'earconEnabled') {
     return value === 'true' || value === 'false' ? { [key]: value === 'true' } : null;
   }

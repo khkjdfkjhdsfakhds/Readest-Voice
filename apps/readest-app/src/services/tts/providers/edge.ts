@@ -3,7 +3,7 @@
 // EdgeSpeechTTS (@/libs/edgeTTS); this adapter owns the contract-level
 // concerns — the rate-1.0 invariant and permanent-error classification.
 
-import { EDGE_TTS_PROTOCOL, EdgeSpeechTTS } from '@/libs/edgeTTS';
+import { EDGE_TTS_PROTOCOL, EdgeSpeechTTS, type EdgeQuickReadDispatch } from '@/libs/edgeTTS';
 import { getSpokenText } from '../spokenText';
 import type { TTSVoice } from '../types';
 import {
@@ -52,6 +52,19 @@ export class EdgeSpeechProvider implements SpeechProvider {
     }
   }
 
+  prepareQuickRead(): void {
+    this.#tts ??= new EdgeSpeechTTS('wss');
+  }
+
+  synthesizeQuickRead(
+    req: SpeechSynthesisRequest,
+    signal: AbortSignal,
+    dispatch: EdgeQuickReadDispatch,
+  ): Promise<ArrayBuffer> {
+    this.prepareQuickRead();
+    return this.#tts!.createQuickReadAudioData({ ...req, rate: 1 }, signal, dispatch);
+  }
+
   async getAllVoices(): Promise<TTSVoice[]> {
     return EdgeSpeechTTS.voices;
   }
@@ -87,6 +100,10 @@ export class EdgeSpeechProvider implements SpeechProvider {
   }
 
   // Audio cached before the text was spelled out for the voice is not replayed.
+  effectiveText(req: SpeechSynthesisRequest): string {
+    return getSpokenText(req.text, req.lang)?.text ?? req.text;
+  }
+
   cacheScope(req: SpeechSynthesisRequest): string {
     return getSpokenText(req.text, req.lang) ? 'spoken-1' : '';
   }

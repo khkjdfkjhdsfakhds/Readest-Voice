@@ -72,6 +72,35 @@ describe('P1-06: EdgeSpeechTTS aborts underlying HTTP / WebSocket synthesis when
     vi.restoreAllMocks();
   });
 
+  it('exposes the actual normalized speech text for Quick Read accounting', () => {
+    const edge = new EdgeSpeechProvider();
+    expect(
+      edge.effectiveText({
+        text: 'cafe\u0301',
+        lang: 'fr-FR',
+        voice: 'fr-FR-DeniseNeural',
+        pitch: 1,
+      }),
+    ).toBe('café');
+  });
+
+  it('opens no probe connection for Quick Read and aborts the first real clause', async () => {
+    const edge = new EdgeSpeechProvider();
+    edge.prepareQuickRead();
+    expect(wsInstances).toHaveLength(0);
+    expect(fetchWithAuthMock).not.toHaveBeenCalled();
+    const controller = new AbortController();
+    const result = edge.synthesize(
+      { text: 'First actual clause.', lang: 'en-US', voice: 'en-US-AriaNeural', pitch: 1 },
+      controller.signal,
+    );
+    const rejected = expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.waitFor(() => expect(wsInstances).toHaveLength(1));
+    controller.abort();
+    await rejected;
+    expect(wsInstances[0]?.closed).toBe(true);
+  });
+
   it('aborts the underlying HTTP fetchWithAuth signal when the sole caller cancels', async () => {
     let capturedSignal: AbortSignal | undefined;
     let firstInitCall = true;

@@ -187,6 +187,7 @@ sentry = { version = "0.42", default-features = false, features = [
 tauri-plugin-sentry = { version = "0.5", default-features = false }
 
 [target."cfg(target_os = \"macos\")".dependencies]
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 rand = "0.8"
 cocoa = "0.25"
 objc = "0.2.7"

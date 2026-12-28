@@ -2,7 +2,15 @@ import type { CustomTTSService } from '@/types/customTTS';
 import { applyEdgeFade, findSpeechBounds } from '../pcm';
 import { timeStretchInWorker } from '../timeStretchWorker';
 import {
-  clearAmbiguousBillingFailures,
+  digestQuickReadIdentity,
+  getCanonicalLocalOnlyBaseUrl,
+  isValidLocalOnlyTargetUrl,
+  isUncertainQuickReadBilling,
+  quickReadBillingLedger,
+  type QuickReadDispatchGate,
+  type QuickReadNativeSpeech,
+  type QuickReadSpeechTransport,
+  type QuickReadBillingState,
   formatLocalTTSError,
   isLocalOnlyCustomService,
   TTSVoiceFatalError,
@@ -10,8 +18,8 @@ import {
 import {
   CUSTOM_TTS_PROVIDER_ID,
   LOOPBACK_MAX_LOOKAHEAD_SENTENCES,
-  MINIMAX_MAX_LOOKAHEAD_SENTENCES,
   OpenAICompatibleSpeechProvider,
+  type QuickReadSpeechObserver,
 } from '../providers/openaiCompatible';
 import { EdgeSpeechProvider } from '../providers/edge';
 import { TTSUtils } from '../TTSUtils';
@@ -20,10 +28,22 @@ import {
   type ResolvedVoiceTarget,
   resolveVoiceTarget,
 } from '../voicePolicy';
-import { WebAudioPlayer, type TTSAudioBuffer, type WebAudioPlayerEvent } from '../WebAudioPlayer';
+import {
+  WebAudioPlayer,
+  type SessionOptions,
+  type TTSAudioBuffer,
+  type WebAudioPlayerEvent,
+} from '../WebAudioPlayer';
+import { normalizeQuickReadSettings } from './settings';
 import { buildQuickReadClauses, estimateSpokenChars } from './textCleaner';
 import {
+  CLOUD_PREFETCH_CHAR_LIMIT,
   DEFAULT_QUICK_READ_SETTINGS,
+  quickReadSourcePrivacy,
+  type QuickReadSourcePrivacy,
+  type QuickReadLifecycle,
+  type QuickReadRequestState,
+  type QuickReadUsage,
   type QuickReadClause,
   type QuickReadMode,
   type QuickReadPanelState,
@@ -35,19 +55,22 @@ import {
 } from './types';
 
 const MAX_MEMORY_AUDIO_BYTES = 8 * 1024 * 1024;
-const MINIMAX_MAX_PENDING_CHARS = 300;
+const STEP_DEBOUNCE_MS = 120;
+const CLOUD_REQUEST_TIMEOUT_MS = 90_000;
+const SMART_TAIL_SECONDS = 1.8;
+const SMART_TAIL_PROGRESS = 0.7;
 const MODEL_WARMUP_NOTICE_MS = 600;
 const CLAUSE_GAP_SEC = 0.08;
 const AUDIO_CLOCK_VERIFY_TIMEOUT_MS = 1200;
 
-import { normalizeQuickReadSettings } from './settings';
-
 export interface QuickReadAudioDriver {
   ensureContext(): Promise<unknown>;
   getAudioClockTime?(): number;
+  getAudibleChunkElapsed?(generation: number, chunkIndex: number): number | null;
+  getPlaybackPosition?(generation: number): { chunkIndex: number; mediaTimeSec: number } | null;
   decode(data: ArrayBuffer): Promise<TTSAudioBuffer>;
   createMonoBuffer(samples: Float32Array, sampleRate: number): Promise<TTSAudioBuffer>;
-  startSession(onEvent: (event: WebAudioPlayerEvent) => void): number;
+  startSession(onEvent: (event: WebAudioPlayerEvent) => void, options?: SessionOptions): number;
   scheduleChunk(
     generation: number,
     buffer: TTSAudioBuffer,
@@ -72,9 +95,14 @@ export interface QuickReadControllerOptions {
   isCustomAllowed?: () => boolean;
   audioDriver?: QuickReadAudioDriver;
   synthesize?: QuickReadSynthesizer;
-  onClaimOwnership?: () => Promise<number>;
+  nativeSpeech?: QuickReadNativeSpeech;
+  onClaimOwnership?: (requestId: string) => Promise<number | null>;
+  isRequestActive?: (requestId: string) => Promise<boolean>;
+  onStopRequest?: (requestId: string) => Promise<void>;
+  onPauseRequest?: (requestId: string, stateSeq: number) => Promise<QuickReadRequestState | null>;
+  onResumeRequest?: (requestId: string, stateSeq: number) => Promise<QuickReadRequestState | null>;
   onReleaseOwnership?: (generation: number | null) => void;
-  onEarcon?: (kind: 'start' | 'end') => void;
+  onEarcon?: (kind: 'start' | 'end', requestId: string) => void;
   onRequestNextReply?: (nextReplyKey: string) => void;
   getRate?: () => number;
   setRatePersist?: (rate: number) => void;
@@ -87,6 +115,47 @@ interface DecodedCacheEntry {
   samples: Float32Array;
   sampleRate: number;
   byteLength: number;
+  privacy: QuickReadSourcePrivacy;
+}
+
+type PreparedAudio = {
+  buffer: TTSAudioBuffer;
+  trimStartSec: number;
+  mediaScale: number;
+  rawStartSec: number;
+  rawDurationSec: number;
+};
+
+type PrefetchReservation = { chars: number; model: string; abort: AbortController };
+type SynthesisFlight = {
+  audio: Promise<DecodedCacheEntry>;
+  abort: AbortController;
+  privacy: QuickReadSourcePrivacy;
+};
+
+class QuickReadBillingError extends Error {
+  constructor(
+    readonly key: string,
+    readonly decodeFailed = false,
+    readonly inFlight = false,
+  ) {
+    super(
+      inFlight ? 'in_flight' : decodeFailed ? 'succeeded_but_decode_failed' : 'uncertain_billing',
+    );
+  }
+}
+
+const quickReadAbort = () => new DOMException('Aborted', 'AbortError');
+const isQuickReadAbort = (error: unknown) =>
+  error instanceof DOMException && error.name === 'AbortError';
+
+function subscribeToAudio<Audio>(audio: Promise<Audio>, playback: AbortSignal): Promise<Audio> {
+  return new Promise((resolve, reject) => {
+    const detach = () => reject(quickReadAbort());
+    playback.addEventListener('abort', detach, { once: true });
+    if (playback.aborted) detach();
+    void audio.then(resolve, reject).finally(() => playback.removeEventListener('abort', detach));
+  });
 }
 
 const defaultTranslate = (key: string) => key;
@@ -96,12 +165,17 @@ export class QuickReadController {
   #isCustomAllowed: () => boolean;
   #customProvider: OpenAICompatibleSpeechProvider;
   #edgeProvider: EdgeSpeechProvider;
-  #edgeInitialized = false;
   #audio: QuickReadAudioDriver;
   #customSynthesize?: QuickReadSynthesizer;
-  #onClaimOwnership?: () => Promise<number>;
+  #nativeSpeech?: QuickReadNativeSpeech;
+  #onClaimOwnership: QuickReadControllerOptions['onClaimOwnership'];
+  #isRequestActive: QuickReadControllerOptions['isRequestActive'];
+  #onStopRequest: QuickReadControllerOptions['onStopRequest'];
+  #onPauseRequest: QuickReadControllerOptions['onPauseRequest'];
+  #pendingPause?: Promise<void>;
+  #onResumeRequest: QuickReadControllerOptions['onResumeRequest'];
   #onReleaseOwnership?: (generation: number | null) => void;
-  #onEarcon?: (kind: 'start' | 'end') => void;
+  #onEarcon?: (kind: 'start' | 'end', requestId: string) => void;
   #onRequestNextReply?: (nextReplyKey: string) => void;
   #getRate: () => number;
   #setRatePersist?: (rate: number) => void;
@@ -114,15 +188,26 @@ export class QuickReadController {
 
   // Session state
   #requestId: string | null = null;
-  #runToken = 0;
+  #playbackGeneration = 0;
+  #stateSeq = 0;
+  #lifecycle: QuickReadLifecycle = 'cancelled';
+  #contentRevision = 0;
+  #synthesisEpoch = 0;
+  #receivedPayload = false;
+  #wakePrefetch?: () => void;
+  #reservations = new Map<number, PrefetchReservation>();
+  #modelUsage = new Map<string, QuickReadUsage & { model: string }>();
+  #dispatchedBeforeMount = 0;
   #abortController: AbortController | null = null;
   #ownerGeneration: number | null = null;
-  #playerGeneration = 0;
+  #latestYieldGeneration = 0;
+  #ownershipQueue = Promise.resolve<number | null>(null);
   #warmupTimer: ReturnType<typeof setTimeout> | null = null;
 
   #status: QuickReadStatus = 'idle';
   #mode: QuickReadMode | null = null;
   #sourceKind: QuickReadSourceKind = 'none';
+  #sourcePrivacy = quickReadSourcePrivacy({});
   #sourceLabel = '';
   #rawText = '';
   #rawBlocks: QuickReadTriggerPayload['blocks'] = [];
@@ -137,8 +222,8 @@ export class QuickReadController {
   #errorCode: string | null = null;
   #errorMessage: string | null = null;
   #lastBillingFailureKey: string | null = null;
+  #clearingBilling = false;
   #confirmedCloudKey: string | null = null;
-  #autoPausedToken: number | null = null;
   #canRetry = false;
   #canSkip = false;
   #canReadClipboard = false;
@@ -150,7 +235,10 @@ export class QuickReadController {
   // Pause/Resume, Prev sentence, Re-read, and live speed adjustments.
   #pcmCache = new Map<string, DecodedCacheEntry>();
   #pcmCacheBytes = 0;
-  #inflightByClause = new Map<number, Promise<DecodedCacheEntry>>();
+  #taskAudio = new Map<string, DecodedCacheEntry>();
+  #playbackPosition?: () => { index: number; offset: number } | undefined;
+  #resumeOffset = 0;
+  #synthesisFlights = new Map<string, SynthesisFlight>();
 
   constructor(options: QuickReadControllerOptions) {
     this.#getServices = options.getServices;
@@ -161,7 +249,12 @@ export class QuickReadController {
     this.#edgeProvider = new EdgeSpeechProvider();
     this.#audio = options.audioDriver ?? (new WebAudioPlayer() as unknown as QuickReadAudioDriver);
     this.#customSynthesize = options.synthesize;
+    this.#nativeSpeech = options.nativeSpeech;
     this.#onClaimOwnership = options.onClaimOwnership;
+    this.#isRequestActive = options.isRequestActive;
+    this.#onStopRequest = options.onStopRequest;
+    this.#onPauseRequest = options.onPauseRequest;
+    this.#onResumeRequest = options.onResumeRequest;
     this.#onReleaseOwnership = options.onReleaseOwnership;
     this.#onEarcon = options.onEarcon;
     this.#onRequestNextReply = options.onRequestNextReply;
@@ -195,7 +288,12 @@ export class QuickReadController {
   }
 
   updateSettings(patch: Partial<QuickReadSettings>): void {
+    const oldMode = this.#settings.cloudPrefetchMode;
     this.#settings = normalizeQuickReadSettings({ ...this.#settings, ...patch });
+    if (oldMode !== this.#settings.cloudPrefetchMode) {
+      this.#reclaimPrefetch();
+      this.#wakePrefetch?.();
+    }
     this.#emit();
   }
 
@@ -203,9 +301,14 @@ export class QuickReadController {
     const target = this.#activeTarget ?? resolveVoiceTarget(this.#getServices());
     return {
       requestId: this.#requestId,
+      stateSeq: this.#stateSeq,
+      lifecycle: this.#lifecycle,
+      cloudPrefetchMode: this.#settings.cloudPrefetchMode,
+      paidCloud: Boolean(target && this.#isPaid(target)),
+      ...this.#usage(target),
       status: this.#status,
       sourceLabel: this.#sourceLabel,
-      engineBadge: target?.label ?? '默认音色',
+      engineBadge: target ? this.#modelName(target) : '默认音色',
       voiceId: target?.voiceId ?? '',
       localOnly: target?.localOnly ?? true,
       currentClause: this.#clauses[this.#clauseIndex]?.text ?? '',
@@ -231,57 +334,84 @@ export class QuickReadController {
       rawBlocks: this.#rawBlocks,
       rawText: this.#rawText,
       sourceKind: this.#sourceKind,
+      ...this.#sourcePrivacy,
       mode: this.#mode,
       drawerOpen: this.#drawerOpen,
     };
   }
 
   getPanelState(): QuickReadPanelState {
-    const s = this.getSnapshot();
-    return {
-      status: s.status,
-      sourceLabel: s.sourceLabel,
-      engineBadge: s.engineBadge,
-      voiceId: s.voiceId,
-      localOnly: s.localOnly,
-      currentClause: s.currentClause,
-      clauseIndex: s.clauseIndex,
-      totalClauses: s.totalClauses,
-      rate: s.rate,
-      skipCodeBlocks: s.skipCodeBlocks,
-      hasNextReply: s.hasNextReply,
-      partialWarning: s.partialWarning,
-      pendingCloudChars: s.pendingCloudChars,
-      errorCode: s.errorCode,
-      errorMessage: s.errorMessage,
-      canRetry: s.canRetry,
-      canSkip: s.canSkip,
-      canReadClipboard: s.canReadClipboard,
-      clipboardCharEstimate: s.clipboardCharEstimate,
-      clipboardAgeSec: s.clipboardAgeSec,
-      orbVisible: s.orbVisible,
-      selectionBubbleMode: s.selectionBubbleMode,
-      earconEnabled: s.earconEnabled,
-    };
+    const {
+      clauses,
+      nextReplyKey,
+      rawBlocks,
+      rawText,
+      sourceKind,
+      sourceOrigin,
+      originChain,
+      allowDiskCache,
+      mode,
+      drawerOpen,
+      ...panel
+    } = this.getSnapshot();
+    return panel;
   }
 
-  beginExtracting(): void {
-    this.#cancelActivePipeline();
-    this.#status = 'extracting';
-    this.#errorCode = null;
-    this.#errorMessage = null;
-    this.#canRetry = false;
-    this.#canSkip = false;
+  #adoptRequest(state: QuickReadRequestState): boolean {
+    if (state.stateSeq < this.#stateSeq) return false;
+    if (
+      state.requestId === this.#requestId &&
+      this.#lifecycle === 'cancelled' &&
+      state.lifecycle !== 'cancelled'
+    )
+      return false;
+    if (state.requestId !== this.#requestId) {
+      this.#invalidateSynthesis();
+      this.#cancelActivePipeline();
+      this.#releaseOwnership();
+      this.#clearSessionContent();
+      this.#clearMemoryCache();
+      this.#modelUsage.clear();
+      this.#dispatchedBeforeMount = state.actualDispatchedChars ?? 0;
+      this.#activeTarget = null;
+      this.#receivedPayload = false;
+      this.#requestId = state.requestId;
+      this.#pendingPause = undefined;
+      this.#pendingCloudChars = 0;
+      this.#confirmedCloudKey = null;
+      this.#lastBillingFailureKey = null;
+      this.#errorCode = null;
+      this.#errorMessage = null;
+      this.#canRetry = false;
+      this.#canSkip = false;
+      this.#canReadClipboard = false;
+      this.#status = 'extracting';
+    }
+    // A renderer-initiated pause freezes immediately. A payload stamped just before
+    // the native pause arrives can still bring text, but cannot unfreeze the task.
+    const pausePending = this.#lifecycle === 'frozen' && this.#stateSeq === state.stateSeq;
+    this.#stateSeq = state.stateSeq;
+    if (!pausePending || state.lifecycle !== 'active') this.#lifecycle = state.lifecycle;
+    return true;
+  }
+
+  beginExtracting(state: QuickReadRequestState): void {
+    if (!this.#adoptRequest(state) || this.#receivedPayload) return;
+    this.#status = state.lifecycle === 'frozen' ? 'paused' : 'extracting';
     this.#emit();
   }
 
   /** Entry point when native Rust/AX delivers an extracted payload. */
   async handleTrigger(payload: QuickReadTriggerPayload): Promise<void> {
-    this.#cancelActivePipeline();
-    const token = ++this.#runToken;
-    this.#requestId = payload.requestId;
+    const wasPaused = this.#requestId === payload.requestId && this.#status === 'paused';
+    if (!this.#adoptRequest(payload) || this.#receivedPayload || this.#lifecycle === 'cancelled')
+      return;
+    this.#receivedPayload = true;
+    const token = ++this.#playbackGeneration;
+    this.#contentRevision += 1;
     this.#mode = payload.mode;
     this.#sourceKind = payload.sourceKind;
+    this.#sourcePrivacy = quickReadSourcePrivacy(payload);
     this.#hasNextReply = Boolean(payload.hasNextReply);
     this.#nextReplyKey = payload.nextReplyKey ?? null;
     this.#partialWarning = Boolean(payload.partialContentWarning);
@@ -295,8 +425,19 @@ export class QuickReadController {
     if (payload.errorCode || !payload.text.trim()) {
       this.#clearSessionContent();
       this.#status = 'error';
-      this.#errorCode = payload.errorCode ?? 'empty_text';
-      this.#errorMessage = payload.errorMessage ?? '未获取到可朗读的文字。';
+      const knownErrors = [
+        'ax_permission_denied',
+        'no_selection',
+        'no_anchor',
+        'window_unavailable',
+        'selection_expired',
+        'empty_text',
+      ];
+      this.#errorCode = knownErrors.find((code) => code === payload.errorCode) ?? 'empty_text';
+      this.#errorMessage =
+        this.#errorCode === 'selection_expired'
+          ? '选区已过期，请重新选择文字。'
+          : '未获取到可朗读的文字。';
       this.#canReadClipboard =
         payload.errorCode === 'ax_permission_denied' ||
         payload.errorCode === 'no_selection' ||
@@ -304,11 +445,6 @@ export class QuickReadController {
         payload.errorCode === 'window_unavailable';
       this.#emit();
       return;
-    }
-
-    // Optional soft notice (e.g., terminal degraded to selection_only)
-    if (payload.errorMessage) {
-      this.#errorMessage = payload.errorMessage;
     }
 
     this.#rawText = payload.text;
@@ -330,7 +466,16 @@ export class QuickReadController {
       return;
     }
 
-    const target = resolveVoiceTarget(this.#getServices());
+    if (wasPaused || this.#lifecycle === 'frozen') {
+      this.#status = 'paused';
+      this.#emit();
+      return;
+    }
+    await this.#resolveAndPlay(token);
+  }
+
+  async #resolveAndPlay(token: number): Promise<void> {
+    const target = this.#activeTarget ?? resolveVoiceTarget(this.#getServices());
     if (!target) {
       this.#status = 'error';
       this.#errorCode = 'no_voice';
@@ -362,7 +507,7 @@ export class QuickReadController {
       } catch {
         // Handled cleanly below
       }
-      if (token !== this.#runToken) return;
+      if (token !== this.#playbackGeneration) return;
     }
     if (!target.voiceId) {
       this.#status = 'error';
@@ -374,20 +519,35 @@ export class QuickReadController {
       return;
     }
     this.#activeTarget = target;
-    this.#confirmedCloudKey = null;
-    this.#lastBillingFailureKey = null;
-    this.#pendingCloudChars = 0;
-    await this.#startPlaybackFrom(0, token);
+    await this.#startPlaybackFrom(this.#clauseIndex, token, this.#resumeOffset);
   }
 
   async confirmCloud(): Promise<void> {
     if (this.#status !== 'awaiting_cloud_confirm' || this.#clauses.length === 0) return;
     const target = this.#activeTarget ?? resolveVoiceTarget(this.#getServices());
     if (!target || !target.voiceId) return;
-    this.#confirmedCloudKey = this.#buildCloudConfirmKey(target);
+    if (this.#lifecycle !== 'active') return;
+    const key = this.#buildCloudConfirmKey(target);
+    if (this.#nativeSpeech) {
+      const requestId = this.#requestId;
+      const stateSeq = this.#stateSeq;
+      const generation = this.#playbackGeneration;
+      if (
+        !requestId ||
+        !(await this.#nativeSpeech.confirmCloud(requestId, stateSeq, key).catch(() => false))
+      )
+        return;
+      if (
+        generation !== this.#playbackGeneration ||
+        this.#lifecycle !== 'active' ||
+        this.#stateSeq !== stateSeq
+      )
+        return;
+    }
+    this.#confirmedCloudKey = key;
     this.#pendingCloudChars = 0;
-    const token = ++this.#runToken;
-    await this.#startPlaybackFrom(this.#clauseIndex, token);
+    const token = ++this.#playbackGeneration;
+    await this.#startPlaybackFrom(this.#clauseIndex, token, this.#resumeOffset);
   }
 
   async togglePause(): Promise<void> {
@@ -405,35 +565,66 @@ export class QuickReadController {
   }
 
   async pause(): Promise<void> {
-    if (
-      this.#abortController === null &&
-      this.#status !== 'playing' &&
-      this.#status !== 'loading_model' &&
-      this.#status !== 'extracting'
-    ) {
-      return;
+    if (this.#lifecycle === 'cancelled' || this.#status === 'idle') return;
+    const position = this.#playbackPosition?.();
+    if (position) {
+      this.#clauseIndex = position.index;
+      this.#resumeOffset = position.offset;
     }
-    // Bump token so any in-flight extraction/ownership/first-clause synthesis cannot auto-start playing later!
-    this.#autoPausedToken = this.#runToken + 1;
-    this.#runToken += 1;
-    this.#abortInFlightSynthesis();
-    this.#audio.abortSession();
-    this.#clearWarmupTimer();
+    if (this.#lifecycle === 'active' && this.#requestId && this.#onPauseRequest) {
+      const requestId = this.#requestId;
+      const seq = this.#stateSeq;
+      this.#pendingPause = this.#onPauseRequest(requestId, seq)
+        .then((state) => {
+          if (state && this.#requestId === requestId && this.#lifecycle === 'frozen') {
+            this.#adoptRequest(state);
+            this.#emit();
+          }
+        })
+        .catch(() => {});
+    }
+    this.#lifecycle = 'frozen';
+    this.#cancelActivePipeline();
+    this.#releaseOwnership();
     this.#status = 'paused';
     this.#emit();
-    await this.#audio.pauseContext().catch(() => {});
   }
 
   async resume(): Promise<void> {
-    if (this.#status !== 'paused' || this.#clauses.length === 0) return;
-    this.#autoPausedToken = null;
-    const token = ++this.#runToken;
-    // Restart streaming from current clause (reuses in-memory decoded PCM cache for 0 extra synthesis!).
-    await this.#startPlaybackFrom(this.#clauseIndex, token);
+    if (this.#status !== 'paused' || this.#clauses.length === 0 || !this.#requestId) return;
+    const pausedRequest = this.#requestId;
+    if (this.#pendingPause) await this.#pendingPause;
+    if (this.#requestId !== pausedRequest || this.#status !== 'paused') return;
+    if (this.#lifecycle === 'frozen') {
+      if (this.#onResumeRequest) {
+        const requestId = this.#requestId;
+        const stateSeq = this.#stateSeq;
+        const state = await this.#onResumeRequest(requestId, stateSeq).catch(() => null);
+        if (
+          this.#requestId !== requestId ||
+          this.#stateSeq !== stateSeq ||
+          this.#lifecycle !== 'frozen' ||
+          !state ||
+          state.lifecycle !== 'active' ||
+          !this.#adoptRequest(state)
+        )
+          return;
+      }
+      this.#lifecycle = 'active';
+    }
+    await this.#resolveAndPlay(++this.#playbackGeneration);
   }
 
-  async stop(options?: { releaseOwnership?: boolean }): Promise<void> {
-    const prevOwnerGen = this.#ownerGeneration;
+  async stop(options?: {
+    releaseOwnership?: boolean;
+    nativeState?: QuickReadRequestState;
+  }): Promise<void> {
+    const nativeState = options?.nativeState;
+    if (nativeState && !this.#adoptRequest(nativeState)) return;
+    const requestId = this.#requestId;
+    const notifyNative = !nativeState && requestId && this.#lifecycle !== 'cancelled';
+    this.#lifecycle = 'cancelled';
+    this.#invalidateSynthesis();
     this.#cancelActivePipeline();
     this.#clearSessionContent();
     this.#clearMemoryCache();
@@ -443,97 +634,128 @@ export class QuickReadController {
     this.#clipboardAgeSec = null;
     this.#confirmedCloudKey = null;
     this.#lastBillingFailureKey = null;
-    this.#autoPausedToken = null;
     this.#errorCode = null;
     this.#errorMessage = null;
     this.#canRetry = false;
     this.#canSkip = false;
+    if (options?.releaseOwnership !== false) this.#releaseOwnership();
+    else this.#ownerGeneration = null;
     this.#emit();
-    if (options?.releaseOwnership !== false && prevOwnerGen !== null) {
-      this.#ownerGeneration = null;
-      this.#onReleaseOwnership?.(prevOwnerGen);
-    }
+    if (notifyNative) await this.#onStopRequest?.(requestId);
   }
 
-  async yieldToOtherOwner(): Promise<void> {
-    if (this.#status === 'idle') return;
+  async yieldToOtherOwner(generation: number): Promise<void> {
+    this.#latestYieldGeneration = Math.max(this.#latestYieldGeneration, generation);
+    if (
+      this.#lifecycle !== 'active' ||
+      this.#ownerGeneration === null ||
+      this.#ownerGeneration >= generation
+    )
+      return;
     await this.stop({ releaseOwnership: false });
-    this.#ownerGeneration = null;
   }
 
   async prevClause(): Promise<void> {
-    if (this.#clauses.length === 0) return;
-    const targetIdx = Math.max(0, this.#clauseIndex - 1);
-    const token = ++this.#runToken;
-    await this.#startPlaybackFrom(targetIdx, token);
+    await this.jumpToClause(this.#clauseIndex - 1);
   }
 
   async nextClause(): Promise<void> {
-    if (this.#clauses.length === 0) return;
-    if (this.#clauseIndex + 1 >= this.#clauses.length) return;
-    const targetIdx = this.#clauseIndex + 1;
-    const token = ++this.#runToken;
-    await this.#startPlaybackFrom(targetIdx, token);
+    if (this.#clauseIndex + 1 < this.#clauses.length)
+      await this.jumpToClause(this.#clauseIndex + 1);
   }
 
   async jumpToClause(index: number): Promise<void> {
-    if (this.#clauses.length === 0) return;
-    const clamped = Math.min(Math.max(0, index), this.#clauses.length - 1);
-    const token = ++this.#runToken;
-    await this.#startPlaybackFrom(clamped, token);
+    if (this.#clauses.length === 0 || this.#lifecycle === 'cancelled') return;
+    this.#cancelActivePipeline();
+    const generation = this.#playbackGeneration;
+    this.#clauseIndex = Math.min(Math.max(0, index), this.#clauses.length - 1);
+    this.#resumeOffset = 0;
+    this.#emit();
+    if (this.#lifecycle === 'frozen') return;
+    await new Promise((resolve) => setTimeout(resolve, STEP_DEBOUNCE_MS));
+    if (generation !== this.#playbackGeneration) return;
+    await this.#startPlaybackFrom(this.#clauseIndex, generation);
   }
 
   async retryClause(): Promise<void> {
     if (this.#clauses.length === 0) return;
-    // Explicit user retry clears ONLY the ambiguous billing failure key for this sentence.
+    if (this.#lifecycle !== 'active' || this.#status !== 'error' || this.#clearingBilling) return;
     if (this.#lastBillingFailureKey) {
-      clearAmbiguousBillingFailures(this.#lastBillingFailureKey);
+      const key = this.#lastBillingFailureKey;
+      const generation = this.#playbackGeneration;
+      if (this.#nativeSpeech) {
+        if (!this.#requestId) return;
+        this.#clearingBilling = true;
+        try {
+          if (
+            !(await this.#nativeSpeech
+              .clearBillingState(this.#requestId, this.#stateSeq, key)
+              .catch(() => false))
+          )
+            return;
+        } finally {
+          this.#clearingBilling = false;
+        }
+        if (generation !== this.#playbackGeneration || this.#lastBillingFailureKey !== key) return;
+      }
+      quickReadBillingLedger.delete(key);
       this.#lastBillingFailureKey = null;
     }
-    const token = ++this.#runToken;
+    const token = ++this.#playbackGeneration;
     await this.#startPlaybackFrom(this.#clauseIndex, token);
   }
 
   async skipClause(): Promise<void> {
     if (this.#clauses.length === 0) return;
+    if (this.#lifecycle !== 'active' || this.#status !== 'error' || this.#clearingBilling) return;
     if (this.#clauseIndex + 1 >= this.#clauses.length) {
+      this.#taskAudio.clear();
       this.#status = 'finished_reply';
       this.#errorCode = null;
       this.#errorMessage = null;
+      this.#lastBillingFailureKey = null;
+      this.#canRetry = this.#canSkip = false;
       this.#emit();
       return;
     }
-    const token = ++this.#runToken;
+    const token = ++this.#playbackGeneration;
     await this.#startPlaybackFrom(this.#clauseIndex + 1, token);
   }
 
   async rereadReply(): Promise<void> {
     if (this.#clauses.length === 0) return;
-    const token = ++this.#runToken;
+    const token = ++this.#playbackGeneration;
     await this.#startPlaybackFrom(0, token);
   }
 
   continueNextReply(): void {
     if (!this.#hasNextReply || !this.#nextReplyKey) return;
-    this.beginExtracting();
     this.#onRequestNextReply?.(this.#nextReplyKey);
   }
 
   async setRate(nextRate: number): Promise<void> {
     const clamped = this.#clampRate(nextRate);
+    const position = this.#playbackPosition?.();
+    this.#reclaimPrefetch();
     this.#rate = clamped;
     this.#setRatePersist?.(clamped);
     // Re-stretch current & upcoming clauses from decoded rate-1.0 cache (ZERO extra synthesis!)
-    if (this.#status === 'playing') {
-      const token = ++this.#runToken;
-      await this.#startPlaybackFrom(this.#clauseIndex, token);
+    if (this.#abortController && this.#lifecycle === 'active') {
+      const token = ++this.#playbackGeneration;
+      await this.#startPlaybackFrom(
+        position?.index ?? this.#clauseIndex,
+        token,
+        position?.offset ?? this.#resumeOffset,
+      );
     } else {
       this.#emit();
     }
   }
 
   async toggleSkipCodeBlocks(): Promise<void> {
-    const wasPlaying = this.#status === 'playing';
+    const wasPlaying = this.#abortController !== null || this.#status === 'awaiting_cloud_confirm';
+    this.#contentRevision += 1;
+    this.#reclaimPrefetch();
     const currentText = this.#clauses[this.#clauseIndex]?.text ?? '';
     this.#settings.skipCodeBlocks = !this.#settings.skipCodeBlocks;
     this.#confirmedCloudKey = null;
@@ -542,12 +764,13 @@ export class QuickReadController {
         text: this.#rawText,
         blocks: this.#rawBlocks,
         skipCodeBlocks: this.#settings.skipCodeBlocks,
+        explicitSelection: this.#mode === 'selection' || this.#sourceKind === 'selection',
       });
       const relocated = currentText ? this.#clauses.findIndex((c) => c.text === currentText) : 0;
       this.#clauseIndex = relocated >= 0 ? relocated : 0;
     }
     if (wasPlaying && this.#clauses.length > 0) {
-      const token = ++this.#runToken;
+      const token = ++this.#playbackGeneration;
       await this.#startPlaybackFrom(this.#clauseIndex, token);
     } else {
       this.#emit();
@@ -566,8 +789,10 @@ export class QuickReadController {
     // ALWAYS invalidate any in-flight synthesis immediately when switching voices
     // (critical so switching from cloud MiniMax -> local VoxCPM2 mid-request NEVER
     // lets the old task send clause 2+ to the cloud!).
+    this.#invalidateSynthesis();
     this.#cancelActivePipeline();
     this.#activeTarget = target;
+    this.#resumeOffset = 0;
     this.#confirmedCloudKey = null;
     this.#lastBillingFailureKey = null;
 
@@ -580,16 +805,16 @@ export class QuickReadController {
       prevStatus === 'loading_model' ||
       (prevStatus === 'extracting' && this.#clauses.length > 0)
     ) {
-      const token = ++this.#runToken;
+      const token = ++this.#playbackGeneration;
       await this.#startPlaybackFrom(this.#clauseIndex, token);
     } else if (prevStatus === 'error' && this.#clauses.length > 0) {
-      const token = ++this.#runToken;
+      const token = ++this.#playbackGeneration;
       await this.#startPlaybackFrom(this.#clauseIndex, token);
     } else {
       // Keep paused/idle/awaiting_cloud_confirm/finished_reply in place without auto-playing.
-      if (prevStatus === 'awaiting_cloud_confirm' && target.localOnly) {
+      if (prevStatus === 'awaiting_cloud_confirm') {
         this.#pendingCloudChars = 0;
-        const token = ++this.#runToken;
+        const token = ++this.#playbackGeneration;
         await this.#startPlaybackFrom(this.#clauseIndex, token);
       } else {
         this.#emit();
@@ -604,391 +829,660 @@ export class QuickReadController {
 
   dismissError(): void {
     if (this.#status !== 'error') return;
-    this.#status = 'idle';
-    this.#errorCode = null;
-    this.#errorMessage = null;
-    this.#canRetry = false;
-    this.#canSkip = false;
-    this.#emit();
+    void this.stop();
   }
 
-  async handleAutoPause(reason?: string): Promise<void> {
-    // Pause across ALL active/in-flight states (including extracting & first-clause synthesis!)
-    // so Bluetooth disconnect or sleep NEVER lets an in-flight chunk blast out of speakers.
-    if (
-      this.#abortController === null &&
-      this.#status !== 'playing' &&
-      this.#status !== 'loading_model' &&
-      this.#status !== 'extracting'
-    ) {
-      return;
-    }
+  async handleAutoPause(reason?: string, state?: QuickReadRequestState): Promise<void> {
+    if (state && !this.#adoptRequest(state)) return;
+    if (this.#lifecycle === 'cancelled' || this.#status === 'idle') return;
+    this.#lifecycle = 'frozen';
+    this.#confirmedCloudKey = null;
+    if (reason === 'audio_route_changed') this.#errorMessage = '音频设备已切换，已自动暂停防外放。';
     await this.pause();
-    if (reason === 'audio_route_changed') {
-      this.#errorMessage = '音频设备已切换，已自动暂停防外放。';
-      this.#emit();
-    }
   }
 
-  #buildCloudConfirmKey(target: ResolvedVoiceTarget): string {
-    const chars = estimateSpokenChars(this.#clauses);
-    const head = this.#clauses[0]?.text.slice(0, 24) ?? '';
-    return `${target.engine}:${target.voiceId}|${chars}|${this.#clauses.length}|${this.#settings.skipCodeBlocks}|${head}`;
+  #buildCloudConfirmKey(
+    target: ResolvedVoiceTarget,
+    configScope = this.#synthesisScope(target),
+  ): string {
+    return digestQuickReadIdentity([
+      this.#contentRevision,
+      this.#synthesisKey(target, '', configScope),
+    ]);
   }
 
-  // MARK: - Core Streaming Engine (Zero-Waste Lookahead + Clock Verification)
-
-  async #startPlaybackFrom(startIndex: number, token: number): Promise<void> {
-    this.#abortInFlightSynthesis();
-    this.#audio.abortSession();
-    this.#clearWarmupTimer();
-
-    // Immutable target snapshot bound to this run token (never mutated by later voice switches).
-    const resolved = this.#activeTarget ?? resolveVoiceTarget(this.#getServices());
-    if (!resolved || !resolved.voiceId) {
-      this.#status = 'error';
-      this.#errorCode = 'no_voice';
-      this.#errorMessage = '未找到可用音色，请先在主窗口设置音色。';
-      this.#emit();
-      return;
-    }
-    const target: ResolvedVoiceTarget = { ...resolved };
-
-    // Fail-closed privacy validation BEFORE touching audio or network
-    try {
-      assertQuickReadPrivacy(target, this.#getServices());
-    } catch (err) {
-      this.#surfaceError(err, false, startIndex);
-      return;
-    }
-
-    // Unified cloud long-text confirmation gate (cannot be bypassed by drawer jump,
-    // voice switch, reread, or toggling code blocks!).
-    const totalChars = estimateSpokenChars(this.#clauses);
-    const confirmKey = this.#buildCloudConfirmKey(target);
-    if (
-      !target.localOnly &&
-      totalChars > this.#settings.cloudConfirmThreshold &&
-      this.#confirmedCloudKey !== confirmKey
-    ) {
-      this.#activeTarget = target;
-      this.#clauseIndex = Math.min(Math.max(0, startIndex), this.#clauses.length - 1);
-      this.#pendingCloudChars = totalChars;
-      this.#status = 'awaiting_cloud_confirm';
-      this.#emit();
-      return;
-    }
-
-    this.#pendingCloudChars = 0;
-    this.#autoPausedToken = null;
-    this.#activeTarget = target;
-    this.#clauseIndex = Math.min(Math.max(0, startIndex), this.#clauses.length - 1);
-    this.#errorCode = null;
-    this.#errorMessage = null;
-    this.#canRetry = false;
-    this.#canSkip = false;
-
-    const abort = new AbortController();
-    this.#abortController = abort;
-    // Leave idle/paused/error/finished_reply immediately (or when uncached) so UI and auto-pause
-    // accurately reflect an active in-flight playback attempt before any await begins.
-    const firstClauseText = this.#clauses[this.#clauseIndex]?.text ?? '';
-    const hasCachedFirst = this.#pcmCache.has(`${target.voiceId}::${firstClauseText}`);
-    if (this.#status !== 'playing' || !hasCachedFirst) {
-      if (this.#status !== 'extracting' && this.#status !== 'loading_model') {
-        this.#status = 'extracting';
-        this.#emit();
-      }
-    }
-
-    // Claim app-wide playback ownership so any detached book reader stops immediately
-    if (this.#onClaimOwnership) {
-      try {
-        this.#ownerGeneration = await this.#onClaimOwnership();
-      } catch {
-        // Proceed best-effort in single-window or web test contexts
-      }
-    }
-    if (token !== this.#runToken || this.#autoPausedToken !== null || abort.signal.aborted) return;
-
-    // Ensure AudioContext is awake BEFORE spending any cloud synthesis quota!
-    try {
-      await this.#audio.ensureContext();
-    } catch (err) {
-      this.#cancelActivePipeline();
-      this.#status = 'error';
-      this.#errorCode = 'audio_context_failed';
-      this.#errorMessage =
-        err instanceof Error
-          ? `音频输出未能就绪：${err.message}`
-          : '音频输出未能就绪，请检查系统声音设备后重试。';
-      this.#canRetry = true;
-      this.#emit();
-      return;
-    }
-    if (token !== this.#runToken || this.#autoPausedToken !== null || abort.signal.aborted) return;
-
-    this.#audio.setVolume(TTSUtils.getVolume?.() ?? 1);
-
-    // Show warm-up banner if local synthesis takes > 600ms
-    if (target.localOnly) {
-      this.#warmupTimer = setTimeout(() => {
-        if (token === this.#runToken && this.#status !== 'playing' && !abort.signal.aborted) {
-          this.#status = 'loading_model';
-          this.#emit();
-        }
-      }, this.#modelWarmupMs);
-    }
-
-    const firstIdx = this.#clauseIndex;
-    let firstEntry: DecodedCacheEntry;
-    try {
-      // Strictly synthesize ONLY clause 0 first before queuing any lookahead!
-      firstEntry = await this.#fetchAndCacheClause(firstIdx, target, token, abort.signal);
-    } catch (err) {
-      this.#clearWarmupTimer();
-      if (token !== this.#runToken || abort.signal.aborted) return;
-      this.#surfaceError(err, true, firstIdx);
-      return;
-    }
-    this.#clearWarmupTimer();
-    if (token !== this.#runToken || this.#autoPausedToken !== null || abort.signal.aborted) return;
-
-    const scheduledClauseIndices: number[] = [];
-    const sessionGen = this.#audio.startSession((event) => {
-      if (token !== this.#runToken || sessionGen !== this.#playerGeneration) return;
-      if (event.type === 'chunk-start') {
-        const mapped = scheduledClauseIndices[event.chunkIndex];
-        if (mapped !== undefined) {
-          this.#clauseIndex = mapped;
-          this.#emit();
-        }
-      } else if (event.type === 'session-end') {
-        this.#abortInFlightSynthesis();
-        this.#status = 'finished_reply';
-        this.#onEarcon?.('end');
-        this.#emit();
-      } else if (event.type === 'context-error') {
-        this.#surfaceError(
-          new Error('音频输出被中断，已暂停朗读。'),
-          false,
-          this.#clauseIndex,
-          'audio_interrupted',
-        );
-      }
-    });
-    this.#playerGeneration = sessionGen;
-
-    const clockBefore = this.#audio.getAudioClockTime?.() ?? 0;
-
-    // Schedule clause 0 immediately
-    try {
-      const prepared0 = await this.#prepareBuffer(firstEntry, this.#rate);
-      if (token !== this.#runToken || this.#autoPausedToken !== null || abort.signal.aborted)
-        return;
-      scheduledClauseIndices.push(firstIdx);
-      this.#audio.scheduleChunk(sessionGen, prepared0.buffer, {
-        trimStartSec: prepared0.trimStartSec,
-        mediaScale: prepared0.mediaScale,
-        gapSec: CLAUSE_GAP_SEC / this.#rate,
-      });
-    } catch (err) {
-      if (token !== this.#runToken || abort.signal.aborted) return;
-      this.#surfaceError(err, true, firstIdx);
-      return;
-    }
-
-    this.#status = 'playing';
-    this.#onEarcon?.('start');
-    this.#emit();
-
-    // Confirm audio clock is actually moving before firing cloud lookahead (zero wasted quota on silent hangs).
-    if (this.#audio.getAudioClockTime && !target.localOnly) {
-      const alive = await this.#verifyAudioClockAdvances(clockBefore, token, abort.signal);
-      if (!alive || token !== this.#runToken || abort.signal.aborted) return;
-    }
-
-    // Sequentially feed remaining clauses respecting strict lookahead caps
-    await this.#pumpRemaining(
-      firstIdx + 1,
-      target,
-      token,
-      sessionGen,
-      scheduledClauseIndices,
-      abort.signal,
+  #isPaid(target: ResolvedVoiceTarget): boolean {
+    if (target.engine !== CUSTOM_TTS_PROVIDER_ID) return false;
+    const service = this.#getServices().find((entry) => entry.id === target.serviceId);
+    return (
+      !service ||
+      !getCanonicalLocalOnlyBaseUrl(service.id) ||
+      !isValidLocalOnlyTargetUrl(service, service.baseUrl)
     );
   }
 
-  async #verifyAudioClockAdvances(
-    before: number,
-    token: number,
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    const startWall = Date.now();
-    while (Date.now() - startWall < this.#clockVerifyMs) {
-      if (token !== this.#runToken || signal.aborted) return false;
-      const now = this.#audio.getAudioClockTime?.() ?? 0;
-      if (now > before + 0.005) return true;
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    this.#abortInFlightSynthesis();
-    this.#audio.abortSession();
-    this.#status = 'error';
-    this.#errorCode = 'audio_clock_stalled';
-    this.#errorMessage = '音频播放未能推进，已停止后续云端请求以避免浪费额度。';
-    this.#canRetry = true;
+  #confirmThreshold(): number {
+    return Math.min(2000, this.#settings.cloudConfirmThreshold);
+  }
+
+  #awaitCloudConfirmation(totalChars: number): void {
+    this.#detachPlayback();
+    this.#releaseOwnership();
+    this.#pendingCloudChars = totalChars;
+    this.#status = 'awaiting_cloud_confirm';
     this.#emit();
+  }
+
+  async #startPlaybackFrom(startIndex: number, generation: number, rawOffset = 0): Promise<void> {
+    if (this.#lifecycle !== 'active' || generation !== this.#playbackGeneration || !this.#requestId)
+      return;
+    this.#detachPlayback();
+    const requestId = this.#requestId;
+    const resolved = this.#activeTarget ?? resolveVoiceTarget(this.#getServices());
+    if (!resolved?.voiceId) {
+      this.#surfaceError(null, false, startIndex, 'no_voice');
+      return;
+    }
+    const target = { ...resolved };
+    const configScope = this.#synthesisScope(target);
+    const firstIndex = Math.min(Math.max(0, startIndex), this.#clauses.length - 1);
+    const abort = new AbortController();
+    this.#abortController = abort;
+    const current = () => !abort.signal.aborted && generation === this.#playbackGeneration;
+    this.#clauseIndex = firstIndex;
+    this.#resumeOffset = rawOffset;
+    this.#activeTarget = target;
+    this.#status = 'extracting';
+    this.#pendingCloudChars = 0;
+    this.#errorCode = this.#errorMessage = this.#lastBillingFailureKey = null;
+    this.#canRetry = this.#canSkip = false;
+    this.#emit();
+
+    try {
+      assertQuickReadPrivacy(target, this.#getServices());
+      const totalChars = this.#estimatedChars(target);
+      if ((this.#isPaid(target) || !target.localOnly) && totalChars > this.#confirmThreshold()) {
+        const confirmKey = this.#buildCloudConfirmKey(target, configScope);
+        if (!current()) return;
+        if (this.#confirmedCloudKey !== confirmKey) {
+          this.#awaitCloudConfirmation(totalChars);
+          return;
+        }
+      }
+    } catch (err) {
+      if (current()) this.#surfaceError(err, false, firstIndex);
+      return;
+    }
+
+    try {
+      await this.#audio.ensureContext();
+    } catch {
+      if (current()) this.#surfaceError(null, false, firstIndex, 'audio_context_failed');
+      return;
+    }
+    if (!current()) return;
+    const claimOwnership = this.#onClaimOwnership;
+    if (claimOwnership && this.#ownerGeneration === null) {
+      const claim = this.#ownershipQueue
+        .then(() => (current() ? claimOwnership(requestId) : null))
+        .catch(() => null);
+      this.#ownershipQueue = claim;
+      const owner = await claim;
+      if (!current()) {
+        if (owner !== null) this.#onReleaseOwnership?.(owner);
+        return;
+      }
+      if (owner === null) return;
+      this.#ownerGeneration = owner;
+      if (owner < this.#latestYieldGeneration) {
+        await this.yieldToOtherOwner(this.#latestYieldGeneration);
+        return;
+      }
+    }
+    this.#audio.setVolume(TTSUtils.getVolume?.() ?? 1);
+
+    if (target.localOnly) {
+      this.#warmupTimer = setTimeout(() => {
+        if (!current()) return;
+        this.#status = 'loading_model';
+        this.#emit();
+      }, this.#modelWarmupMs);
+    }
+
+    let prepared: PreparedAudio;
+    try {
+      const first = await this.#fetchClause(firstIndex, target, configScope, abort.signal);
+      if (!current()) return;
+      this.#clearWarmupTimer();
+      prepared = await this.#prepareBuffer(first, this.#rate, rawOffset);
+    } catch (err) {
+      if (current() && !isQuickReadAbort(err)) this.#surfaceError(err, true, firstIndex);
+      return;
+    }
+    if (!current()) return;
+    if (this.#isRequestActive && !(await this.#isRequestActive(requestId))) return;
+    if (!current()) return;
+
+    const paid = this.#isPaid(target);
+    const scheduled: Array<{ index: number; audio: Omit<PreparedAudio, 'buffer'> }> = [];
+    let naturalEnd = firstIndex - 1;
+    let started = -1;
+    let nextIndex = firstIndex + 1;
+    let feeding = false;
+    let ready = false;
+    let failure: { index: number; error: unknown } | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clockBefore = this.#audio.getAudioClockTime?.() ?? 0;
+
+    const session = this.#audio.startSession(
+      (event) => {
+        if (!current()) return;
+        if (event.type === 'chunk-audible' && event.generation === session) {
+          const chunk = scheduled[event.chunkIndex];
+          if (!chunk) return;
+          started = event.chunkIndex;
+          this.#clauseIndex = chunk.index;
+          this.#resumeOffset = chunk.audio.trimStartSec;
+          this.#reservations.delete(chunk.index);
+          this.#emit();
+          kick();
+        } else if (event.type === 'chunk-end' && event.generation === session) {
+          const chunk = scheduled[event.chunkIndex];
+          if (!chunk || chunk.index !== naturalEnd + 1) return;
+          naturalEnd = chunk.index;
+          kick();
+        } else if (event.type === 'session-end') {
+          this.#detachPlayback();
+          this.#taskAudio.clear();
+          this.#resumeOffset = 0;
+          this.#releaseOwnership();
+          this.#status = 'finished_reply';
+          if (this.#settings.earconEnabled) this.#onEarcon?.('end', requestId);
+          this.#emit();
+        } else if (event.type === 'context-error') {
+          this.#surfaceError(null, false, this.#clauseIndex, 'audio_interrupted');
+        }
+      },
+      { audibleEvents: true },
+    );
+    this.#playbackPosition = () => {
+      const position = this.#audio.getPlaybackPosition?.(session);
+      const chunk = position && scheduled[position.chunkIndex];
+      if (chunk && chunk.index <= naturalEnd && chunk.index + 1 < this.#clauses.length) {
+        return { index: chunk.index + 1, offset: 0 };
+      }
+      return chunk ? { index: chunk.index, offset: position.mediaTimeSec } : undefined;
+    };
+    const schedule = (index: number, audio: PreparedAudio) => {
+      const { buffer, ...timing } = audio;
+      scheduled.push({ index, audio: timing });
+      this.#audio.scheduleChunk(session, buffer, {
+        trimStartSec: audio.trimStartSec,
+        mediaScale: audio.mediaScale,
+        gapSec: CLAUSE_GAP_SEC / this.#rate,
+      });
+    };
+    const pump = async () => {
+      if (!ready || !current() || feeding) return;
+      if (failure) {
+        if (failure.index <= naturalEnd + 1) this.#surfaceError(failure.error, true, failure.index);
+        return;
+      }
+      if (nextIndex >= this.#clauses.length) {
+        this.#audio.endSession(session);
+        return;
+      }
+      const required = nextIndex <= naturalEnd + 1;
+      let reservation: PrefetchReservation | undefined;
+      if (!required) {
+        if (
+          started < 0 ||
+          nextIndex - this.#clauseIndex > (paid ? 1 : LOOPBACK_MAX_LOOKAHEAD_SENTENCES)
+        )
+          return;
+        if (paid) {
+          const mode = this.#settings.cloudPrefetchMode;
+          if (mode === 'zero_prefetch') return;
+          const chars = this.#effectiveText(target, this.#clauses[nextIndex]!.text).length;
+          if (
+            !this.#reservations.has(nextIndex) &&
+            (this.#reservations.size + 1 > 1 ||
+              this.#pendingPrefetchChars() + chars > CLOUD_PREFETCH_CHAR_LIMIT)
+          )
+            return;
+          const { audio } = scheduled[started]!;
+          const elapsed = this.#audio.getAudibleChunkElapsed?.(session, started) ?? 0;
+          const rawElapsed = Math.max(
+            0,
+            Math.min(
+              audio.rawDurationSec,
+              audio.trimStartSec - audio.rawStartSec + elapsed * audio.mediaScale,
+            ),
+          );
+          const rawRemaining = audio.rawDurationSec - rawElapsed;
+          if (
+            elapsed < 0 ||
+            (mode === 'smart_tail' &&
+              rawRemaining / this.#rate > SMART_TAIL_SECONDS &&
+              !(
+                audio.rawDurationSec > 0 && rawElapsed / audio.rawDurationSec >= SMART_TAIL_PROGRESS
+              ))
+          ) {
+            if (this.#audio.getAudibleChunkElapsed) timer = setTimeout(kick, 40);
+            return;
+          }
+          reservation = { chars, model: this.#modelKey(target), abort: new AbortController() };
+          this.#reservations.set(nextIndex, reservation);
+          this.#emit();
+        }
+      }
+      const candidateIndex = nextIndex;
+      feeding = true;
+      const eligible = () =>
+        !reservation ||
+        candidateIndex <= naturalEnd + 1 ||
+        this.#reservations.get(candidateIndex) === reservation;
+      try {
+        const entry = await this.#fetchClause(
+          nextIndex,
+          target,
+          configScope,
+          abort.signal,
+          eligible,
+          reservation?.abort.signal,
+        );
+        if (!current()) return;
+        const audio = await this.#prepareBuffer(entry, this.#rate);
+        if (!current()) return;
+        if (!eligible()) return;
+        schedule(nextIndex, audio);
+        nextIndex += 1;
+      } catch (error) {
+        if (!current() || !eligible() || isQuickReadAbort(error)) return;
+        this.#reservations.delete(nextIndex);
+        failure = { index: nextIndex, error };
+        this.#emit();
+      } finally {
+        feeding = false;
+        if (current() && !eligible()) queueMicrotask(kick);
+      }
+      kick();
+    };
+    const kick = () => {
+      clearTimeout(timer);
+      void pump();
+    };
+    abort.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    this.#wakePrefetch = kick;
+    this.#status = 'playing';
+    schedule(firstIndex, prepared);
+    if (this.#settings.earconEnabled) this.#onEarcon?.('start', requestId);
+    this.#emit();
+    if (
+      this.#audio.getAudioClockTime &&
+      !target.localOnly &&
+      !(await this.#verifyAudioClockAdvances(clockBefore, abort.signal))
+    )
+      return;
+    if (!current()) return;
+    ready = true;
+    kick();
+  }
+
+  async #verifyAudioClockAdvances(before: number, signal: AbortSignal): Promise<boolean> {
+    const started = Date.now();
+    while (!signal.aborted && Date.now() - started < this.#clockVerifyMs) {
+      if ((this.#audio.getAudioClockTime?.() ?? 0) > before + 0.005) return true;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+    if (!signal.aborted) this.#surfaceError(null, false, this.#clauseIndex, 'audio_clock_stalled');
     return false;
   }
 
-  async #pumpRemaining(
-    startIdx: number,
-    target: ResolvedVoiceTarget,
-    token: number,
-    sessionGen: number,
-    scheduledClauseIndices: number[],
-    signal: AbortSignal,
-  ): Promise<void> {
-    const maxLookahead = target.isMiniMax
-      ? MINIMAX_MAX_LOOKAHEAD_SENTENCES
-      : target.localOnly
-        ? LOOPBACK_MAX_LOOKAHEAD_SENTENCES
-        : 2;
-
-    let nextToFetch = startIdx;
-    while (nextToFetch < this.#clauses.length) {
-      if (token !== this.#runToken || signal.aborted) return;
-
-      // Respect lookahead sentence count & cloud pending character budget
-      while (token === this.#runToken && !signal.aborted) {
-        const aheadCount = nextToFetch - this.#clauseIndex;
-        const pendingChars = this.#clauses
-          .slice(this.#clauseIndex + 1, nextToFetch)
-          .reduce((s, c) => s + c.text.length, 0);
-        const charOk = !target.isMiniMax || pendingChars < MINIMAX_MAX_PENDING_CHARS;
-        if (aheadCount <= maxLookahead && charOk) break;
-        await new Promise((r) => setTimeout(r, 120));
-      }
-      if (token !== this.#runToken || signal.aborted) return;
-
-      let entry: DecodedCacheEntry;
-      try {
-        entry = await this.#fetchAndCacheClause(nextToFetch, target, token, signal);
-        if (token !== this.#runToken || this.#autoPausedToken !== null || signal.aborted) return;
-        const prepared = await this.#prepareBuffer(entry, this.#rate);
-        if (token !== this.#runToken || this.#autoPausedToken !== null || signal.aborted) return;
-        scheduledClauseIndices.push(nextToFetch);
-        this.#audio.scheduleChunk(sessionGen, prepared.buffer, {
-          trimStartSec: prepared.trimStartSec,
-          mediaScale: prepared.mediaScale,
-          gapSec: CLAUSE_GAP_SEC / this.#rate,
-        });
-      } catch (err) {
-        if (token !== this.#runToken || signal.aborted) return;
-        // Abort already-queued audio so chunk-start cannot clobber the failed clause index!
-        this.#surfaceError(err, true, nextToFetch);
-        return;
-      }
-      nextToFetch += 1;
-    }
-
-    if (token === this.#runToken && !signal.aborted) {
-      this.#audio.endSession(sessionGen);
-    }
+  #speechRequest(target: ResolvedVoiceTarget, text: string) {
+    return { lang: target.lang || 'zh-CN', text, voice: target.voiceId, rate: 1, pitch: 1 };
   }
 
-  async #fetchAndCacheClause(
-    clauseIdx: number,
+  #effectiveText(target: ResolvedVoiceTarget, text: string): string {
+    if (this.#customSynthesize) return text;
+    const request = this.#speechRequest(target, text);
+    if (target.engine === CUSTOM_TTS_PROVIDER_ID)
+      return this.#customProvider.effectiveText(request);
+    if (target.engine === 'edge-tts') return this.#edgeProvider.effectiveText(request);
+    return text;
+  }
+
+  #synthesisScope(target: ResolvedVoiceTarget): string {
+    const service = this.#getServices().find((entry) => entry.id === target.serviceId);
+    return digestQuickReadIdentity([
+      service?.apiKey,
+      target.engine === CUSTOM_TTS_PROVIDER_ID
+        ? this.#customProvider.cacheScope(this.#speechRequest(target, ''))
+        : null,
+    ]);
+  }
+
+  #synthesisKey(target: ResolvedVoiceTarget, text: string, configScope: string): string {
+    const request = this.#speechRequest(target, text);
+    const service = this.#getServices().find((entry) => entry.id === target.serviceId);
+    return digestQuickReadIdentity([
+      'quick-read-audio-v1',
+      target.engine,
+      target.serviceId,
+      target.voiceId,
+      this.#customProvider.voiceVersion(target.voiceId),
+      service?.model,
+      service?.responseFormat ?? 'mp3',
+      this.#effectiveText(target, text).normalize('NFC'),
+      request.lang,
+      request.rate,
+      request.pitch,
+      service?.instructions,
+      configScope,
+    ]);
+  }
+
+  #assertSynthesisScope(target: ResolvedVoiceTarget, configScope: string): void {
+    assertQuickReadPrivacy(target, this.#getServices());
+    if (this.#synthesisScope(target) !== configScope)
+      throw new Error('synthesis_configuration_changed');
+  }
+
+  #reuseMemoryAudio(
+    key: string,
     target: ResolvedVoiceTarget,
-    token: number,
-    signal: AbortSignal,
-  ): Promise<DecodedCacheEntry> {
-    const clause = this.#clauses[clauseIdx];
-    if (!clause) throw new Error('Clause index out of bounds');
-
-    const cacheKey = `${target.voiceId}::${clause.text}`;
-    const hit = this.#pcmCache.get(cacheKey);
+    text: string,
+  ): DecodedCacheEntry | undefined {
+    const hit = this.#taskAudio.get(key) ?? this.#pcmCache.get(key);
     if (hit) {
-      // LRU bump
-      this.#pcmCache.delete(cacheKey);
-      this.#pcmCache.set(cacheKey, hit);
-      return hit;
+      hit.privacy.allowDiskCache &&= this.#sourcePrivacy.allowDiskCache;
+      if (this.#pcmCache.delete(key)) this.#pcmCache.set(key, hit);
+      this.#usageFor(target).cacheReusedChars += this.#effectiveText(target, text).length;
     }
+    return hit;
+  }
 
-    const existingFlight = this.#inflightByClause.get(clauseIdx);
-    if (existingFlight) return existingFlight;
-
-    const flight = (async (): Promise<DecodedCacheEntry> => {
-      // Re-validate run ownership, active target identity, AND privacy before every single request!
-      if (token !== this.#runToken || this.#autoPausedToken !== null || signal.aborted) {
-        throw new DOMException('Aborted', 'AbortError');
+  async #fetchClause(
+    index: number,
+    target: ResolvedVoiceTarget,
+    configScope: string,
+    playback: AbortSignal,
+    eligible = () => true,
+    prefetch?: AbortSignal,
+  ): Promise<DecodedCacheEntry> {
+    const text = this.#clauses[index]!.text;
+    const requestId = this.#requestId!;
+    const epoch = this.#synthesisEpoch;
+    const stateSeq = this.#stateSeq;
+    if (playback.aborted) throw quickReadAbort();
+    this.#assertSynthesisScope(target, configScope);
+    const key = this.#synthesisKey(target, text, configScope);
+    const hit = this.#reuseMemoryAudio(key, target, text);
+    if (hit) return hit;
+    const joinFlight = async (flight: SynthesisFlight): Promise<DecodedCacheEntry> => {
+      flight.privacy.allowDiskCache &&= this.#sourcePrivacy.allowDiskCache;
+      try {
+        return await subscribeToAudio(flight.audio, playback);
+      } catch (error) {
+        if (
+          isQuickReadAbort(error) &&
+          !playback.aborted &&
+          eligible() &&
+          this.#lifecycle === 'active'
+        ) {
+          return this.#fetchClause(index, target, configScope, playback, eligible, prefetch);
+        }
+        throw error;
       }
-      if (this.#activeTarget && this.#activeTarget.voiceId !== target.voiceId) {
-        throw new DOMException('Superseded by voice switch', 'AbortError');
+    };
+    const flight = this.#synthesisFlights.get(key);
+    if (flight) return joinFlight(flight);
+    if (this.#isRequestActive && !(await this.#isRequestActive(requestId))) throw quickReadAbort();
+    if (playback.aborted || epoch !== this.#synthesisEpoch || !eligible()) throw quickReadAbort();
+    // Another generation may have been waiting on the native lifecycle check.
+    const remote = this.#isPaid(target) || target.engine === 'edge-tts';
+    const native = remote ? this.#nativeSpeech : undefined;
+    const previous = native ? await native.getBillingState(key) : quickReadBillingLedger.get(key);
+    if (playback.aborted || epoch !== this.#synthesisEpoch || !eligible()) throw quickReadAbort();
+    this.#assertSynthesisScope(target, configScope);
+    const filled = this.#reuseMemoryAudio(key, target, text);
+    if (filled) return filled;
+    const existing = this.#synthesisFlights.get(key);
+    if (existing) return joinFlight(existing);
+    if (native && previous) quickReadBillingLedger.set(key, previous);
+    if (remote && (isUncertainQuickReadBilling(previous) || previous === 'in_flight')) {
+      throw new QuickReadBillingError(
+        key,
+        previous === 'succeeded_but_decode_failed',
+        previous === 'in_flight',
+      );
+    }
+    const abort = new AbortController();
+    const privacy = { ...this.#sourcePrivacy };
+    const usage = this.#usageFor(target);
+    const billing: { state: QuickReadBillingState } = { state: 'not_sent' };
+    let gate: QuickReadDispatchGate | undefined;
+    let dispatchError: unknown;
+    const ledger = (state: QuickReadBillingState) => {
+      billing.state = state;
+      if (remote) quickReadBillingLedger.set(key, state);
+    };
+    ledger('not_sent');
+    let counted = false;
+    const onSubmitted = (chars: number) => {
+      if (counted) return;
+      counted = true;
+      if (billing.state === 'not_sent') ledger('in_flight');
+      usage.actualDispatchedChars += chars;
+      queueMicrotask(() => {
+        if (epoch === this.#synthesisEpoch) this.#emit();
+      });
+    };
+    const checkBeforeSend = () => {
+      if (
+        abort.signal.aborted ||
+        playback.aborted ||
+        !eligible() ||
+        this.#requestId !== requestId ||
+        this.#stateSeq !== stateSeq ||
+        epoch !== this.#synthesisEpoch ||
+        this.#lifecycle !== 'active'
+      )
+        throw quickReadAbort();
+      this.#assertSynthesisScope(target, configScope);
+      const confirmationKey = this.#buildCloudConfirmKey(target, configScope);
+      const estimatedChars = this.#estimatedChars(target);
+      if (
+        remote &&
+        estimatedChars > this.#confirmThreshold() &&
+        this.#confirmedCloudKey !== confirmationKey
+      ) {
+        this.#awaitCloudConfirmation(estimatedChars);
+        throw quickReadAbort();
       }
-      assertQuickReadPrivacy(target, this.#getServices());
-      const rawAudio = await this.#synthesizeRaw(target, clause.text, signal);
-      const decoded = await this.#audio.decode(rawAudio.slice(0));
-      const mono = this.#toMonoSamples(decoded);
-      const entry: DecodedCacheEntry = {
-        samples: mono,
-        sampleRate: decoded.sampleRate,
-        byteLength: mono.byteLength,
-      };
-      this.#insertMemoryCache(cacheKey, entry);
-      return entry;
+      const state = quickReadBillingLedger.get(key);
+      if (remote && (isUncertainQuickReadBilling(state) || state === 'in_flight')) {
+        throw new QuickReadBillingError(
+          key,
+          state === 'succeeded_but_decode_failed',
+          state === 'in_flight',
+        );
+      }
+      return { confirmationKey, estimatedChars };
+    };
+    const beforeSend = (chars: number) => {
+      try {
+        checkBeforeSend();
+        onSubmitted(chars);
+      } catch (error) {
+        dispatchError = error;
+        throw error;
+      }
+    };
+    const dispatch = native
+      ? async (transport: QuickReadSpeechTransport, chars: number) => {
+          try {
+            const { estimatedChars, confirmationKey } = checkBeforeSend();
+            gate = {
+              requestId,
+              stateSeq,
+              key,
+              chars,
+              estimatedChars,
+              confirmationKey,
+              attemptId: Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'),
+              confirmThreshold: this.#confirmThreshold(),
+              confirmedKey: this.#confirmedCloudKey,
+            };
+            return await native.dispatch(gate, transport, onSubmitted);
+          } catch (error) {
+            dispatchError = error === 'dispatch_cancelled' ? quickReadAbort() : error;
+            throw dispatchError;
+          }
+        }
+      : undefined;
+    const onDefinitiveError = () => {
+      if ((billing.state === 'in_flight' || (native && gate)) && !abort.signal.aborted)
+        ledger('definitive_error');
+    };
+    const onAbort = () => {
+      if (native && gate) native.cancel(gate, false);
+      if (billing.state === 'in_flight') ledger('uncertain_billing');
+    };
+    const cancelPending = () => {
+      if (native && gate) native.cancel(gate, true);
+    };
+    abort.signal.addEventListener('abort', onAbort, { once: true });
+    playback.addEventListener('abort', cancelPending, { once: true });
+    prefetch?.addEventListener('abort', cancelPending, { once: true });
+    const deadline = remote ? setTimeout(() => abort.abort(), CLOUD_REQUEST_TIMEOUT_MS) : undefined;
+    const audio = (async () => {
+      try {
+        if (abort.signal.aborted || playback.aborted) throw quickReadAbort();
+        const raw = await subscribeToAudio(
+          this.#synthesizeRaw(
+            target,
+            text,
+            abort.signal,
+            {
+              onSubmitted: beforeSend,
+              onDefinitiveError,
+              ...(dispatch && {
+                dispatchHttp: async (url, request, chars) => {
+                  const packet = await dispatch(
+                    {
+                      kind: 'http',
+                      url,
+                      headers: request.headers as Record<string, string>,
+                      body: String(request.body),
+                    },
+                    chars,
+                  );
+                  const status = new DataView(packet).getUint16(0);
+                  return new Response([204, 205, 304].includes(status) ? null : packet.slice(2), {
+                    status,
+                  });
+                },
+              }),
+            },
+            dispatch,
+          ),
+          abort.signal,
+        );
+        if (abort.signal.aborted) throw quickReadAbort();
+        let decoded: TTSAudioBuffer;
+        try {
+          decoded = await subscribeToAudio(this.#audio.decode(raw.slice(0)), abort.signal);
+          if (decoded.length === 0) throw new Error('empty_audio');
+        } catch {
+          if (abort.signal.aborted) throw quickReadAbort();
+          ledger('succeeded_but_decode_failed');
+          throw new Error('audio_decode_failed');
+        }
+        if (abort.signal.aborted) throw quickReadAbort();
+        if (native && gate) await native.setBillingState(key, gate.attemptId, 'succeeded');
+        ledger('succeeded');
+        const samples = decoded.getChannelData(0).slice();
+        const entry = {
+          samples,
+          sampleRate: decoded.sampleRate,
+          byteLength: samples.byteLength,
+          privacy,
+        };
+        if (epoch === this.#synthesisEpoch && this.#requestId === requestId)
+          this.#insertMemoryCache(key, entry);
+        return entry;
+      } catch (error) {
+        if (native && gate) {
+          if (billing.state === 'definitive_error') {
+            await native.setBillingState(key, gate.attemptId, 'definitive_error').catch(() => {});
+          }
+          const saved = await native.getBillingState(key).catch(() => billing.state);
+          if (saved !== 'not_sent') ledger(saved);
+        }
+        if (dispatchError === 'in_flight') throw new QuickReadBillingError(key, false, true);
+        if (billing.state === 'in_flight') ledger('uncertain_billing');
+        if (remote && isUncertainQuickReadBilling(billing.state)) {
+          throw new QuickReadBillingError(key, billing.state === 'succeeded_but_decode_failed');
+        }
+        throw dispatchError ?? error;
+      } finally {
+        playback.removeEventListener('abort', cancelPending);
+        prefetch?.removeEventListener('abort', cancelPending);
+        clearTimeout(deadline);
+        if (this.#synthesisFlights.get(key)?.abort === abort) this.#synthesisFlights.delete(key);
+      }
     })();
-
-    this.#inflightByClause.set(clauseIdx, flight);
-    try {
-      return await flight;
-    } finally {
-      if (this.#inflightByClause.get(clauseIdx) === flight) {
-        this.#inflightByClause.delete(clauseIdx);
-      }
-    }
+    this.#synthesisFlights.set(key, { audio, abort, privacy });
+    return subscribeToAudio(audio, playback);
   }
 
   async #synthesizeRaw(
     target: ResolvedVoiceTarget,
     text: string,
     signal: AbortSignal,
+    observer: QuickReadSpeechObserver,
+    dispatch?: (transport: QuickReadSpeechTransport, chars: number) => Promise<ArrayBuffer>,
   ): Promise<ArrayBuffer> {
     if (this.#customSynthesize) {
+      observer.onSubmitted(text.length);
       return this.#customSynthesize(target, text, signal);
     }
+    const request = this.#speechRequest(target, text);
     if (target.engine === CUSTOM_TTS_PROVIDER_ID) {
-      const result = await this.#customProvider.synthesize(
-        { lang: target.lang || 'zh-CN', text, voice: target.voiceId, pitch: 1 },
-        signal,
-      );
-      return result.audio;
+      return (await this.#customProvider.synthesizeQuickRead(request, signal, observer)).audio;
     }
     if (target.engine === 'edge-tts') {
-      if (!this.#edgeInitialized) {
-        const ok = await this.#edgeProvider.init('wss');
-        if (!ok) {
-          throw new Error('Edge 语音服务暂时无法连接，请检查网络或切换本地音色。');
-        }
-        this.#edgeInitialized = true;
-      }
-      const result = await this.#edgeProvider.synthesize(
-        { lang: target.lang || 'zh-CN', text, voice: target.voiceId, pitch: 1 },
-        signal,
-      );
-      return result.audio;
+      const chars = this.#edgeProvider.effectiveText(request).length;
+      return this.#edgeProvider.synthesizeQuickRead(request, signal, {
+        beforeSend: () => observer.onSubmitted(chars),
+        ...(dispatch && {
+          dispatch: (transport) => dispatch({ kind: 'edge', ...transport }, chars),
+        }),
+      });
     }
-    throw new Error(`暂不支持在随手朗读中使用该引擎：${target.engine}`);
+    throw new Error('unsupported_engine');
   }
 
   async #prepareBuffer(
     entry: DecodedCacheEntry,
     rate: number,
-  ): Promise<{ buffer: TTSAudioBuffer; trimStartSec: number; mediaScale: number }> {
+    rawOffset = 0,
+  ): Promise<PreparedAudio> {
     const bounds = findSpeechBounds(entry.samples, entry.sampleRate);
-    const startIdx = Math.max(0, Math.floor(bounds.startSec * entry.sampleRate));
-    const endIdx = Math.min(entry.samples.length, Math.ceil(bounds.endSec * entry.sampleRate));
-    const trimmed = entry.samples.slice(startIdx, Math.max(startIdx + 1, endIdx));
+    const speechStart = Math.min(
+      entry.samples.length - 1,
+      Math.max(0, Math.floor(bounds.startSec * entry.sampleRate)),
+    );
+    const endIdx = Math.max(
+      speechStart + 1,
+      Math.min(entry.samples.length, Math.ceil(bounds.endSec * entry.sampleRate)),
+    );
+    const startIdx = Math.max(
+      speechStart,
+      Math.min(endIdx - 1, Math.round(rawOffset * entry.sampleRate)),
+    );
+    const trimmed = entry.samples.slice(startIdx, endIdx);
 
     const stretched =
       Math.abs(rate - 1.0) > 0.02
@@ -999,15 +1493,25 @@ export class QuickReadController {
     const buffer = await this.#audio.createMonoBuffer(owned, entry.sampleRate);
     const trimmedDur = trimmed.length / entry.sampleRate;
     const mediaScale = buffer.duration > 0 ? trimmedDur / buffer.duration : rate;
-    return { buffer, trimStartSec: bounds.startSec, mediaScale };
-  }
-
-  #toMonoSamples(buffer: TTSAudioBuffer): Float32Array {
-    return buffer.getChannelData(0).slice();
+    return {
+      buffer,
+      trimStartSec: startIdx / entry.sampleRate,
+      mediaScale,
+      rawStartSec: speechStart / entry.sampleRate,
+      rawDurationSec: (endIdx - speechStart) / entry.sampleRate,
+    };
   }
 
   #insertMemoryCache(key: string, entry: DecodedCacheEntry): void {
-    if (entry.byteLength > MAX_MEMORY_AUDIO_BYTES) return;
+    if (entry.byteLength > MAX_MEMORY_AUDIO_BYTES) {
+      if (this.#status !== 'finished_reply') this.#taskAudio.set(key, entry);
+      return;
+    }
+    const previous = this.#pcmCache.get(key);
+    if (previous) {
+      this.#pcmCacheBytes -= previous.byteLength;
+      this.#pcmCache.delete(key);
+    }
     while (
       this.#pcmCacheBytes + entry.byteLength > MAX_MEMORY_AUDIO_BYTES &&
       this.#pcmCache.size > 0
@@ -1024,6 +1528,7 @@ export class QuickReadController {
 
   #clearMemoryCache(): void {
     this.#pcmCache.clear();
+    this.#taskAudio.clear();
     this.#pcmCacheBytes = 0;
   }
 
@@ -1036,21 +1541,105 @@ export class QuickReadController {
     this.#nextReplyKey = null;
     this.#partialWarning = false;
     this.#sourceLabel = '';
+    this.#sourcePrivacy = quickReadSourcePrivacy({});
+    this.#resumeOffset = 0;
   }
 
   #cancelActivePipeline(): void {
-    this.#runToken += 1;
+    this.#playbackGeneration += 1;
+    this.#detachPlayback();
+  }
+
+  #detachPlayback(): void {
     this.#clearWarmupTimer();
-    this.#abortInFlightSynthesis();
+    this.#wakePrefetch = undefined;
+    this.#playbackPosition = undefined;
+    this.#reclaimPrefetch();
+    this.#abortController?.abort();
+    this.#abortController = null;
     this.#audio.abortSession();
   }
 
-  #abortInFlightSynthesis(): void {
-    if (this.#abortController) {
-      this.#abortController.abort();
-      this.#abortController = null;
+  #invalidateSynthesis(): void {
+    this.#synthesisEpoch += 1;
+    for (const flight of this.#synthesisFlights.values()) flight.abort.abort();
+    this.#synthesisFlights.clear();
+    this.#reclaimPrefetch();
+  }
+
+  #reclaimPrefetch(): void {
+    const reservations = [...this.#reservations.values()];
+    this.#reservations.clear();
+    for (const reservation of reservations) reservation.abort.abort();
+  }
+
+  #releaseOwnership(): void {
+    const owner = this.#ownerGeneration;
+    this.#ownerGeneration = null;
+    if (owner !== null) this.#onReleaseOwnership?.(owner);
+  }
+
+  #estimatedChars(target: ResolvedVoiceTarget | null): number {
+    return target
+      ? estimateSpokenChars(this.#clauses, (text) => this.#effectiveText(target, text))
+      : estimateSpokenChars(this.#clauses);
+  }
+
+  #modelName(target: ResolvedVoiceTarget): string {
+    if (target.isMiniMax || target.localOnly) return target.label;
+    return this.#getServices().find((s) => s.id === target.serviceId)?.model || target.label;
+  }
+
+  #modelKey(target: ResolvedVoiceTarget): string {
+    return JSON.stringify([
+      target.engine,
+      target.serviceId,
+      this.#getServices().find((s) => s.id === target.serviceId)?.model,
+    ]);
+  }
+
+  #usageFor(target: ResolvedVoiceTarget): QuickReadUsage & { model: string } {
+    const key = this.#modelKey(target);
+    const previous = this.#modelUsage.get(key);
+    if (previous) return previous;
+    const usage = {
+      model: this.#modelName(target),
+      estimatedSpokenChars: 0,
+      actualDispatchedChars: 0,
+      cacheReusedChars: 0,
+      pendingPrefetchChars: 0,
+    };
+    this.#modelUsage.set(key, usage);
+    return usage;
+  }
+
+  #pendingPrefetchChars(model?: string): number {
+    let chars = 0;
+    for (const reservation of this.#reservations.values()) {
+      if (model === undefined || reservation.model === model) chars += reservation.chars;
     }
-    this.#inflightByClause.clear();
+    return chars;
+  }
+
+  #usage(
+    target: ResolvedVoiceTarget | null,
+  ): QuickReadUsage & { modelUsage: Array<QuickReadUsage & { model: string }> } {
+    const estimated = this.#estimatedChars(target);
+    if (target && this.#clauses.length > 0) this.#usageFor(target).estimatedSpokenChars = estimated;
+    const modelUsage = Array.from(this.#modelUsage, ([key, usage]) => ({
+      ...usage,
+      pendingPrefetchChars: this.#pendingPrefetchChars(key),
+    }));
+    return {
+      estimatedSpokenChars: estimated,
+      actualDispatchedChars: modelUsage.reduce(
+        (total, model) => total + model.actualDispatchedChars,
+        this.#dispatchedBeforeMount,
+      ),
+      cacheReusedChars: modelUsage.reduce((total, model) => total + model.cacheReusedChars, 0),
+      pendingPrefetchChars: this.#pendingPrefetchChars(),
+      modelUsage,
+    };
   }
 
   #clearWarmupTimer(): void {
@@ -1069,27 +1658,43 @@ export class QuickReadController {
     // Invalidate current run AND stop already-queued audio so late chunk-start events
     // cannot overwrite the failing clause index or keep playing past the failure.
     this.#cancelActivePipeline();
+    this.#resumeOffset = 0;
     if (typeof failedClauseIdx === 'number') {
       this.#clauseIndex = Math.min(
         Math.max(0, failedClauseIdx),
         Math.max(0, this.#clauses.length - 1),
       );
     }
+    this.#releaseOwnership();
+    this.#reservations.clear();
     this.#status = 'error';
-    if (err instanceof TTSVoiceFatalError) {
-      this.#errorCode = explicitCode ?? err.code;
-      this.#lastBillingFailureKey = err.billingFailureKey ?? null;
-      this.#errorMessage =
-        err.code === 'upstream_timeout'
-          ? '云端请求超时，已暂停以防重复扣费。点「重试」将重新发送本句（可能产生计费）。'
-          : formatLocalTTSError(err.toPlaybackError(), this.#t);
+    this.#lastBillingFailureKey = null;
+    if (err instanceof QuickReadBillingError) {
+      this.#errorCode = err.message;
+      if (!err.inFlight) this.#lastBillingFailureKey = err.key;
+      this.#errorMessage = err.inFlight
+        ? '这句已有请求在处理，请稍候。'
+        : err.decodeFailed
+          ? '已收到音频，但无法播放。重新请求这句可能再次计费。'
+          : '云端请求的计费状态未知。重新请求这句可能再次计费。';
+    } else if (err instanceof TTSVoiceFatalError) {
+      this.#errorCode = err.code;
+      this.#errorMessage = formatLocalTTSError(
+        { ...err.toPlaybackError(), message: '语音服务暂时无法完成请求。' },
+        this.#t,
+      );
     } else {
       this.#errorCode = explicitCode ?? 'synthesis_error';
-      this.#lastBillingFailureKey = null;
-      this.#errorMessage = err instanceof Error ? err.message : '朗读失败，已暂停。';
+      const messages: Record<string, string> = {
+        no_voice: '未找到可用音色，请先在主窗口设置音色。',
+        audio_context_failed: '音频输出未能就绪，请检查系统声音设备后重试。',
+        audio_clock_stalled: '音频播放未能推进，已停止后续云端请求以避免浪费额度。',
+        audio_interrupted: '音频输出被中断，已暂停朗读。',
+      };
+      this.#errorMessage = messages[this.#errorCode] ?? '朗读失败，已暂停。';
     }
     this.#canRetry = true;
-    this.#canSkip = allowSkip && this.#clauseIndex + 1 < this.#clauses.length;
+    this.#canSkip = allowSkip;
     this.#emit();
   }
 

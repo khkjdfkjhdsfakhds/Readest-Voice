@@ -6,7 +6,12 @@ import {
 } from '@/services/tts/quickRead/QuickReadController';
 import type { QuickReadTriggerPayload } from '@/services/tts/quickRead/types';
 import { TTSUtils } from '@/services/tts/TTSUtils';
-import { TTSVoiceFatalError } from '@/services/tts/localVoicePrivacy';
+import {
+  quickReadBillingLedger,
+  TTSVoiceFatalError,
+  type QuickReadBillingState,
+  type QuickReadNativeSpeech,
+} from '@/services/tts/localVoicePrivacy';
 import type { TTSAudioBuffer, WebAudioPlayerEvent } from '@/services/tts/WebAudioPlayer';
 
 const LOCAL_SERVICE: CustomTTSService = {
@@ -42,11 +47,17 @@ function makeFakeBuffer(duration = 1.0, sampleRate = 24000): TTSAudioBuffer {
   };
 }
 
-function makeFakeAudio(opts?: { clockAdvance?: boolean; ensureContextError?: Error }) {
+function makeFakeAudio(opts?: {
+  clockAdvance?: boolean;
+  ensureContextError?: Error;
+  duration?: number;
+}) {
   let gen = 0;
   let clock = 1.0;
   let onEvent: ((e: WebAudioPlayerEvent) => void) | null = null;
   let scheduled = 0;
+  let elapsed = 0;
+  let timing = { trimStartSec: 0, mediaScale: 1 };
   const driver: QuickReadAudioDriver = {
     ensureContext: vi.fn(async () => {
       if (opts?.ensureContextError) throw opts.ensureContextError;
@@ -55,16 +66,25 @@ function makeFakeAudio(opts?: { clockAdvance?: boolean; ensureContextError?: Err
       if (opts?.clockAdvance !== false) clock += 0.05;
       return clock;
     }),
-    decode: vi.fn(async () => makeFakeBuffer(0.5)),
+    decode: vi.fn(async () => makeFakeBuffer(opts?.duration ?? 0.5)),
+    getAudibleChunkElapsed: () => elapsed,
+    getPlaybackPosition: () =>
+      scheduled
+        ? {
+            chunkIndex: scheduled - 1,
+            mediaTimeSec: timing.trimStartSec + elapsed * timing.mediaScale,
+          }
+        : null,
     createMonoBuffer: vi.fn(async (samples, sr) => makeFakeBuffer(samples.length / sr, sr)),
     startSession: vi.fn((cb) => {
       onEvent = cb;
       return ++gen;
     }),
-    scheduleChunk: vi.fn((g) => {
+    scheduleChunk: vi.fn((g, _buffer, nextTiming) => {
       scheduled += 1;
-      onEvent?.({ type: 'chunk-start', chunkIndex: scheduled - 1 });
-      void g;
+      elapsed = 0;
+      timing = nextTiming;
+      onEvent?.({ type: 'chunk-audible', generation: g, chunkIndex: scheduled - 1 });
     }),
     endSession: vi.fn(() => {}),
     abortSession: vi.fn(() => {
@@ -78,15 +98,24 @@ function makeFakeAudio(opts?: { clockAdvance?: boolean; ensureContextError?: Err
   };
   return {
     driver,
+    emitChunkEnd: (chunkIndex: number) =>
+      onEvent?.({ type: 'chunk-end', generation: gen, chunkIndex }),
     emitEnd: () => onEvent?.({ type: 'session-end' }),
     getScheduledCount: () => scheduled,
+    setElapsed: (seconds: number) => {
+      elapsed = seconds;
+    },
   };
 }
+
+let nextStateSeq = 2;
 
 function makePayload(overrides: Partial<QuickReadTriggerPayload> = {}): QuickReadTriggerPayload {
   const text = overrides.text ?? '第一句。第二句。第三句。';
   return {
     requestId: 'qr-1',
+    stateSeq: ++nextStateSeq,
+    lifecycle: 'active',
     mode: 'selection',
     sourceKind: 'selection',
     sourceBundleId: 'com.google.antigravity',
@@ -103,6 +132,407 @@ function makePayload(overrides: Partial<QuickReadTriggerPayload> = {}): QuickRea
 describe('QuickReadController', () => {
   beforeEach(() => {
     localStorage.clear();
+  });
+
+  it('keeps queued frozen text silent and checks cloud confirmation on resume', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:female-1', 'zh-CN');
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const claim = vi.fn(async () => 1);
+    const earcon = vi.fn();
+    const ctrl = new QuickReadController({
+      getServices: () => [CLOUD_MINIMAX],
+      audioDriver: makeFakeAudio().driver,
+      synthesize,
+      onClaimOwnership: claim,
+      onEarcon: earcon,
+    });
+    await ctrl.handleTrigger(
+      makePayload({ text: '甲'.repeat(2001), lifecycle: 'frozen', stateSeq: 2 }),
+    );
+    expect(ctrl.getSnapshot()).toMatchObject({ status: 'paused', requestId: 'qr-1' });
+    expect(synthesize).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect(earcon).not.toHaveBeenCalled();
+    await ctrl.resume();
+    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it('waits for native pause when an older extraction arrives during the pause', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:pause-race', 'zh-CN');
+    const payload = makePayload({ text: '暂停提取测试。' });
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    let acknowledgePause!: () => void;
+    const onPauseRequest = vi.fn(
+      () =>
+        new Promise<QuickReadTriggerPayload>((resolve) => {
+          acknowledgePause = () =>
+            resolve({ ...payload, stateSeq: payload.stateSeq + 1, lifecycle: 'frozen' });
+        }),
+    );
+    const onResumeRequest = vi.fn(async () => ({ ...payload, stateSeq: payload.stateSeq + 2 }));
+    const ctrl = new QuickReadController({
+      getServices: () => [CLOUD_MINIMAX],
+      audioDriver: makeFakeAudio().driver,
+      synthesize,
+      onPauseRequest,
+      onResumeRequest,
+    });
+    ctrl.beginExtracting(payload);
+    await ctrl.pause();
+    await ctrl.handleTrigger(payload);
+    expect(ctrl.getSnapshot()).toMatchObject({ lifecycle: 'frozen', status: 'paused' });
+    expect(synthesize).not.toHaveBeenCalled();
+    const resume = ctrl.resume();
+    expect(onResumeRequest).not.toHaveBeenCalled();
+    acknowledgePause();
+    await resume;
+    expect(onResumeRequest).toHaveBeenCalledExactlyOnceWith(
+      payload.requestId,
+      payload.stateSeq + 1,
+    );
+    expect(synthesize).toHaveBeenCalledOnce();
+  });
+
+  it('coalesces A→B→A across debounce, pause and speed changes', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:step-test', 'zh-CN');
+    let finish!: (audio: ArrayBuffer) => void;
+    const synthesize = vi.fn(
+      () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const ctrl = new QuickReadController({
+      getServices: () => [CLOUD_MINIMAX],
+      audioDriver: makeFakeAudio().driver,
+      synthesize,
+    });
+    ctrl.updateSettings({ cloudPrefetchMode: 'zero_prefetch' });
+    const first = ctrl.handleTrigger(makePayload({ text: '起始。中间。末尾。' }));
+    await vi.waitFor(() => expect(synthesize).toHaveBeenCalledTimes(1));
+    const next = ctrl.nextClause();
+    const previous = ctrl.prevClause();
+    await ctrl.pause();
+    await ctrl.setRate(1.5);
+    const resume = ctrl.resume();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    finish(new ArrayBuffer(16));
+    await Promise.all([first, next, previous, resume]);
+    expect(ctrl.getSnapshot()).toMatchObject({
+      status: 'playing',
+      clauseIndex: 0,
+      actualDispatchedChars: 3,
+    });
+  });
+
+  it.each([1999, 2000, 2001])('checks the UTF-16 confirmation boundary at %i', async (count) => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:confirm-test', 'zh-CN');
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => [CLOUD_MINIMAX],
+      audioDriver: makeFakeAudio().driver,
+      synthesize,
+    });
+    ctrl.updateSettings({ cloudPrefetchMode: 'zero_prefetch' });
+    const text = '🌙é' + '甲'.repeat(count - 4);
+    expect(text.length).toBe(count);
+    await ctrl.handleTrigger(makePayload({ text }));
+    expect(ctrl.getSnapshot()).toMatchObject({
+      estimatedSpokenChars: count,
+      status: count > 2000 ? 'awaiting_cloud_confirm' : 'playing',
+    });
+    expect(synthesize).toHaveBeenCalledTimes(count > 2000 ? 0 : 1);
+  });
+
+  it.each([299, 300, 301])('enforces the %i UTF-16 character prefetch boundary', async (count) => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:budget-test', 'zh-CN');
+    const audio = makeFakeAudio();
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => [CLOUD_MINIMAX],
+      audioDriver: audio.driver,
+      synthesize,
+    });
+    ctrl.updateSettings({ cloudPrefetchMode: 'eager' });
+    // Combining marks keep the candidate within the grapheme-based clause limit.
+    const candidate = '🌙e' + '́'.repeat(count - 4) + '。';
+    expect(candidate.length).toBe(count);
+    const text = '前句。' + candidate;
+    await ctrl.handleTrigger(makePayload({ text }));
+    expect(ctrl.getSnapshot().pendingPrefetchChars).toBe(count <= 300 ? count : 0);
+    if (count <= 300) {
+      await vi.waitFor(() => expect(synthesize).toHaveBeenCalledTimes(2));
+    } else {
+      expect(synthesize).toHaveBeenCalledTimes(1);
+      audio.emitChunkEnd(0);
+      await vi.waitFor(() => expect(synthesize).toHaveBeenCalledTimes(2));
+    }
+    await ctrl.stop();
+  });
+
+  it('waits for audible tail time and wakes zero-prefetch only on a natural ending', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:tail-test', 'zh-CN');
+    const audio = makeFakeAudio({ duration: 5 });
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => [CLOUD_MINIMAX],
+      audioDriver: audio.driver,
+      synthesize,
+    });
+    await ctrl.handleTrigger(makePayload());
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    audio.setElapsed(3.25);
+    await vi.waitFor(() => expect(synthesize).toHaveBeenCalledTimes(2));
+    await ctrl.stop();
+    ctrl.updateSettings({ cloudPrefetchMode: 'zero_prefetch' });
+    await ctrl.handleTrigger(makePayload({ requestId: 'qr-2' }));
+    audio.setElapsed(5);
+    expect(synthesize).toHaveBeenCalledTimes(3);
+    audio.emitChunkEnd(0);
+    await vi.waitFor(() => expect(synthesize).toHaveBeenCalledTimes(4));
+    await ctrl.stop();
+  });
+
+  it('silences A immediately and only sends C when stepping through B', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:step-final', 'zh-CN');
+    const audio = makeFakeAudio();
+    const synthesize = vi.fn(async (_target, _text: string) => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => [CLOUD_MINIMAX],
+      audioDriver: audio.driver,
+      synthesize,
+    });
+    ctrl.updateSettings({ cloudPrefetchMode: 'zero_prefetch' });
+    await ctrl.handleTrigger(makePayload({ text: '起始。中间。末尾。' }));
+    const step1 = ctrl.nextClause();
+    expect(audio.getScheduledCount()).toBe(0);
+    const step2 = ctrl.nextClause();
+    expect(ctrl.getSnapshot().clauseIndex).toBe(2);
+    await Promise.all([step1, step2]);
+    expect(synthesize.mock.calls.map((call) => call[1])).toEqual(['起始。', '末尾。']);
+  });
+
+  it('ignores a cancelled extraction and an older stop after the next request starts', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN', {
+      localOnly: true,
+    });
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const onStopRequest = vi.fn(async () => {});
+    const ctrl = new QuickReadController({
+      getServices: () => [LOCAL_SERVICE],
+      audioDriver: makeFakeAudio().driver,
+      synthesize,
+      onStopRequest,
+    });
+    const first = { requestId: 'qr-1', stateSeq: 1, lifecycle: 'active' } as const;
+    ctrl.beginExtracting(first);
+    await ctrl.stop();
+    expect(onStopRequest).toHaveBeenCalledWith('qr-1');
+    await ctrl.handleTrigger(makePayload({ ...first, text: '取消后的文本。' }));
+    expect(synthesize).not.toHaveBeenCalled();
+    await ctrl.handleTrigger(makePayload({ requestId: 'qr-3', stateSeq: 3, text: '新任务。' }));
+    await ctrl.stop({ nativeState: { ...first, stateSeq: 2, lifecycle: 'cancelled' } });
+    expect(ctrl.getSnapshot()).toMatchObject({ requestId: 'qr-3', status: 'playing' });
+  });
+
+  it('ignores an older AudioContext failure while a newer request is playing', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN', {
+      localOnly: true,
+    });
+    const audio = makeFakeAudio();
+    let rejectContext!: (error: Error) => void;
+    vi.mocked(audio.driver.ensureContext).mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectContext = reject;
+        }),
+    );
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => [LOCAL_SERVICE],
+      audioDriver: audio.driver,
+      synthesize,
+    });
+    const first = ctrl.handleTrigger(makePayload({ text: '先发起。' }));
+    await ctrl.handleTrigger(makePayload({ requestId: 'qr-2', text: '后发起。' }));
+    rejectContext(new Error('context failure'));
+    await first;
+    expect(ctrl.getSnapshot()).toMatchObject({ status: 'playing', currentClause: '后发起。' });
+    expect(audio.getScheduledCount()).toBe(1);
+    expect(synthesize).toHaveBeenCalledTimes(1);
+  });
+
+  it('protects a paid loopback proxy after a post-send stop across a replacement task', async () => {
+    const proxy = {
+      ...CLOUD_MINIMAX,
+      id: 'paid-loopback-proxy',
+      model: 'billable',
+      baseUrl: 'http://127.0.0.1:18765/v1',
+    };
+    TTSUtils.setGlobalDefaultVoice('custom-tts', proxy.id + ':voice', 'zh-CN');
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    synthesize.mockImplementationOnce(() => new Promise(() => {}));
+    const ctrl = new QuickReadController({
+      getServices: () => [proxy],
+      audioDriver: makeFakeAudio().driver,
+      synthesize,
+    });
+    const text = '已发出后取消。';
+    const first = ctrl.handleTrigger(makePayload({ text }));
+    await vi.waitFor(() => expect(synthesize).toHaveBeenCalledTimes(1));
+    await ctrl.stop();
+    await first;
+    expect(ctrl.getSnapshot().actualDispatchedChars).toBe(text.length);
+    await ctrl.handleTrigger(makePayload({ requestId: 'qr-2', text }));
+    expect(ctrl.getSnapshot()).toMatchObject({
+      status: 'error',
+      errorCode: 'uncertain_billing',
+      actualDispatchedChars: 0,
+    });
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    await ctrl.retryClause();
+    expect(ctrl.getSnapshot()).toMatchObject({
+      status: 'playing',
+      actualDispatchedChars: text.length,
+    });
+    expect(synthesize).toHaveBeenCalledTimes(2);
+  });
+
+  it('restores the process ledger after renderer memory is lost and clears only the selected retry key', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:process-ledger', 'zh-CN');
+    const states = new Map<string, QuickReadBillingState>([['other-key', 'uncertain_billing']]);
+    const dispatch = vi
+      .fn<QuickReadNativeSpeech['dispatch']>()
+      .mockImplementationOnce(async (gate, _transport, submitted) => {
+        submitted(gate.chars);
+        states.set(gate.key, 'uncertain_billing');
+        throw 'speech_transport_failed';
+      })
+      .mockImplementation(async (gate, _transport, submitted) => {
+        submitted(gate.chars);
+        const response = new ArrayBuffer(18);
+        new DataView(response).setUint16(0, 200);
+        states.set(gate.key, 'succeeded_but_decode_failed');
+        return response;
+      });
+    const nativeSpeech: QuickReadNativeSpeech = {
+      confirmCloud: vi.fn(async () => true),
+      getBillingState: async (key) => states.get(key) ?? 'not_sent',
+      setBillingState: async (key, _attemptId, state) => {
+        states.set(key, state);
+      },
+      clearBillingState: vi.fn(async (_id, _seq, key) => states.delete(key)),
+      cancel: vi.fn(),
+      dispatch,
+    };
+    const create = () =>
+      new QuickReadController({
+        getServices: () => [CLOUD_MINIMAX],
+        audioDriver: makeFakeAudio().driver,
+        nativeSpeech,
+      });
+    const text = '网页重新加载。';
+    const original = create();
+    await original.handleTrigger(makePayload({ text }));
+    expect(original.getSnapshot()).toMatchObject({
+      errorCode: 'uncertain_billing',
+      actualDispatchedChars: text.length,
+    });
+    const key = dispatch.mock.calls[0]![0].key;
+    quickReadBillingLedger.clear();
+    const remounted = create();
+    const payload = makePayload({ requestId: 'qr-reload', text });
+    await remounted.handleTrigger(payload);
+    expect(remounted.getSnapshot()).toMatchObject({
+      errorCode: 'uncertain_billing',
+      actualDispatchedChars: 0,
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    await remounted.retryClause();
+    expect(nativeSpeech.clearBillingState).toHaveBeenCalledExactlyOnceWith(
+      payload.requestId,
+      payload.stateSeq,
+      key,
+    );
+    expect(remounted.getSnapshot()).toMatchObject({
+      status: 'playing',
+      actualDispatchedChars: text.length,
+    });
+    expect(states.get('other-key')).toBe('uncertain_billing');
+    expect(states.get(key)).toBe('succeeded');
+  });
+
+  it('reclaims a reserved prefetch immediately on mode switches and does not schedule it before the next clause', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:reclaim', 'zh-CN');
+    const audio = makeFakeAudio({ duration: 4 });
+    let finishPrefetch!: (raw: ArrayBuffer) => void;
+    const synthesize = vi
+      .fn(async () => new ArrayBuffer(16))
+      .mockResolvedValueOnce(new ArrayBuffer(16))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishPrefetch = resolve;
+          }),
+      );
+    const ctrl = new QuickReadController({
+      getServices: () => [CLOUD_MINIMAX],
+      audioDriver: audio.driver,
+      synthesize,
+    });
+    ctrl.updateSettings({ cloudPrefetchMode: 'eager' });
+    await ctrl.handleTrigger(makePayload({ text: '第一句。第二句。' }));
+    await vi.waitFor(() => expect(synthesize).toHaveBeenCalledTimes(2));
+    expect(ctrl.getSnapshot().pendingPrefetchChars).toBe(4);
+    ctrl.updateSettings({ cloudPrefetchMode: 'zero_prefetch' });
+    expect(ctrl.getSnapshot().pendingPrefetchChars).toBe(0);
+    finishPrefetch(new ArrayBuffer(16));
+    await vi.waitFor(() => expect(audio.driver.decode).toHaveBeenCalledTimes(2));
+    expect(audio.getScheduledCount()).toBe(1);
+    audio.emitChunkEnd(0);
+    await vi.waitFor(() => expect(audio.getScheduledCount()).toBe(2));
+    expect(synthesize).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps oversized PCM available during the task and releases it on natural completion', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:oversized-memory', 'zh-CN');
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const audio = makeFakeAudio({ duration: 90 });
+    vi.mocked(audio.driver.decode)
+      .mockResolvedValueOnce(makeFakeBuffer(90))
+      .mockResolvedValueOnce(makeFakeBuffer(0.4));
+    const ctrl = new QuickReadController({
+      getServices: () => [CLOUD_MINIMAX],
+      audioDriver: audio.driver,
+      synthesize,
+    });
+    ctrl.updateSettings({ cloudPrefetchMode: 'zero_prefetch' });
+    await ctrl.handleTrigger(makePayload({ text: '大音频测试。短音频。' }));
+    expect(ctrl.getSnapshot().status).toBe('playing');
+    audio.setElapsed(89);
+    await ctrl.setRate(1.5);
+    expect(audio.driver.scheduleChunk).toHaveBeenLastCalledWith(
+      expect.any(Number),
+      expect.objectContaining({ duration: expect.any(Number) }),
+      expect.objectContaining({ trimStartSec: 89 }),
+    );
+    await ctrl.pause();
+    await ctrl.resume();
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    await ctrl.nextClause();
+    await ctrl.setRate(1);
+    await ctrl.prevClause();
+    expect(ctrl.getSnapshot().clauseIndex).toBe(0);
+    expect(synthesize).toHaveBeenCalledTimes(2);
+    audio.emitChunkEnd(0);
+    await vi.waitFor(() => expect(audio.getScheduledCount()).toBe(2));
+    audio.emitChunkEnd(1);
+    audio.emitEnd();
+    await ctrl.rereadReply();
+    expect(ctrl.getSnapshot()).toMatchObject({ status: 'playing' });
+    expect(synthesize).toHaveBeenCalledTimes(3);
   });
 
   it('requires confirmation before sending long text to MiniMax cloud (even via 127.0.0.1 hub)', async () => {
@@ -234,7 +664,18 @@ describe('QuickReadController', () => {
     await ctrl.handleTrigger(makePayload({ text: '单句测试。' }));
     expect(synthesize).toHaveBeenCalledTimes(1);
 
+    audio.setElapsed(0.2);
     await ctrl.setRate(1.5);
+    expect(vi.mocked(audio.driver.scheduleChunk).mock.lastCall?.[2].trimStartSec).toBeCloseTo(0.2);
+    expect(vi.mocked(audio.driver.scheduleChunk).mock.lastCall?.[1].duration).toBeLessThan(0.3);
+    expect(synthesize).toHaveBeenCalledTimes(1);
+
+    const timing = vi.mocked(audio.driver.scheduleChunk).mock.lastCall![2];
+    audio.setElapsed(0.1);
+    await ctrl.setRate(0.8);
+    expect(vi.mocked(audio.driver.scheduleChunk).mock.lastCall?.[2].trimStartSec).toBeCloseTo(
+      0.2 + 0.1 * timing.mediaScale,
+    );
     expect(synthesize).toHaveBeenCalledTimes(1);
 
     await ctrl.rereadReply();
@@ -393,16 +834,23 @@ describe('QuickReadController', () => {
       synthesize,
     });
 
-    ctrl.beginExtracting();
-    await ctrl.handleAutoPause('audio_route_changed');
+    ctrl.beginExtracting({ requestId: 'qr-1', stateSeq: 1, lifecycle: 'active' });
+    await ctrl.handleAutoPause('audio_route_changed', {
+      requestId: 'qr-1',
+      stateSeq: 2,
+      lifecycle: 'frozen',
+    });
+    await ctrl.handleTrigger(
+      makePayload({ text: '耳机断开测试。', stateSeq: 2, lifecycle: 'frozen' }),
+    );
     expect(ctrl.getSnapshot().status).toBe('paused');
+    expect(synthesize).not.toHaveBeenCalled();
 
-    const p = ctrl.handleTrigger(makePayload({ text: '耳机断开测试。' }));
-    await new Promise((r) => setTimeout(r, 15));
+    const resume = ctrl.resume();
+    await vi.waitFor(() => expect(synthesize).toHaveBeenCalledTimes(1));
     await ctrl.handleAutoPause('audio_route_changed');
     releaseFirst(new ArrayBuffer(16));
-    await p;
-
+    await resume;
     expect(ctrl.getSnapshot().status).toBe('paused');
     expect(audio.getScheduledCount()).toBe(0);
   });
@@ -422,7 +870,7 @@ describe('QuickReadController', () => {
     expect(ctrl.getSnapshot().localOnly).toBe(false);
   });
 
-  it('P1-09: pre-synthesis failure aborts queued chunks and preserves failed clause index for retry', async () => {
+  it('surfaces a prefetch failure only when the current clause naturally ends', async () => {
     TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN', {
       localOnly: true,
     });
@@ -440,7 +888,10 @@ describe('QuickReadController', () => {
     });
 
     await ctrl.handleTrigger(makePayload({ text: '第一句。第二句。第三句。' }));
-    expect(ctrl.getSnapshot().status).toBe('error');
+    await vi.waitFor(() => expect(synthesize).toHaveBeenCalledTimes(2));
+    expect(ctrl.getSnapshot()).toMatchObject({ status: 'playing', clauseIndex: 0 });
+    audio.emitChunkEnd(0);
+    await vi.waitFor(() => expect(ctrl.getSnapshot().status).toBe('error'));
     expect(ctrl.getSnapshot().clauseIndex).toBe(1);
     expect(audio.driver.abortSession).toHaveBeenCalled();
   });

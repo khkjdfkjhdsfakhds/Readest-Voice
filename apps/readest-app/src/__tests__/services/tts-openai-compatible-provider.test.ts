@@ -269,14 +269,14 @@ describe('OpenAICompatibleSpeechProvider', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('ends the session on auth and endpoint errors', async () => {
+  it('ends the session on auth errors without echoing the response body', async () => {
     fetchMock.mockResolvedValue(new Response('{"error":"bad key"}', { status: 401 }));
     const err = await provider
       .synthesize(req('s1:nova'), new AbortController().signal)
       .catch((e) => e);
     expect(err).toBeInstanceOf(SpeechSynthesisFatalError);
     expect(err.message).toContain('401');
-    expect(err.message).toContain('bad key');
+    expect(err.message).not.toContain('bad key');
   });
 
   it('skips a sentence the service rejects, retries rate limits and server errors', async () => {

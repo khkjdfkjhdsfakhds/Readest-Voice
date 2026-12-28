@@ -28,6 +28,21 @@ describe('Quick Read settings', () => {
     }
   });
 
+  it('defaults to smart tail and accepts the three cloud modes', () => {
+    expect(normalizeQuickReadSettings(null).cloudPrefetchMode).toBe('smart_tail');
+    expect(normalizeQuickReadSettings({ cloudPrefetchMode: 'invalid' }).cloudPrefetchMode).toBe(
+      'smart_tail',
+    );
+    for (const cloudPrefetchMode of ['smart_tail', 'zero_prefetch', 'eager']) {
+      expect(normalizeQuickReadSettings({ cloudPrefetchMode }).cloudPrefetchMode).toBe(
+        cloudPrefetchMode,
+      );
+      expect(parseNativeSettingChange('cloudPrefetchMode', cloudPrefetchMode)).toEqual({
+        cloudPrefetchMode,
+      });
+    }
+  });
+
   it('deduplicates and orders enabled selection bubble actions', () => {
     const settings = normalizeQuickReadSettings({
       selectionBubbleActions: ['selection', 'bad', 'explain', 'selection'],

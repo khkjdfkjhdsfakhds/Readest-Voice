@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils';
 import type { CustomTTSService } from '@/types/customTTS';
 import type { SystemSettings } from '@/types/settings';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
@@ -709,3 +711,51 @@ export const clearAmbiguousBillingFailures = (keyOrServiceId?: string): void => 
     }
   }
 };
+
+export type QuickReadBillingState =
+  | 'not_sent'
+  | 'in_flight'
+  | 'succeeded'
+  | 'definitive_error'
+  | 'uncertain_billing'
+  | 'succeeded_but_decode_failed';
+
+// Renderer mirror of the process-lifetime ledger. The native transport always
+// consults its own state before sending. Keys contain only digests.
+export const quickReadBillingLedger = new Map<string, QuickReadBillingState>();
+
+export type QuickReadSpeechTransport =
+  | { kind: 'http'; url: string; headers: Record<string, string>; body: string }
+  | { kind: 'edge'; url: string; headers: Record<string, string>; config: string; content: string };
+
+export interface QuickReadDispatchGate {
+  requestId: string;
+  stateSeq: number;
+  key: string;
+  attemptId: string;
+  chars: number;
+  estimatedChars: number;
+  confirmThreshold: number;
+  confirmationKey: string;
+  confirmedKey: string | null;
+}
+
+export interface QuickReadNativeSpeech {
+  confirmCloud(requestId: string, stateSeq: number, key: string): Promise<boolean>;
+  getBillingState(key: string): Promise<QuickReadBillingState>;
+  setBillingState(key: string, attemptId: string, state: QuickReadBillingState): Promise<void>;
+  clearBillingState(requestId: string, stateSeq: number, key: string): Promise<boolean>;
+  dispatch(
+    gate: QuickReadDispatchGate,
+    transport: QuickReadSpeechTransport,
+    onSubmitted: (chars: number) => void,
+  ): Promise<ArrayBuffer>;
+  cancel(gate: QuickReadDispatchGate, pendingOnly: boolean): void;
+}
+
+export const isUncertainQuickReadBilling = (state: QuickReadBillingState | undefined): boolean =>
+  state === 'uncertain_billing' || state === 'succeeded_but_decode_failed';
+
+export function digestQuickReadIdentity(fields: readonly unknown[]): string {
+  return bytesToHex(sha256(utf8ToBytes(JSON.stringify(fields))));
+}

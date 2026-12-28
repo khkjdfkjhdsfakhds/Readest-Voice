@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { isTauriAppPlatform } from '@/services/environment';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { getOSPlatform } from '@/utils/misc';
@@ -14,9 +15,11 @@ import { isLocalOnlyCustomService, parseCustomVoiceId } from '@/services/tts/loc
 import { OpenAICompatibleSpeechProvider } from '@/services/tts/providers/openaiCompatible';
 import { QuickReadController } from '@/services/tts/quickRead/QuickReadController';
 import {
+  type QuickReadRequestState,
   type QuickReadSnapshot,
   type QuickReadTriggerPayload,
   type QuickReadVoiceOption,
+  quickReadSourcePrivacy,
 } from '@/services/tts/quickRead/types';
 import { saveViewSettings } from '@/helpers/settings';
 import { useEnv } from '@/context/EnvContext';
@@ -147,22 +150,59 @@ const QuickReadBridge: React.FC = () => {
       controller = new QuickReadController({
         getServices: () => getEnabledCustomTTSServices(),
         isCustomAllowed: () => isCustomTTSAllowed(tokenRef.current),
-        onClaimOwnership: async () => {
-          // Dynamically imported so `TTSSessionManager` (and its jieba-wasm stats
-          // dependency) never executes during Next.js static prerendering of `/`.
-          const { ttsSessionManager } = await import('@/services/tts/TTSSessionManager');
-          await ttsSessionManager.stopActive('replaced');
-          const { invoke } = await import('@tauri-apps/api/core');
-          return invoke<number>('claim_playback_owner', { ownerId: 'quick-read' });
+        nativeSpeech: {
+          confirmCloud: (requestId, stateSeq, key) =>
+            invoke('quick_read_confirm_cloud', { requestId, stateSeq, key }),
+          getBillingState: (key) => invoke('quick_read_get_billing_state', { key }),
+          setBillingState: (key, attemptId, state) =>
+            invoke('quick_read_set_billing_state', { key, attemptId, state }),
+          clearBillingState: (requestId, stateSeq, key) =>
+            invoke('quick_read_clear_billing_state', { requestId, stateSeq, key }),
+          dispatch: (gate, transport, onSubmitted) => {
+            const submitted = new Channel<number>(onSubmitted);
+            return invoke('quick_read_dispatch', { gate, transport, submitted });
+          },
+          cancel: ({ requestId, attemptId, key }, pendingOnly) => {
+            void invoke('quick_read_cancel_dispatch', {
+              requestId,
+              attemptId,
+              key,
+              pendingOnly,
+            }).catch(() => {});
+          },
         },
+        onClaimOwnership: async (requestId) => {
+          const { invoke } = await import('@tauri-apps/api/core');
+          return invoke<number | null>('quick_read_claim_playback', { requestId });
+        },
+        isRequestActive: async (requestId) => {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const state = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
+            requestId,
+          }).catch(() => null);
+          return state?.lifecycle === 'active';
+        },
+        onStopRequest: async (requestId) => {
+          await invoke('quick_read_request_state', { requestId, action: 'stop' }).catch(() => {});
+        },
+        onResumeRequest: async (requestId, stateSeq) => {
+          const { invoke } = await import('@tauri-apps/api/core');
+          return invoke<QuickReadRequestState | null>('quick_read_request_state', {
+            requestId,
+            stateSeq,
+            action: 'resume',
+          });
+        },
+        onPauseRequest: (requestId, stateSeq) =>
+          invoke('quick_read_request_state', { requestId, stateSeq, action: 'pause' }),
         onReleaseOwnership: (generation) => {
           void import('@tauri-apps/api/core').then(({ invoke }) =>
             invoke('release_playback_owner', { ownerId: 'quick-read', generation }).catch(() => {}),
           );
         },
-        onEarcon: (kind) => {
+        onEarcon: (kind, requestId) => {
           void import('@tauri-apps/api/core').then(({ invoke }) =>
-            invoke('quick_read_play_earcon', { kind }).catch(() => {}),
+            invoke('quick_read_play_earcon', { kind, requestId }).catch(() => {}),
           );
         },
         onRequestNextReply: (nextReplyKey) => {
@@ -175,8 +215,8 @@ const QuickReadBridge: React.FC = () => {
           saveViewSettings(envConfig, '', 'ttsRate', rate, false, true);
         },
       });
-    } catch (err) {
-      console.warn('[quick_read] failed to initialize controller:', err);
+    } catch {
+      console.warn('[quick_read] controller_initialization_failed');
       return;
     }
 
@@ -223,15 +263,19 @@ const QuickReadBridge: React.FC = () => {
       }
     })();
 
+    let panelSync = Promise.resolve();
     const pushPanelState = () => {
       if (syncTimer) clearTimeout(syncTimer);
       syncTimer = setTimeout(() => {
-        const panelState = controller.getPanelState();
-        void import('@tauri-apps/api/core').then(({ invoke }) =>
-          invoke('quick_read_sync_state', {
-            stateJson: JSON.stringify(panelState),
-          }).catch(() => {}),
-        );
+        panelSync = panelSync
+          .then(async () => {
+            if (cancelled) return;
+            const { invoke } = await import('@tauri-apps/api/core');
+            await invoke('quick_read_sync_state', {
+              stateJson: JSON.stringify(controller.getPanelState()),
+            });
+          })
+          .catch(() => {});
       }, 16);
     };
 
@@ -280,71 +324,102 @@ const QuickReadBridge: React.FC = () => {
       ]);
       if (cancelled) return;
 
-      const u1 = await listen<QuickReadTriggerPayload>('quick-read-trigger', (evt) => {
-        void controller.handleTrigger(evt.payload);
-      });
-      const u2 = await listen<{ action: string; reason?: string }>('quick-read-control', (evt) => {
-        const { action, reason } = evt.payload;
-        switch (action) {
-          case 'begin_extract':
-            controller.beginExtracting();
-            break;
-          case 'toggle_pause':
-            void controller.togglePause();
-            break;
-          case 'stop':
-            void controller.stop();
-            break;
-          case 'prev_clause':
-            void controller.prevClause();
-            break;
-          case 'next_clause':
-            void controller.nextClause();
-            break;
-          case 'retry_clause':
-            void controller.retryClause();
-            break;
-          case 'skip_clause':
-            void controller.skipClause();
-            break;
-          case 'reread_reply':
-            void controller.rereadReply();
-            break;
-          case 'continue_next_reply':
-            controller.continueNextReply();
-            break;
-          case 'confirm_cloud':
-            void controller.confirmCloud();
-            break;
-          case 'toggle_skip_code': {
-            void controller.toggleSkipCodeBlocks().then(() => {
-              updateQuickReadSettings({ skipCodeBlocks: controller.getSettings().skipCodeBlocks });
-              pushVoicesAndSettings();
+      const u1 = await listen<QuickReadTriggerPayload>(
+        'quick-read-trigger',
+        async ({ payload }) => {
+          await servicesLoadedPromise;
+          if (cancelled) return;
+          // A route change or stop can happen after Rust queued this event.
+          const state = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
+            requestId: payload.requestId,
+          }).catch(() => null);
+          if (!cancelled && state && state.lifecycle !== 'cancelled') {
+            void controller.handleTrigger({
+              ...payload,
+              ...state,
+              ...quickReadSourcePrivacy(payload),
             });
-            break;
           }
-          case 'open_quick_read_settings': {
-            controller.setDrawerOpen(false);
-            const store = useSettingsStore.getState();
-            store.setRequestedPanel('TTS');
-            store.setActiveSettingsItemId('settings.tts.quickRead');
-            store.setSettingsDialogOpen(true);
-            break;
+        },
+      );
+      const u2 = await listen<{ action: string; reason?: string; request?: QuickReadRequestState }>(
+        'quick-read-control',
+        (evt) => {
+          const { action, reason, request } = evt.payload;
+          const current = controller.getSnapshot();
+          const navigation = ['open_quick_read_settings', 'open_drawer'].includes(action);
+          const transition = ['begin_extract', 'stop', 'auto_pause'].includes(action);
+          if (
+            !navigation &&
+            !transition &&
+            (!request ||
+              request.requestId !== current.requestId ||
+              request.stateSeq !== current.stateSeq)
+          )
+            return;
+          switch (action) {
+            case 'begin_extract':
+              if (request) controller.beginExtracting(request);
+              break;
+            case 'toggle_pause':
+              void controller.togglePause();
+              break;
+            case 'stop':
+              if (request) void controller.stop({ nativeState: request });
+              break;
+            case 'prev_clause':
+              void controller.prevClause();
+              break;
+            case 'next_clause':
+              void controller.nextClause();
+              break;
+            case 'retry_clause':
+              void controller.retryClause();
+              break;
+            case 'skip_clause':
+              void controller.skipClause();
+              break;
+            case 'reread_reply':
+              void controller.rereadReply();
+              break;
+            case 'continue_next_reply':
+              controller.continueNextReply();
+              break;
+            case 'confirm_cloud':
+              void controller.confirmCloud();
+              break;
+            case 'toggle_skip_code': {
+              void controller.toggleSkipCodeBlocks().then(() => {
+                updateQuickReadSettings({
+                  skipCodeBlocks: controller.getSettings().skipCodeBlocks,
+                });
+                pushVoicesAndSettings();
+              });
+              break;
+            }
+            case 'open_quick_read_settings': {
+              controller.setDrawerOpen(false);
+              const store = useSettingsStore.getState();
+              store.setRequestedPanel('TTS');
+              store.setActiveSettingsItemId('settings.tts.quickRead');
+              store.setSettingsDialogOpen(true);
+              break;
+            }
+            case 'open_drawer':
+              void invoke('quick_read_open_main_window').catch(() => {});
+              controller.setDrawerOpen(true);
+              break;
+            case 'dismiss_error':
+              controller.dismissError();
+              break;
+            case 'auto_pause':
+              if (request) void controller.handleAutoPause(reason, request);
+              break;
+            default:
+              break;
           }
-          case 'open_drawer':
-            void invoke('quick_read_open_main_window').catch(() => {});
-            controller.setDrawerOpen(true);
-            break;
-          case 'dismiss_error':
-            controller.dismissError();
-            break;
-          case 'auto_pause':
-            void controller.handleAutoPause(reason);
-            break;
-          default:
-            break;
-        }
-      });
+        },
+      );
       const u3 = await listen<{ voiceId: string; engine?: string }>(
         'quick-read-select-voice',
         (evt) => {
@@ -362,16 +437,14 @@ const QuickReadBridge: React.FC = () => {
           if (patch) updateQuickReadSettings(patch);
         },
       );
-      const u6 = await listen<{ winnerOwnerId: string }>('playback-yield', (evt) => {
-        if (evt.payload.winnerOwnerId !== 'quick-read') {
-          void controller.yieldToOtherOwner();
-        } else {
-          // Ensure any local book playback yields as well
-          void import('@/services/tts/TTSSessionManager').then(({ ttsSessionManager }) =>
-            ttsSessionManager.stopActive('replaced'),
-          );
-        }
-      });
+      const u6 = await listen<{ winnerOwnerId: string; generation: number }>(
+        'playback-yield',
+        (evt) => {
+          if (evt.payload.winnerOwnerId !== 'quick-read') {
+            void controller.yieldToOtherOwner(evt.payload.generation);
+          }
+        },
+      );
 
       if (cancelled) {
         for (const unlisten of [u1, u2, u3, u4, u5, u6]) unlisten();

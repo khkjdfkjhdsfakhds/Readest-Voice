@@ -18,6 +18,12 @@ struct QuickReadSettingsTest {
         precondition(settings.geminiTarget == "auto")
         let older = try decoder.decode(QuickReadSettings.self, from: Data(#"{"selectionBubbleMode":"manual","orbVisible":false}"#.utf8))
         precondition(older.selectionBubbleMode == "off" && !older.orbVisible)
+        precondition(settings.cloudPrefetchMode == .smartTail)
+        let modes: [(String, CloudPrefetchMode)] = [("smart_tail", .smartTail), ("zero_prefetch", .zeroPrefetch), ("eager", .eager), ("invalid", .smartTail)]
+        for (stored, mode) in modes {
+            let saved = try decoder.decode(QuickReadSettings.self, from: JSONEncoder().encode(["cloudPrefetchMode": stored]))
+            precondition(saved.cloudPrefetchMode == mode)
+        }
         let v1 = [
             "explain": "请用通俗易懂的中文解释下面这段内容：",
             "translate": "请将下面这段内容翻译成自然流畅的中文（如果原文已是中文，则翻译成自然地道的英文）：",
@@ -52,5 +58,22 @@ struct QuickReadSettingsTest {
         precondition(!GeminiRouter.isGeminiURL(URL(string: "https://gemini.google.com.example.org/app")!))
         precondition(!GeminiRouter.isGeminiURL(URL(string: "http://gemini.google.com/app")!))
         print("PASS Swift settings migration, round trip and Gemini origin checks")
+
+        let ax = QuickReadSourcePrivacy(.axSelection)
+        let restrictedOrigins: [QuickReadSourceOrigin] = [.clipboard, .macosService, .unknown]
+        for origin in restrictedOrigins {
+            let source = QuickReadSourcePrivacy(origin)
+            let translation = QuickReadSourcePrivacy(.derivedTranslation, parent: source)
+            let result = QuickReadSourcePrivacy(.quickResult, parent: translation)
+            precondition(!result.allowDiskCache && result.originChain == [origin, .derivedTranslation])
+        }
+        let selected = QuickReadTriggerPayload(requestId: "qr-test", mode: .selection, sourceKind: .selection,
+                                               sourceBundleId: "test", sourceAppName: "Test", extractorName: "test",
+                                               privacy: ax, text: "🌙é")
+        precondition(selected.charCount == 4 && selected.allowDiskCache && selected.sourceOrigin == .axSelection)
+        let clipboard = QuickReadTriggerPayload(requestId: "qr-test", mode: .clipboard, sourceKind: .clipboard,
+                                                sourceBundleId: "test", sourceAppName: "Test", extractorName: "test", privacy: ax)
+        precondition(!clipboard.allowDiskCache && clipboard.sourceOrigin == .clipboard)
+        print("PASS Swift source origin, restrictive derivation and UTF-16 counts")
     }
 }

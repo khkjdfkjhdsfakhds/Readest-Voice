@@ -729,6 +729,7 @@ public final class AXExtractor {
     private var lastSnapshotId: String = ""
     private var lastBundleId: String = ""
     private var lastTurns: [AXCollectedTurn] = []
+    private var lastSourcePrivacy = QuickReadSourcePrivacy(.unknown)
 
     public init() {}
 
@@ -802,6 +803,7 @@ public final class AXExtractor {
         lastSnapshotId = ""
         lastBundleId = ""
         lastTurns.removeAll()
+        lastSourcePrivacy = QuickReadSourcePrivacy(.unknown)
         lastTranscriptLock.unlock()
     }
 
@@ -873,6 +875,7 @@ public final class AXExtractor {
         let snapId = lastSnapshotId
         let bundleId = lastBundleId
         let turns = lastTurns
+        let privacy = lastSourcePrivacy
         lastTranscriptLock.unlock()
 
         guard !snapId.isEmpty, snapId == expectedSnapshot,
@@ -899,6 +902,7 @@ public final class AXExtractor {
             sourceBundleId: bundleId,
             sourceAppName: appDisplayName(for: bundleId),
             extractorName: "cached_turns",
+            privacy: privacy,
             text: turn.fullText,
             blocks: turn.blocks,
             selectionTruncatedToReplyEnd: true,
@@ -979,13 +983,14 @@ public final class AXExtractor {
         // Inspect focused element on background queue (never blocking AppKit main thread!)
         let windowEl = snapshot.windowElement ?? axElement(axApp, kAXFocusedWindowAttribute)
         let focusedEl = snapshot.focusedElement ?? axElement(axApp, kAXFocusedUIElementAttribute)
-        var focusedIsSecure = false
+        var focusedIsSecure = snapshot.focusedIsSecure
         var selectionText = (explicitServiceText ?? snapshot.selectionText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let privacy = QuickReadSourcePrivacy(explicitServiceText == nil ? .axSelection : .macosService)
         var anchorElement = focusedEl
 
         if let f = focusedEl {
             AXUIElementSetMessagingTimeout(f, 0.4)
-            if axString(f, kAXSubroleAttribute) == "AXSecureTextField" {
+            if axString(f, kAXSubroleAttribute) == "AXSecureTextField" || axString(f, kAXRoleAttribute) == "AXSecureTextField" {
                 focusedIsSecure = true
             } else if selectionText.isEmpty {
                 selectionText = (readSelectedText(from: f) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1033,6 +1038,7 @@ public final class AXExtractor {
                     sourceBundleId: snapshot.bundleId,
                     sourceAppName: snapshot.appName,
                     extractorName: "selection_exact",
+                    privacy: privacy,
                     text: selectionText,
                     blocks: [block],
                     confidence: "high"
@@ -1062,6 +1068,7 @@ public final class AXExtractor {
                     sourceBundleId: snapshot.bundleId,
                     sourceAppName: snapshot.appName,
                     extractorName: "terminal_selection_only",
+                    privacy: privacy,
                     text: selectionText,
                     blocks: [block],
                     confidence: "selection_only",
@@ -1100,7 +1107,7 @@ public final class AXExtractor {
         }
 
         guard let win = snapshot.windowElement ?? axElement(axApp, kAXFocusedWindowAttribute) else {
-            return fallbackOrError(snapshot: snapshot, selectionText: selectionText, errorCode: "window_unavailable", message: "未获取到窗口内容，请复制该条回复后点击「读剪贴板」。")
+            return fallbackOrError(snapshot: snapshot, selectionText: selectionText, privacy: privacy, errorCode: "window_unavailable", message: "未获取到窗口内容，请复制该条回复后点击「读剪贴板」。")
         }
 
         // Try extracting structured main content by app-specific strategy
@@ -1108,17 +1115,17 @@ public final class AXExtractor {
         let extracted: (output: AXExtractionOutput, extractorName: String)?
 
         if snapshot.bundleId == "com.google.antigravity" {
-            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "antigravity_ax")
+            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: privacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "antigravity_ax")
         } else if snapshot.bundleId == "com.openai.codex" {
-            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "codex_ax")
+            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: privacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "codex_ax")
         } else if snapshot.bundleId == "com.deepseek.dsh" {
-            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "deepseek_harness_ax")
+            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: privacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "deepseek_harness_ax")
         } else {
             extracted = (extractGenericApp(win: win, anchor: anchorElement, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "generic_ax")
         }
 
         guard let res = extracted else {
-            return fallbackOrError(snapshot: snapshot, selectionText: selectionText, errorCode: "extract_failed", message: "未能定位正文区域。")
+            return fallbackOrError(snapshot: snapshot, selectionText: selectionText, privacy: privacy, errorCode: "extract_failed", message: "未能定位正文区域。")
         }
 
         if let candidates = res.output.candidates, !candidates.isEmpty {
@@ -1146,6 +1153,7 @@ public final class AXExtractor {
                     sourceBundleId: snapshot.bundleId,
                     sourceAppName: snapshot.appName,
                     extractorName: res.extractorName + "_fallback_selection",
+                    privacy: privacy,
                     text: selectionText,
                     blocks: [block],
                     confidence: "selection_only",
@@ -1172,6 +1180,7 @@ public final class AXExtractor {
             sourceBundleId: snapshot.bundleId,
             sourceAppName: snapshot.appName,
             extractorName: res.extractorName,
+            privacy: privacy,
             text: res.output.slicedText,
             blocks: res.output.blocks,
             selectionTruncatedToReplyEnd: true,
@@ -1182,7 +1191,7 @@ public final class AXExtractor {
         )
     }
 
-    private func fallbackOrError(snapshot: SourceSnapshot, selectionText: String, errorCode: String, message: String) -> QuickReadTriggerPayload {
+    private func fallbackOrError(snapshot: SourceSnapshot, selectionText: String, privacy: QuickReadSourcePrivacy, errorCode: String, message: String) -> QuickReadTriggerPayload {
         if !selectionText.isEmpty {
             return QuickReadTriggerPayload(
                 requestId: snapshot.requestId,
@@ -1191,6 +1200,7 @@ public final class AXExtractor {
                 sourceBundleId: snapshot.bundleId,
                 sourceAppName: snapshot.appName,
                 extractorName: "fallback_selection",
+                privacy: privacy,
                 text: selectionText,
                 blocks: [ExtractedBlock(kind: .paragraph, text: selectionText)],
                 confidence: "selection_only"
@@ -1292,6 +1302,7 @@ public final class AXExtractor {
     private func extractChatApp(
         win: AXUIElement,
         bundleId: String,
+        privacy: QuickReadSourcePrivacy,
         selectionText: String,
         preceding: String?,
         following: String?,
@@ -1377,6 +1388,7 @@ public final class AXExtractor {
         lastSnapshotId = snapshotId
         lastBundleId = bundleId
         lastTurns = turns
+        lastSourcePrivacy = privacy
         lastTranscriptLock.unlock()
 
         let nextAssistant = turns[(tIdx + 1)...].first(where: { $0.role == "assistant" })

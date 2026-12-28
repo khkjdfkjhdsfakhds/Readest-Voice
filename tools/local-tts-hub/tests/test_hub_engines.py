@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from helpers import FakeMiniMaxServer, FakeMLXModel, http_request, make_test_wav_bytes
 
@@ -56,6 +58,24 @@ class TestMultiEngineVoiceCatalogs(unittest.TestCase):
         self.manager.stop()
         self.thread.join(timeout=2.0)
         self.tmp.cleanup()
+
+    def test_synthesis_logs_never_include_user_text_with_debug_enabled(self) -> None:
+        canary = "!?!!???!"
+        with patch.dict("os.environ", {"HUB_DEBUG_TEXT_LOGS": "1"}), self.assertLogs("koodo-mlx-tts", logging.DEBUG) as logs:
+            status, _, _ = http_request(self.base_url, "POST", "/engines/qwen3/v1/audio/speech",
+                                         {"model": "qwen3", "voice": "Serena", "input": canary, "response_format": "wav"})
+            self.assertEqual(status, 200)
+        self.assertFalse(any(canary in line for line in logs.output), "Spoken text leaked to the hub log")
+
+    def test_synthesis_error_does_not_log_the_provider_exception(self) -> None:
+        canary = "PRIVATE_SYNTHESIS_EXCEPTION_CANARY"
+        with patch.object(self.manager, "synthesize_canonical", side_effect=RuntimeError(canary)):
+            with self.assertLogs("koodo-mlx-tts", logging.DEBUG) as logs:
+                status, _, body = http_request(self.base_url, "POST", "/engines/qwen3/v1/audio/speech",
+                                               {"model": "qwen3", "voice": "Serena", "input": "公开测试。"})
+        self.assertEqual(status, 500)
+        self.assertNotIn(canary.encode(), body)
+        self.assertFalse(any(canary in line for line in logs.output), "Synthesis exception leaked to the hub log")
 
     def test_voxcpm2_voices_route_returns_chinese_label_gender_lang_and_sha256_version(self) -> None:
         status, _, raw = http_request(self.base_url, "GET", "/engines/voxcpm2/v1/audio/voices")

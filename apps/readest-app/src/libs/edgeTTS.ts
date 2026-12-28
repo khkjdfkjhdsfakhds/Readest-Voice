@@ -22,6 +22,16 @@ const isCloudflareWorkers = () =>
 // speech.platform.bing.com now rejects the handshake with 403 in many regions
 // (rany2/edge-tts#490); Edge Read Aloud moved to api.msedgeservices.com.
 const EDGE_SPEECH_URL = 'wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1';
+
+export interface EdgeQuickReadDispatch {
+  beforeSend: () => void;
+  dispatch?: (request: {
+    url: string;
+    headers: Record<string, string>;
+    config: string;
+    content: string;
+  }) => Promise<ArrayBuffer>;
+}
 const EDGE_API_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
 const CHROMIUM_FULL_VERSION = '143.0.3650.75';
 const CHROMIUM_MAJOR_VERSION = CHROMIUM_FULL_VERSION.split('.')[0];
@@ -472,6 +482,7 @@ export class EdgeSpeechTTS {
   async #fetchEdgeSpeechWs(
     { lang, text, voice, rate }: EdgeTTSPayload,
     signal?: AbortSignal,
+    quickRead?: EdgeQuickReadDispatch,
   ): Promise<EdgeSpeechAudio> {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     const connectId = randomMd5();
@@ -552,6 +563,12 @@ export class EdgeSpeechTTS {
     const ssml = genSSML(lang, text, voice, rate);
     const content = genSendContent(contentHeaders, ssml);
     const config = genSendContent(configHeaders, configContent);
+
+    if (quickRead?.dispatch) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const audio = await quickRead.dispatch({ url, headers: baseHeaders, config, content });
+      return { response: new Response(audio), boundaries: [] };
+    }
 
     if (isTauriAppPlatform()) {
       // Every exit path must settle this promise (#5230): the plugin's channel
@@ -647,6 +664,8 @@ export class EdgeSpeechTTS {
           });
           armInactivityTimer();
           await ws.send(config);
+          if (settled) return;
+          quickRead?.beforeSend();
           await ws.send(content);
         } catch (error) {
           settle(() => reject(new Error(`WebSocket error occurred: ${error}`)));
@@ -815,6 +834,7 @@ export class EdgeSpeechTTS {
 
             ws.accept();
             ws.send(config);
+            quickRead?.beforeSend();
             ws.send(content);
           } catch (error) {
             reject(
@@ -882,8 +902,14 @@ export class EdgeSpeechTTS {
         ws.addEventListener('open', () => {
           if (settled) return;
           watchdog.touch();
-          ws.send(config);
-          ws.send(content);
+          try {
+            ws.send(config);
+            quickRead?.beforeSend();
+            ws.send(content);
+          } catch (error) {
+            reject(error instanceof Error ? error : new Error('Edge synthesis failed.'));
+            ws.close();
+          }
         });
 
         ws.addEventListener('message', (event: WebSocket.MessageEvent) => {
@@ -1073,5 +1099,19 @@ export class EdgeSpeechTTS {
       data: await blob.arrayBuffer(),
       boundaries: spoken ? spoken.toSourceBoundaries(boundaries) : boundaries,
     };
+  }
+
+  async createQuickReadAudioData(
+    payload: EdgeTTSPayload,
+    signal: AbortSignal,
+    dispatch: EdgeQuickReadDispatch,
+  ): Promise<ArrayBuffer> {
+    const spoken = getSpokenText(payload.text, payload.lang);
+    const { response } = await this.#fetchEdgeSpeechWs(
+      spoken ? { ...payload, text: spoken.text } : payload,
+      signal,
+      dispatch,
+    );
+    return response.arrayBuffer();
   }
 }

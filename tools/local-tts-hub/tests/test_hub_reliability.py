@@ -723,7 +723,7 @@ class TestReviewFixesHardening(unittest.TestCase):
             mgr.stop()
             stub.stop()
 
-    def test_p2_05_default_logs_omit_private_text_and_debug_env_opts_in(self) -> None:
+    def test_synthesis_and_runaway_guard_logs_omit_private_text_even_with_debug_env(self) -> None:
         from hub.manager import LocalTTSManager
 
         def runaway_loader(engine: str, _mid: str) -> FakeMLXModel:
@@ -739,6 +739,13 @@ class TestReviewFixesHardening(unittest.TestCase):
             idle_unload_seconds=60.0,
         )
         secret_text = "绝密日记本机隐私内容"
+        # The injected model produces PCM without loading MLX or requiring a GPU.
+        memory = mock.patch("hub.manager.get_mlx_memory_mb", return_value=(0.0, 0.0))
+        clear = mock.patch("hub.manager.clear_mlx_cache")
+        memory.start()
+        clear.start()
+        self.addCleanup(memory.stop)
+        self.addCleanup(clear.stop)
         try:
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("HUB_DEBUG_TEXT_LOGS", None)
@@ -757,8 +764,10 @@ class TestReviewFixesHardening(unittest.TestCase):
                     mgr.synthesize_canonical("qwen3", secret_text + "三", "Serena", out_format="wav")
                     mgr.synthesize_canonical("qwen3", "======", "Serena", out_format="wav")
                 joined_debug = "\n".join(cm_debug.output)
-                self.assertIn(secret_text, joined_debug)
-                self.assertIn("======", joined_debug)
+                self.assertNotIn(secret_text, joined_debug)
+                self.assertNotIn("======", joined_debug)
+                self.assertIn("runaway guard triggered", joined_debug)
+                self.assertIn("chars=", joined_debug)
         finally:
             mgr.stop()
 

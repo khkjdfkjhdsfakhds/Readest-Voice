@@ -27,24 +27,41 @@ identity_hashes() {
 find_identities() {
   local output
   output=$(security find-identity -p codesigning "$KEYCHAIN") || return 1
+  if [[ -n "${1-}" ]]; then
+    printf '%s\n' "$output" | awk -v hash="$1" 'toupper($2) == hash { print hash }' | sort -u
+    return
+  fi
   printf '%s\n' "$output" | identity_hashes
 }
 
-requirement_hash() {
-  sed -nE 's/.*certificate leaf = H"([0-9a-fA-F]{40})".*/\1/p' | tr '[:lower:]' '[:upper:]'
-}
+designated_requirement() { codesign -dr - "$1" 2>&1 | sed '/^Executable=/d'; }
 
 choose_identity() {
   local identities=$1 installed_hash=$2
-  if [[ -z "$identities" ]]; then return 1; fi
-  if [[ "$identities" != *$'\n'* ]]; then printf '%s\n' "$identities"; return; fi
-  [[ -n "$installed_hash" ]] && printf '%s\n' "$identities" | grep -Fx -- "$installed_hash"
+  if [[ -n "$installed_hash" ]]; then
+    printf '%s\n' "$identities" | grep -Fx -- "$installed_hash"
+  elif [[ -n "$identities" && "$identities" != *$'\n'* ]]; then
+    printf '%s\n' "$identities"
+  else
+    return 1
+  fi
 }
+
+leaf_hash() (
+  local app=$1
+  cert_dir=$(mktemp -d "${TMPDIR:-/tmp}/readest-voice-cert.XXXXXX") || exit 1
+  trap 'rm -rf -- "$cert_dir"' EXIT
+  codesign -d --extract-certificates="$cert_dir/cert" "$app" >/dev/null 2>&1 || exit 1
+  openssl x509 -inform DER -in "$cert_dir/cert0" -noout -fingerprint -sha1 2>/dev/null |
+    sed -E 's/.*=//;s/://g' | tr '[:lower:]' '[:upper:]' | grep -Ex '[0-9A-F]{40}'
+)
+
+bundle_id() { plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist"; }
 
 validate_bundle() {
   local app=$1 plist="$1/Contents/Info.plist" executable
   [[ -d "$app" && ! -L "$app" && -f "$plist" ]] || fail "Invalid app bundle: $app"
-  [[ $(plutil -extract CFBundleIdentifier raw "$plist") == "$BUNDLE_ID" ]] || fail "Unexpected bundle ID: $app"
+  [[ $(bundle_id "$app") == "$BUNDLE_ID" ]] || fail "Unexpected bundle ID: $app"
   executable=$(plutil -extract CFBundleExecutable raw "$plist")
   [[ -n "$executable" && "$executable" != */* && -x "$app/Contents/MacOS/$executable" ]] || fail "Missing app executable: $app"
 }
@@ -52,8 +69,9 @@ validate_bundle() {
 verify_signature() {
   local app=$1 expected=$2 requirement
   codesign --verify --deep --strict --verbose=2 "$app" || return 1
-  requirement=$(codesign -dr - "$app" 2>&1) || return 1
-  [[ $(printf '%s\n' "$requirement" | requirement_hash) == "$expected" ]] || return 1
+  requirement=$(designated_requirement "$app") || return 1
+  [[ "$requirement" == 'designated => '* ]] || return 1
+  [[ $(leaf_hash "$app") == "$expected" ]] || return 1
   printf '%s\n' "$requirement"
 }
 
@@ -114,33 +132,41 @@ CONFIG
 }
 
 main() {
-  local build=yes
-  case $#:${1-} in
-    0:) ;;
-    1:--no-build) build=no ;;
-    1:--help) printf 'Usage: %s [--no-build|--help]\n' "$0"; return ;;
-    *) fail "Unknown argument. Use --help." ;;
-  esac
+  local build=yes allow_new_identity=no argument
+  for argument in "$@"; do
+    case "$argument" in
+      --no-build) build=no ;;
+      --allow-new-identity) allow_new_identity=yes ;;
+      --help) printf 'Usage: %s [--no-build] [--allow-new-identity]\n' "$0"; return ;;
+      *) fail 'Unknown argument. Use --help.' ;;
+    esac
+  done
   [[ $(uname -s) == Darwin ]] || fail 'Installation requires macOS.'
   [[ -x "$LSREGISTER" ]] || fail 'LaunchServices registration tool is unavailable.'
   if [[ ! -x "$PBS" ]]; then PBS=/System/Library/Frameworks/AppKit.framework/Versions/C/Resources/pbs; fi
   [[ -x "$PBS" ]] || fail 'macOS Services registration tool is unavailable.'
   sign_tmp='' stage='' installed=no had_previous=no created_hash=''
-  local identities hash installed_hash=''
+  local identities hash installed_hash='' installed_bundle_id='' installed_requirement='' staged_requirement
   trap cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
-  if [[ "$build" == yes ]]; then (cd "$ROOT" && pnpm --filter @readest/readest-app build:macos-voice); fi
-  validate_bundle "$SOURCE_APP"
   if [[ -e "$DEST_APP" || -L "$DEST_APP" ]]; then
     validate_bundle "$DEST_APP"
     had_previous=yes
-    installed_hash=$(codesign -dr - "$DEST_APP" 2>&1 | requirement_hash) || installed_hash=''
+    [[ "$allow_new_identity" == no ]] || fail '--allow-new-identity is only for a first install.'
+    installed_bundle_id=$(bundle_id "$DEST_APP")
+    installed_requirement=$(designated_requirement "$DEST_APP") || fail 'Cannot read the installed designated requirement. Upgrade stopped.'
+    installed_hash=$(leaf_hash "$DEST_APP") || fail 'The installed app has no readable leaf signing certificate. Upgrade stopped.'
+    [[ -n "$installed_hash" && "$installed_requirement" == 'designated => '* ]] || fail 'The installed signature is incomplete. Upgrade stopped.'
   fi
+  if [[ "$had_previous" == no && "$build" == no ]]; then validate_bundle "$SOURCE_APP"; fi
   [[ -f "$KEYCHAIN" ]] || fail 'Login keychain is unavailable.'
-  identities=$(find_identities) || fail 'Could not query the login keychain. Check that it is unlocked.'
-  if [[ -z "$identities" ]]; then
+  identities=$(find_identities "$installed_hash") || fail 'Could not query the login keychain. Check that it is unlocked.'
+  if [[ "$had_previous" == yes ]]; then
+    hash=$(choose_identity "$identities" "$installed_hash") || fail "The installed app's signing identity ($installed_hash) is missing from the login keychain. Upgrade stopped."
+  elif [[ -z "$identities" ]]; then
+    [[ "$allow_new_identity" == yes ]] || fail 'No signing identity found. Use --allow-new-identity to create one for a first install.'
     local certificates
     certificates=$(security find-certificate -a "$KEYCHAIN") || fail 'Could not inspect login keychain certificates.'
     if printf '%s\n' "$certificates" | grep -Fq -- "\"$CERT_NAME\""; then
@@ -149,15 +175,22 @@ main() {
     create_identity
     identities=$(find_identities) || fail 'Could not find the imported signing identity.'
     [[ "$identities" == "$created_hash" && -n "$created_hash" ]] || fail 'Imported signing identity did not match the new certificate.'
+    hash=$created_hash
+  else
+    hash=$(choose_identity "$identities" '') || fail 'Multiple Readest Voice signing identities in the login keychain.'
   fi
-  hash=$(choose_identity "$identities" "$installed_hash") || fail 'Multiple matching signing identities. Could not identify the certificate used by the installed app.'
+  if [[ "$build" == yes ]]; then (cd "$ROOT" && pnpm --filter @readest/readest-app build:macos-voice); fi
+  validate_bundle "$SOURCE_APP"
   stage=$(mktemp -d '/Applications/.readest-voice-install.XXXXXX')
   local staged="$stage/Readest Voice.app" backup=''
   ditto "$SOURCE_APP" "$staged"
   codesign --force --deep --sign "$hash" --keychain "$KEYCHAIN" --timestamp=none \
     --preserve-metadata=entitlements,flags,runtime "$staged"
-  verify_signature "$staged" "$hash" || fail 'Staged bundle failed certificate-bound signature validation.'
+  validate_bundle "$staged"
+  staged_requirement=$(verify_signature "$staged" "$hash") || fail 'Staged bundle failed certificate-bound signature validation.'
   if [[ "$had_previous" == yes ]]; then
+    [[ $(bundle_id "$staged") == "$installed_bundle_id" && "$staged_requirement" == "$installed_requirement" ]] ||
+      fail 'Staged bundle does not match the installed bundle ID and designated requirement. Upgrade stopped.'
     cat > "$stage/swap.swift" <<'SWIFT'
 import Darwin
 let paths = CommandLine.arguments
