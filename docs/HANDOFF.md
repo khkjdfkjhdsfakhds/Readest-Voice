@@ -39,10 +39,13 @@ Gemini 自动选路依次检查 Chromium 网页 App、Gemini 客户端和默认�
 
 ## 二、后续可选演进与 Android 独立版现状
 
-1. **Android 独立版（方案 A）已完成并实测交付**：
+1. **macOS 随手朗读后续规划（已记录，待用户安排再实施）**：
+   - **随手朗读实时跟随高亮**：在外部应用（如 Antigravity / Codex / 浏览器）朗读时，像电子书阅读器一样随当前正在读的句子实时移动高亮区域（可结合 AX 文本选区范围坐标与屏幕鼠标穿透遮罩实现；需关注滚动与跨段落边界同步）。
+   - **区分原版与 Voice 版应用图标 / 登录自启（可选体验优化）**：目前原版 `Readest.app` 与 `Readest Voice.app` 图标相同，容易误点旧版。
+2. **Android 独立版（方案 A）已完成并实测交付**：
    - 包名隔离为 `com.readest.voice.local`（应用名 `Readest Voice`），关闭官方自动更新与 Sentry 上报，可与原版 `com.bilingify.readest` 并存安装在安卓设备。
    - **TTS 架构（方案 A）**：手机端内置安卓系统语音（`System TTS`）、`Edge TTS` 与设备直连云端 `MiniMax 2.8 Turbo / HD`（HTTPS 直连 `minimaxDirect.ts`，禁止明文 HTTP 与 `307/308` 重定向，零盲目重试防重复计费；移动端不预置仅桌面可用的 `127.0.0.1` MLX 本地音色）。
    - **密钥体验**：未填密钥时音色列表直接显示引导卡片与一键「去配置 API Key」直达设置编辑页，并默认勾选「同时将 API Key 与接口地址同步到 MiniMax Turbo 和 HD」。
    - **构建与签名**：个人发布签名密钥存放在仓库外 `~/.local/share/readest-voice/`；构建命令 `pnpm --filter @readest/readest-app build:android-voice`，产出 `target/android-voice/Readest-Voice-arm64.apk`。已在 Android 36 模拟器实机完成启动、导入书籍、单栏窄边距排版、外侧边缘翻页、中央唤起底栏、TTS 零重排播放与 `VoiceControlDashboard` / MiniMax 编辑页跳转验证。
    - **后续可选扩展（方案 B）**：如后续希望手机在局域网或内网穿透环境下连接家里 Mac 的 `local-voxcpm2` / `local-qwen3`，可基于 `Custom TTS` 新增带鉴权的局域网 HTTPS 网关预置项（不改动当前纯直连方案 A）。
-2. **定期同步上游**：如需拉取 `readest/readest` 新特性，可通过 rebase / merge 引入，注意保留 `isVoiceAppLocal()` 隔离守卫与禁用更新器配置。
+3. **定期同步上游**：如需拉取 `readest/readest` 新特性，可通过 rebase / merge 引入，注意保留 `isVoiceAppLocal()` 隔离守卫与禁用更新器配置。
