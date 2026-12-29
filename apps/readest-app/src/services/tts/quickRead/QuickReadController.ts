@@ -326,7 +326,6 @@ export class QuickReadController {
       canReadClipboard: this.#canReadClipboard,
       clipboardCharEstimate: this.#clipboardCharEstimate,
       clipboardAgeSec: this.#clipboardAgeSec,
-      orbVisible: this.#settings.orbVisible,
       selectionBubbleMode: this.#settings.selectionBubbleMode,
       earconEnabled: this.#settings.earconEnabled,
       clauses: this.#clauses,

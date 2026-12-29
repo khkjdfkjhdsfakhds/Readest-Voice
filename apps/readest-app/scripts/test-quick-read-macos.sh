@@ -13,7 +13,7 @@ done
 # The test glob includes SelectionBubbleLayoutTest.swift; previews are opt-in through its environment.
 for test in "$sources"/Tests/*Test.swift; do
   name=$(basename "$test" .swift)
-  swiftc -swift-version 5 -parse-as-library -sdk "$sdk" \
+  swiftc -swift-version 5 -parse-as-library -module-cache-path "$test_dir/module-cache" -sdk "$sdk" \
     -target "$(uname -m)-apple-macosx${MACOSX_DEPLOYMENT_TARGET:-13.0}" \
     "$sources"/Sources/*.swift "$test" \
     -framework AppKit -framework ApplicationServices -framework CoreGraphics \

@@ -140,7 +140,6 @@ const QuickReadBridge: React.FC = () => {
     let cancelled = false;
     const unlisteners: Array<() => void> = [];
     let cachedLocalVoices: Array<{ voiceId: string; label?: string }> = [];
-    let syncTimer: ReturnType<typeof setTimeout> | null = null;
     let controller: QuickReadController;
     let unsubController: (() => void) | undefined;
     let unsubPrefs: (() => void) | undefined;
@@ -265,18 +264,13 @@ const QuickReadBridge: React.FC = () => {
 
     let panelSync = Promise.resolve();
     const pushPanelState = () => {
-      if (syncTimer) clearTimeout(syncTimer);
-      syncTimer = setTimeout(() => {
-        panelSync = panelSync
-          .then(async () => {
-            if (cancelled) return;
-            const { invoke } = await import('@tauri-apps/api/core');
-            await invoke('quick_read_sync_state', {
-              stateJson: JSON.stringify(controller.getPanelState()),
-            });
-          })
-          .catch(() => {});
-      }, 16);
+      // Preserve short-lived confirmations and errors in the order the controller emits them.
+      const stateJson = JSON.stringify(controller.getPanelState());
+      panelSync = panelSync
+        .then(async () => {
+          if (!cancelled) await invoke('quick_read_sync_state', { stateJson });
+        })
+        .catch(() => {});
     };
 
     unsubController = controller.subscribe((snap) => {
@@ -462,7 +456,6 @@ const QuickReadBridge: React.FC = () => {
 
     return () => {
       cancelled = true;
-      if (syncTimer) clearTimeout(syncTimer);
       unsubSettings();
       unsubController?.();
       unsubPrefs?.();

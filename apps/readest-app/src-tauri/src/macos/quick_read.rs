@@ -36,8 +36,6 @@ mod ffi {
 
     extern "C" {
         pub fn qr_mac_init();
-        pub fn qr_mac_reveal_orb();
-        pub fn qr_mac_ensure_orb_visible();
         pub fn qr_mac_trigger_selection(
             request: *const c_char,
             mode: *const c_char,
@@ -121,6 +119,7 @@ pub struct QuickReadTriggerPayload {
 #[serde(rename_all = "snake_case")]
 enum SourceOrigin {
     AxSelection,
+    AxMainContent,
     Clipboard,
     MacosService,
     DerivedTranslation,
@@ -142,12 +141,15 @@ impl SourcePrivacy {
     fn restrict(&mut self) {
         use SourceOrigin::*;
         let chain = self.origin_chain.as_deref().unwrap_or_default();
-        let trusted_chain = chain.first() == Some(&AxSelection)
-            && chain
-                .iter()
-                .all(|origin| matches!(origin, AxSelection | DerivedTranslation | QuickResult));
+        let trusted_chain = matches!(chain.first(), Some(&AxSelection | &AxMainContent))
+            && chain.iter().all(|origin| {
+                matches!(
+                    origin,
+                    AxSelection | AxMainContent | DerivedTranslation | QuickResult
+                )
+            });
         self.allow_disk_cache &= match self.source_origin {
-            AxSelection => chain.is_empty() || trusted_chain,
+            AxSelection | AxMainContent => chain.is_empty() || trusted_chain,
             DerivedTranslation | QuickResult => trusted_chain,
             _ => false,
         };
@@ -201,7 +203,8 @@ impl RequestState {
             payload.source_privacy.source_origin = SourceOrigin::Clipboard;
         }
         payload.source_privacy.restrict();
-        payload.source_privacy.allow_disk_cache &= payload.error_code.is_none();
+        payload.source_privacy.allow_disk_cache &=
+            payload.source_kind != "none" && payload.error_code.is_none();
         payload
     }
 }
@@ -211,6 +214,8 @@ struct BridgeInner {
     initialized: bool,
     frontend_ready: bool,
     next_seq: u64,
+    #[cfg(readest_voice_local)]
+    panel_revision: u64,
     request: Option<RequestState>,
     pending_payload: Option<QuickReadTriggerPayload>,
     pending_navigation: bool,
@@ -568,28 +573,6 @@ pub fn init_if_voice_local(app: &AppHandle, voice_app_local: bool) {
 
 pub fn is_voice_bundle(app: &AppHandle) -> bool {
     cfg!(readest_voice_local) && app.config().identifier == "com.readest.voice.local"
-}
-
-pub fn ensure_orb_visible(app: &AppHandle) {
-    if !is_voice_bundle(app) {
-        return;
-    }
-    #[cfg(readest_voice_local)]
-    unsafe {
-        ffi::qr_mac_ensure_orb_visible()
-    };
-}
-
-#[tauri::command]
-pub fn quick_read_reveal_orb(app: AppHandle) -> Result<(), String> {
-    if !is_voice_bundle(&app) {
-        return Err("随手朗读仅适用于 Readest Voice".into());
-    }
-    #[cfg(readest_voice_local)]
-    unsafe {
-        ffi::qr_mac_reveal_orb()
-    };
-    Ok(())
 }
 
 pub fn shutdown() {
@@ -1119,21 +1102,27 @@ async fn dispatch_edge(
 pub fn quick_read_sync_state(app: AppHandle, state_json: String) -> Result<(), String> {
     #[cfg(readest_voice_local)]
     {
-        let snapshot: serde_json::Value =
+        let mut snapshot: serde_json::Value =
             serde_json::from_str(&state_json).map_err(|_| "invalid_panel_state")?;
         let bridge = app.state::<QuickReadBridgeState>();
-        let current = bridge.current(None);
+        let mut inner = bridge.inner.lock().unwrap_or_else(|e| e.into_inner());
         let id = snapshot.get("requestId").and_then(|value| value.as_str());
         let seq = snapshot
             .get("stateSeq")
             .and_then(|value| value.as_u64())
             .unwrap_or_default();
-        if let Some(current) = current {
-            if id != Some(current.request_id.as_str()) || seq < current.state_seq {
+        if let Some(current) = &inner.request {
+            if id != Some(current.request_id.as_str()) || seq != current.state_seq {
                 return Ok(());
             }
         }
-        let c = std::ffi::CString::new(state_json).map_err(|_| "invalid_panel_state")?;
+        let snapshot = snapshot.as_object_mut().ok_or("invalid_panel_state")?;
+        inner.panel_revision += 1;
+        snapshot.insert("stateRevision".into(), inner.panel_revision.into());
+        let c = std::ffi::CString::new(
+            serde_json::to_string(snapshot).map_err(|_| "invalid_panel_state")?,
+        )
+        .map_err(|_| "invalid_panel_state")?;
         unsafe { ffi::qr_mac_update_state(c.as_ptr()) };
     }
     #[cfg(not(readest_voice_local))]

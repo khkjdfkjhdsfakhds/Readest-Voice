@@ -37,6 +37,12 @@ vi.mock('@/hooks/useResponsiveSize', () => ({
   useResponsiveSize: (size: number) => size,
 }));
 
+vi.mock('@/utils/voiceApp', () => ({ isVoiceAppLocal: () => true }));
+vi.mock('@/utils/misc', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/utils/misc')>()),
+  getOSPlatform: () => 'macos',
+}));
+
 vi.mock('@/hooks/useShortcuts', () => ({ default: () => {} }));
 
 vi.mock('@/services/environment', () => ({
@@ -97,6 +103,11 @@ describe('LibraryHeader window drag (#6917)', () => {
     const { getByRole } = renderHeader(false, toggle);
     fireEvent.click(getByRole('button', { name: 'Select Books' }));
     expect(toggle).toHaveBeenCalledOnce();
+  });
+
+  it('has no idle orb control in the macOS Voice library header', () => {
+    const { queryByRole } = renderHeader(false);
+    expect(queryByRole('button', { name: /悬浮球/ })).toBeNull();
   });
 
   it('drags the window from the header outside select mode', async () => {

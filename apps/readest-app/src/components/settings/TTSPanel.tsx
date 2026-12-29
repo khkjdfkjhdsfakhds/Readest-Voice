@@ -413,13 +413,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
 
       {showMacQuickRead && (
         <BoxedList title='随手朗读（macOS）' data-setting-id='settings.tts.quickRead'>
-          <SettingsSwitchRow
-            label='显示桌面悬浮球'
-            description='在其他软件（如 Antigravity / Codex）旁显示不抢焦点的迷你悬浮球'
-            checked={quickReadSettings.orbVisible}
-            onChange={() => updateQuickRead({ orbVisible: !quickReadSettings.orbVisible })}
-          />
-          <SettingsRow label='划词操作浮标'>
+          <SettingsRow label='划词工具条'>
             <SettingsSelect
               value={quickReadSettings.selectionBubbleMode}
               onChange={(event) =>
@@ -427,7 +421,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
                   selectionBubbleMode: event.target.value as SelectionBubbleMode,
                 })
               }
-              ariaLabel='划词操作浮标'
+              ariaLabel='划词工具条'
               options={[
                 { value: 'all_apps', label: '所有支持的应用' },
                 { value: 'off', label: '关闭' },
@@ -436,7 +430,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
             />
           </SettingsRow>
           <SettingsRow
-            label='浮标显示按钮'
+            label='工具条按钮'
             className='flex-col items-start! gap-0 py-2 [&>div:last-child]:max-w-full'
           >
             <div className='w-full'>
@@ -486,7 +480,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
                 )}
               </div>
               <p className='text-base-content/60 mt-1.5 text-xs'>
-                点击切换划词浮标上显示的按钮（至少保留 1 项）；右侧「…」始终保留。
+                点击切换划词工具条上显示的按钮（至少保留 1 项）；右侧「…」始终保留。
               </p>
             </div>
           </SettingsRow>

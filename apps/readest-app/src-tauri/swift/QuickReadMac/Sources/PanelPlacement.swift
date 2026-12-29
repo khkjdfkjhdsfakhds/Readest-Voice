@@ -1,76 +1,94 @@
 import AppKit
 
-struct PanelAnchor {
-    static let orbSize = CGSize(width: 44, height: 44)
-    let orb: CGRect
-    let left: Bool
+struct PanelPresentationPolicy {
+    private var settingsLoaded = false
+    private var requestedVisible = false
+    private var resumeTarget: String?
+    private var requestId: String?
+    private var stateSeq: UInt64 = 0
+    private var stateRevision: UInt64 = 0
+    private var cancelled = false
+    private var showedConfirmation = false
+    private var showedError = false
 
-    init(orb: CGRect, visible: CGRect) {
-        self.orb = Self.clamp(orb, to: visible)
-        left = self.orb.midX < visible.midX
+    var canRestore: Bool { settingsLoaded && resumeTarget != nil }
+    var isVisible: Bool { canRestore && requestedVisible }
+
+    mutating func loadSettings() { settingsLoaded = true }
+    mutating func hide() { requestedVisible = false }
+    mutating func restore() { if canRestore { requestedVisible = true } }
+
+    mutating func invalidate(requestId: String, stateSeq: UInt64) {
+        guard stateSeq >= self.stateSeq else { return }
+        begin(requestId, stateSeq: stateSeq)
+        clear()
     }
 
-    static func snapped(at point: CGPoint, bottom: CGFloat, visible: CGRect) -> Self {
-        let x = point.x < visible.midX ? visible.minX + 12 : visible.maxX - orbSize.width - 12
-        return Self(orb: CGRect(origin: CGPoint(x: x, y: bottom), size: orbSize), visible: visible)
-    }
-
-    func frame(size: CGSize, visible: CGRect) -> CGRect {
-        Self.clamp(CGRect(x: left ? orb.minX : orb.maxX - size.width, y: orb.minY,
-                          width: size.width, height: size.height), to: visible)
-    }
-
-    static func clamp(_ rect: CGRect, to visible: CGRect) -> CGRect {
-        CGRect(x: min(max(visible.minX + 10, rect.minX), max(visible.minX + 10, visible.maxX - rect.width - 10)),
-               y: min(max(visible.minY + 10, rect.minY), max(visible.minY + 10, visible.maxY - rect.height - 10)),
-               width: rect.width, height: rect.height)
-    }
-}
-
-struct CapsuleDismissal {
-    static let delay: TimeInterval = 5
-    var mode: PanelDisplayMode
-    var idle: Bool
-    var visible: Bool
-    var hovering: Bool
-    var dragging: Bool
-    var menuOpen: Bool
-
-    var acceptsOutsideClick: Bool { visible && idle && mode == .capsule && !dragging && !menuOpen }
-    var startsTimer: Bool { acceptsOutsideClick && !hovering }
-
-    func shouldCollapse(onOwnedPanel: Bool) -> Bool { acceptsOutsideClick && !onOwnedPanel }
-
-    enum EscapeTarget { case menu, result, toolbar, capsule, none }
-
-    static func escape(menu: Bool, result: Bool, toolbar: Bool, capsule: Bool) -> EscapeTarget {
-        if menu { return .menu }
-        if result { return .result }
-        if toolbar { return .toolbar }
-        return capsule ? .capsule : .none
-    }
-}
-
-final class CapsuleIdleTimer {
-    private var timer: Timer?
-    private let interval: TimeInterval
-
-    init(interval: TimeInterval = CapsuleDismissal.delay) { self.interval = interval }
-
-    func update(enabled: Bool, onExpiry: @escaping () -> Void) {
-        guard enabled else { stop(); return }
-        guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            self.timer = nil
-            onExpiry()
+    @discardableResult
+    mutating func apply(_ state: QuickReadPanelState) -> Bool {
+        guard state.stateSeq >= stateSeq, state.stateRevision > stateRevision,
+              state.stateSeq > stateSeq || state.requestId == requestId,
+              !cancelled || state.requestId != requestId || state.lifecycle == "cancelled" else { return false }
+        let isNew = state.requestId != requestId
+        if isNew { begin(state.requestId, stateSeq: state.stateSeq) }
+        stateSeq = state.stateSeq
+        stateRevision = state.stateRevision
+        guard let id = state.requestId, state.lifecycle != "cancelled", state.status != "idle" else {
+            clear()
+            return true
         }
+        resumeTarget = id
+        if isNew && state.status != "finished_reply" { requestedVisible = true }
+        if state.status == "awaiting_cloud_confirm" && !showedConfirmation {
+            showedConfirmation = true
+            requestedVisible = true
+        }
+        if state.status == "error" && !showedError && (state.canRetry || state.canSkip || state.canReadClipboard ||
+            state.errorCode == "ax_permission_denied" || state.errorMessage?.isEmpty == false) {
+            showedError = true
+            requestedVisible = true
+        }
+        return true
     }
 
-    func stop() {
-        timer?.invalidate()
-        timer = nil
+    private mutating func begin(_ id: String?, stateSeq: UInt64) {
+        requestId = id
+        self.stateSeq = stateSeq
+        cancelled = false
+        requestedVisible = false
+        showedConfirmation = false
+        showedError = false
     }
 
-    deinit { stop() }
+    private mutating func clear() {
+        resumeTarget = nil
+        requestedVisible = false
+        cancelled = requestId != nil
+    }
+}
+
+struct MiniWindowPlacement {
+    static func frame(size: CGSize, savedOrigin: CGPoint?, legacy: Bool,
+                      screens: [CGRect], primary: CGRect) -> CGRect {
+        let origin = savedOrigin.flatMap { $0.x.isFinite && $0.y.isFinite ? $0 : nil }
+        let screen = origin.flatMap { p in screens.first { $0.insetBy(dx: -1, dy: -1).contains(p) } } ?? primary
+        let safe = screen.insetBy(dx: 10, dy: 10)
+        let preferred = origin ?? CGPoint(x: safe.maxX - size.width - 6, y: safe.midY - size.height / 2)
+        let x = legacy && preferred.x > screen.midX ? preferred.x + 44 - size.width : preferred.x
+        return clampPanelFrame(CGRect(origin: CGPoint(x: x, y: preferred.y), size: size), to: screen)
+    }
+}
+
+enum QuickReadPanelCopy {
+    static let miniWindow = "朗读迷你窗"
+    static let showMiniWindow = "显示" + miniWindow
+    static let hideMiniWindow = "隐藏到菜单栏"
+    static let selectionToolbar = "划词工具条"
+}
+
+func clampPanelFrame(_ frame: CGRect, to visible: CGRect) -> CGRect {
+    let safe = visible.insetBy(dx: 10, dy: 10)
+    return CGRect(x: min(max(frame.minX, safe.minX), max(safe.minX, safe.maxX - frame.width)),
+                  y: min(max(frame.minY, safe.minY), max(safe.minY, safe.maxY - frame.height)),
+                  width: frame.width, height: frame.height)
 }

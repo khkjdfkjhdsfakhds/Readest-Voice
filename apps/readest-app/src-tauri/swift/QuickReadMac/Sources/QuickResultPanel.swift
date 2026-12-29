@@ -188,15 +188,13 @@ final class QuickResultPanel: NSObject {
         let maximum = min(420, visible.height - 20)
         let height = min(maximum, max(124 + extra, ceil(textHeight) + 86 + extra))
         let size = CGSize(width: width, height: height)
-        let primaryTop = NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY
-        let converted = selectionBounds.map { CGRect(x: $0.minX, y: primaryTop - $0.maxY, width: $0.width, height: $0.height) }
-        let nearby = converted.flatMap { $0.insetBy(dx: -30, dy: -30).contains(cursor) ? $0 : nil }
+        let nearby = selectionBounds.flatMap { $0.insetBy(dx: -30, dy: -30).contains(cursor) ? $0 : nil }
         let x = (nearby.map { min(max($0.minX, cursor.x - 28), $0.maxX) } ?? cursor.x) + 10
         let below = (nearby?.minY ?? cursor.y) - height - 12
         let above = (nearby?.maxY ?? cursor.y) + 12
         let y = below >= visible.minY + 10 ? below : above
         let origin = pinned && panel.isVisible ? CGPoint(x: panel.frame.minX, y: panel.frame.maxY - height) : CGPoint(x: x, y: y)
-        panel.setFrame(PanelAnchor.clamp(CGRect(origin: origin, size: size), to: visible), display: true)
+        panel.setFrame(clampPanelFrame(CGRect(origin: origin, size: size), to: visible), display: true)
         header.frame = CGRect(x: 12, y: height - 38, width: width - 24, height: 28)
         footer.frame = CGRect(x: 12, y: 8, width: width - 24, height: 25)
         scroll.frame = CGRect(x: 12, y: 35 + extra, width: width - 24, height: height - 77 - extra)

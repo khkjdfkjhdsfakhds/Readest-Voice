@@ -19,6 +19,7 @@ export type QuickReadMode = 'selection' | 'from_here' | 'clipboard' | 'next_repl
 export type QuickReadSourceKind = 'selection' | 'main_content' | 'clipboard' | 'none';
 export type QuickReadSourceOrigin =
   | 'ax_selection'
+  | 'ax_main_content'
   | 'clipboard'
   | 'macos_service'
   | 'derived_translation'
@@ -158,7 +159,6 @@ export interface QuickReadUsage {
 
 export interface QuickReadSettings {
   cloudPrefetchMode: CloudPrefetchMode;
-  orbVisible: boolean;
   selectionBubbleMode: SelectionBubbleMode;
   selectionBubbleActions: SelectionBubbleActionKey[];
   skipCodeBlocks: boolean;
@@ -172,7 +172,6 @@ export interface QuickReadSettings {
 }
 
 export const DEFAULT_QUICK_READ_SETTINGS: QuickReadSettings = {
-  orbVisible: true,
   selectionBubbleMode: 'all_apps',
   selectionBubbleActions: [...DEFAULT_SELECTION_BUBBLE_ACTIONS],
   disabledBubbleBundleIds: [],
@@ -225,7 +224,6 @@ export interface QuickReadPanelState extends QuickReadUsage {
   canReadClipboard: boolean;
   clipboardCharEstimate: number;
   clipboardAgeSec: number | null;
-  orbVisible: boolean;
   selectionBubbleMode: SelectionBubbleMode;
   earconEnabled: boolean;
 }

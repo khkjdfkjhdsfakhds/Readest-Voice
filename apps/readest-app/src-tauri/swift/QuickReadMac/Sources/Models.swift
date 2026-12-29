@@ -60,6 +60,7 @@ public struct QuickReadCandidate: Codable, Equatable {
 
 public enum QuickReadSourceOrigin: String, Codable {
     case axSelection = "ax_selection"
+    case axMainContent = "ax_main_content"
     case clipboard
     case macosService = "macos_service"
     case derivedTranslation = "derived_translation"
@@ -76,7 +77,7 @@ public struct QuickReadSourcePrivacy: Codable {
         sourceOrigin = origin
         originChain = parent.map { ($0.originChain ?? []) + [$0.sourceOrigin] }
         switch origin {
-        case .axSelection: allowDiskCache = parent?.allowDiskCache ?? true
+        case .axSelection, .axMainContent: allowDiskCache = parent?.allowDiskCache ?? true
         case .derivedTranslation, .quickResult: allowDiskCache = parent?.allowDiskCache ?? false
         default: allowDiskCache = false
         }
@@ -133,7 +134,7 @@ public struct QuickReadTriggerPayload: Codable {
         let source = sourceKind == .clipboard || mode == .clipboard ? QuickReadSourcePrivacy(.clipboard) : privacy
         self.sourceOrigin = source.sourceOrigin
         self.originChain = source.originChain
-        self.allowDiskCache = errorCode == nil && source.allowDiskCache
+        self.allowDiskCache = sourceKind != .none && errorCode == nil && source.allowDiskCache
         self.sourceBundleId = sourceBundleId
         self.sourceAppName = sourceAppName
         self.extractorName = extractorName
@@ -190,6 +191,7 @@ public struct QuickReadModelUsage: Codable {
 }
 
 public struct QuickReadPanelState: Codable {
+    public var stateRevision: UInt64
     public var requestId: String?
     public var stateSeq: UInt64
     public var lifecycle: String
@@ -220,11 +222,11 @@ public struct QuickReadPanelState: Codable {
     public var canReadClipboard: Bool
     public var clipboardCharEstimate: Int
     public var clipboardAgeSec: Double?
-    public var orbVisible: Bool
     public var selectionBubbleMode: String // "off" | "ai_apps_only" | "all_apps"
     public var earconEnabled: Bool
 
     public static let initial = QuickReadPanelState(
+        stateRevision: 0,
         requestId: nil,
         stateSeq: 0,
         lifecycle: "cancelled",
@@ -255,10 +257,29 @@ public struct QuickReadPanelState: Codable {
         canReadClipboard: false,
         clipboardCharEstimate: 0,
         clipboardAgeSec: nil,
-        orbVisible: true,
         selectionBubbleMode: "all_apps",
         earconEnabled: true
     )
+}
+
+struct SelectionFingerprint {
+    let anchor: AXUIElement
+    let selectedRange: CFRange?
+    let markers: AnyObject?
+    let contentRevision: Int
+
+    func hasRangeDelta(from previous: Self) -> Bool {
+        guard CFEqual(anchor, previous.anchor) else { return false }
+        if let selectedRange, let before = previous.selectedRange {
+            return selectedRange.location != before.location || selectedRange.length != before.length
+        }
+        if let markers, let before = previous.markers { return !CFEqual(markers, before) }
+        return false
+    }
+
+    func differs(from previous: Self) -> Bool {
+        !CFEqual(anchor, previous.anchor) || hasRangeDelta(from: previous) || contentRevision != previous.contentRevision
+    }
 }
 
 struct SelectionActionSnapshot {
@@ -268,18 +289,18 @@ struct SelectionActionSnapshot {
     let appName: String
     let text: String
     let window: AXUIElement
-    let anchor: AXUIElement
-    let bounds: CGRect?
-    let selectedRange: CFRange?
+    let fingerprint: SelectionFingerprint
+    let geometry: SelectionToolbarGeometry
+    let windowFrame: CGRect?
     let cursor: CGPoint
     let capturedAt = Date()
-    let rightClick: Bool
-    let sourcePrivacy = QuickReadSourcePrivacy(.axSelection)
+    let gesture: SelectionGesture
+    let menu: SelectionMenuState
+    let sourcePrivacy: QuickReadSourcePrivacy
 
-    func matchesRightClick(at point: CGPoint, window: AXUIElement) -> Bool {
-        rightClick == false && Date().timeIntervalSince(capturedAt) < 6 &&
-            CFEqual(self.window, window) && bounds?.insetBy(dx: -4, dy: -4).contains(point) == true
-    }
+    var anchor: AXUIElement { fingerprint.anchor }
+    var selectedRange: CFRange? { fingerprint.selectedRange }
+    var bounds: CGRect? { geometry.selection ?? geometry.lines.first }
 }
 
 enum SelectionAction: Int, CaseIterable {
@@ -347,7 +368,6 @@ struct QuickReadSettings: Codable {
         return actions.isEmpty ? defaultSelectionBubbleActions : actions
     }
 
-    var orbVisible: Bool = true
     var selectionBubbleMode: String = "all_apps"
     var selectionBubbleActions: [String] = QuickReadSettings.defaultSelectionBubbleActions
     var skipCodeBlocks: Bool = true
@@ -365,7 +385,6 @@ struct QuickReadSettings: Codable {
 
     init(from decoder: Decoder) throws {
         let data = try decoder.container(keyedBy: CodingKeys.self)
-        orbVisible = try data.decodeIfPresent(Bool.self, forKey: .orbVisible) ?? orbVisible
         selectionBubbleMode = try data.decodeIfPresent(String.self, forKey: .selectionBubbleMode) ?? selectionBubbleMode
         selectionBubbleActions = Self.normalizeSelectionBubbleActions(
             try? data.decodeIfPresent([String].self, forKey: .selectionBubbleActions)

@@ -8,7 +8,6 @@ import { DEFAULT_SELECTION_BUBBLE_ACTIONS } from '@/services/tts/quickRead/types
 describe('Quick Read settings', () => {
   it('enables supported apps by default and preserves historical opt-outs', () => {
     expect(normalizeQuickReadSettings(null)).toMatchObject({
-      orbVisible: true,
       selectionBubbleMode: 'all_apps',
       selectionBubbleActions: [
         'explain',
@@ -75,7 +74,15 @@ describe('Quick Read settings', () => {
   });
 
   it('accepts only supported native patches', () => {
-    expect(parseNativeSettingChange('orbVisible', 'false')).toEqual({ orbVisible: false });
+    expect(parseNativeSettingChange('orbVisible', 'false')).toBeNull();
+    for (const orbVisible of [true, false, undefined, null, { malformed: true }]) {
+      expect(normalizeQuickReadSettings({ orbVisible, earconEnabled: false })).not.toHaveProperty(
+        'orbVisible',
+      );
+      expect(normalizeQuickReadSettings({ orbVisible, earconEnabled: false }).earconEnabled).toBe(
+        false,
+      );
+    }
     expect(parseNativeSettingChange('orbVisible', '0')).toBeNull();
     expect(parseNativeSettingChange('disabledBubbleBundleIds', '[]')).toEqual({
       disabledBubbleBundleIds: [],

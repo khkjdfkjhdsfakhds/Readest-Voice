@@ -14,10 +14,16 @@ struct QuickReadSettingsTest {
             let fallback = try decoder.decode(QuickReadSettings.self, from: JSONEncoder().encode(["selectionBubbleActions": stored]))
             precondition(fallback.selectionBubbleActions == defaultActions)
         }
-        precondition(settings.orbVisible && settings.geminiAutoSubmit)
+        precondition(settings.geminiAutoSubmit)
         precondition(settings.geminiTarget == "auto")
         let older = try decoder.decode(QuickReadSettings.self, from: Data(#"{"selectionBubbleMode":"manual","orbVisible":false}"#.utf8))
-        precondition(older.selectionBubbleMode == "off" && !older.orbVisible)
+        precondition(older.selectionBubbleMode == "off")
+        for raw in ["{}", #"{"orbVisible":true}"#, #"{"orbVisible":false}"#, #"{"orbVisible":null}"#, #"{"orbVisible":{"malformed":true}}"#] {
+            let migrated = try decoder.decode(QuickReadSettings.self, from: Data(raw.utf8))
+            let reencoded = try JSONEncoder().encode(migrated)
+            precondition(!String(decoding: reencoded, as: UTF8.self).contains("orbVisible"))
+        }
+        precondition(!PanelPresentationPolicy().isVisible)
         precondition(settings.cloudPrefetchMode == .smartTail)
         let modes: [(String, CloudPrefetchMode)] = [("smart_tail", .smartTail), ("zero_prefetch", .zeroPrefetch), ("eager", .eager), ("invalid", .smartTail)]
         for (stored, mode) in modes {
@@ -71,6 +77,12 @@ struct QuickReadSettingsTest {
                                                sourceBundleId: "test", sourceAppName: "Test", extractorName: "test",
                                                privacy: ax, text: "🌙é")
         precondition(selected.charCount == 4 && selected.allowDiskCache && selected.sourceOrigin == .axSelection)
+        let forward = QuickReadSourcePrivacy(.axMainContent, parent: QuickReadSourcePrivacy(.axSelection))
+        precondition(forward.sourceOrigin == .axMainContent && forward.originChain == [.axSelection] && forward.allowDiskCache)
+        let serviceForward = QuickReadSourcePrivacy(.axMainContent, parent: QuickReadSourcePrivacy(.macosService))
+        precondition(serviceForward.originChain == [.macosService] && !serviceForward.allowDiskCache)
+        let forwardResult = QuickReadSourcePrivacy(.quickResult, parent: QuickReadSourcePrivacy(.derivedTranslation, parent: serviceForward))
+        precondition(forwardResult.originChain == [.macosService, .axMainContent, .derivedTranslation] && !forwardResult.allowDiskCache)
         let clipboard = QuickReadTriggerPayload(requestId: "qr-test", mode: .clipboard, sourceKind: .clipboard,
                                                 sourceBundleId: "test", sourceAppName: "Test", extractorName: "test", privacy: ax)
         precondition(!clipboard.allowDiskCache && clipboard.sourceOrigin == .clipboard)

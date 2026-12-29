@@ -718,6 +718,7 @@ public struct SourceSnapshot {
     public let pasteboardChangeCount: Int
     public let capturedAt: Date
     var capturedSelectionRange: CFRange? = nil
+    var sourcePrivacy = QuickReadSourcePrivacy(.unknown)
 }
 
 public final class AXExtractor {
@@ -744,58 +745,302 @@ public final class AXExtractor {
         }
     }
 
-    func captureFastSelection(pid: pid_t, bundleId: String, name: String, cursor: CGPoint,
-                              rightClick: Bool, previous: SelectionActionSnapshot? = nil,
-                              completion: @escaping (SelectionActionSnapshot?) -> Void) {
-        let deadline = Date().addingTimeInterval(0.31)
-        selectionQueue.async {
-            let result = self.fastSelection(pid: pid, bundleId: bundleId, name: name, cursor: cursor,
-                                            rightClick: rightClick, previous: previous, deadline: deadline)
-            DispatchQueue.main.async { completion(result) }
-        }
+    struct ToolbarSource {
+        let pid: pid_t
+        let bundleId: String
+        let name: String
     }
 
-    private func fastSelection(pid: pid_t, bundleId: String, name: String, cursor: CGPoint,
-                               rightClick: Bool, previous: SelectionActionSnapshot?, deadline: Date) -> SelectionActionSnapshot? {
-        guard Date() < deadline else { return nil }
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.045)
-        guard let window = axElement(app, kAXFocusedWindowAttribute) else { return nil }
-        let focused = axElement(app, kAXFocusedUIElementAttribute)
-        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
-        if rightClick, let previous,
-           previous.pid == pid, previous.matchesRightClick(at: CGPoint(x: cursor.x, y: primaryHeight - cursor.y), window: window) {
-            let role = focused.flatMap { axString($0, kAXRoleAttribute) }
-            if role == nil || role == "AXMenu" || role == "AXMenuItem" {
-                return SelectionActionSnapshot(pid: pid, bundleId: bundleId, appName: name, text: previous.text,
-                                               window: window, anchor: previous.anchor, bounds: previous.bounds,
-                                               selectedRange: previous.selectedRange, cursor: cursor, rightClick: true)
+    struct ToolbarPointer {
+        let quartz: CGPoint
+        let coordinates: SelectionDisplayCoordinates
+        var logical: CGPoint { coordinates.point(quartz) }
+    }
+
+    struct ToolbarPress {
+        let window: AXUIElement
+        let hit: AXUIElement
+        let focused: AXUIElement?
+        let initial: [SelectionFingerprint]
+        let rightSelection: SelectionActionSnapshot?
+    }
+
+    struct ToolbarVerification {
+        let snapshot: SelectionActionSnapshot?
+        let menu: SelectionMenuState
+    }
+
+    func captureToolbarPress(source: ToolbarSource, pointer: ToolbarPointer, right: Bool,
+                             completion: @escaping (ToolbarPress?) -> Void) -> DispatchWorkItem {
+        let deadline = Date().addingTimeInterval(0.24)
+        return enqueueToolbarCapture({
+            guard Date() < deadline else { return nil }
+            let app = self.toolbarApp(source)
+            guard let hit = self.toolbarHit(pointer, pid: source.pid),
+                  let window = self.toolbarWindow(of: hit) ?? self.axElement(app, kAXFocusedWindowAttribute) else { return nil }
+            let focus = self.axElement(app, kAXFocusedUIElementAttribute)
+            let hitPath = self.toolbarPath(hit, deadline: deadline)
+            let focusPath = focus.map { self.toolbarPath($0, deadline: deadline) } ?? []
+            guard Date() < deadline, !(hitPath + focusPath).contains(where: { $0.role.secure }) else { return nil }
+            let initial = self.toolbarCandidates(hit: hitPath, focused: focusPath, window: window, deadline: deadline,
+                                                 searchWeb: false).prefix(8).compactMap { element in
+                Date() < deadline ? self.selectionFingerprint(element, text: "") : nil
+            }
+            let selection = right ? self.readToolbarSelection(source: source, window: window, hit: hitPath, focus: focusPath,
+                                                              pointer: pointer, gesture: .rightClick, menu: .closed,
+                                                              deadline: deadline) : nil
+            return ToolbarPress(window: window, hit: hit, focused: focus, initial: initial, rightSelection: selection)
+        }, completion: completion)
+    }
+
+    func captureToolbarWindow(source: ToolbarSource, completion: @escaping (AXUIElement?) -> Void) -> DispatchWorkItem {
+        enqueueToolbarCapture({ self.axElement(self.toolbarApp(source), kAXFocusedWindowAttribute) }, completion: completion)
+    }
+
+    func toolbarMenuFrame(_ element: AXUIElement, coordinates: SelectionDisplayCoordinates) -> CGRect? {
+        AXUIElementSetMessagingTimeout(element, 0.035)
+        guard axString(element, kAXRoleAttribute) == "AXMenu" else { return nil }
+        return axFrame(element).map(coordinates.rect)
+    }
+
+    func captureToolbarSelection(source: ToolbarSource, press: ToolbarPress?, keyboardWindow: AXUIElement?,
+                                 pointer: ToolbarPointer, gesture: SelectionGesture, menuHint: SelectionMenuState?,
+                                 completion: @escaping (ToolbarVerification) -> Void) -> DispatchWorkItem {
+        let deadline = Date().addingTimeInterval(0.35)
+        return enqueueToolbarCapture({
+            self.verifyToolbarSelection(source: source, press: press, keyboardWindow: keyboardWindow,
+                                        pointer: pointer, gesture: gesture, menuHint: menuHint, deadline: deadline)
+        }, completion: completion)
+    }
+
+    private func enqueueToolbarCapture<Result>(_ read: @escaping () -> Result,
+                                                completion: @escaping (Result) -> Void) -> DispatchWorkItem {
+        let work = DispatchWorkItem {
+            let result = read()
+            DispatchQueue.main.async { completion(result) }
+        }
+        selectionQueue.async(execute: work)
+        return work
+    }
+
+    private func verifyToolbarSelection(source: ToolbarSource, press: ToolbarPress?, keyboardWindow: AXUIElement?,
+                                        pointer: ToolbarPointer, gesture: SelectionGesture,
+                                        menuHint: SelectionMenuState?, deadline: Date) -> ToolbarVerification {
+        let none = ToolbarVerification(snapshot: nil, menu: .closed)
+        guard Date() < deadline else { return none }
+        let app = toolbarApp(source)
+        let focus = axElement(app, kAXFocusedUIElementAttribute)
+        let hit = gesture.isMouse ? toolbarHit(pointer, pid: source.pid) : nil
+        let focusPath = focus.map { toolbarPath($0, deadline: deadline) } ?? []
+        let hitPath = hit.map { toolbarPath($0, deadline: deadline) } ?? []
+        let menuElement = (focusPath + hitPath).first { $0.role.role == "AXMenu" }?.element
+        let menu: SelectionMenuState
+        if let menuElement { menu = .open(axFrame(menuElement).map(pointer.coordinates.rect)) }
+        else if let menuHint { menu = menuHint }
+        else if focus == nil || (focusPath + hitPath).contains(where: { $0.role.role == "AXMenuItem" }) || gesture == .rightClick {
+            menu = .unknown
+        } else { menu = .closed }
+        guard Date() < deadline else { return none }
+        let currentWindow = axElement(app, kAXFocusedWindowAttribute)
+        guard let window = currentWindow ?? (gesture == .rightClick && menu != .closed ? press?.window : nil),
+              press.map({ CFEqual($0.window, window) }) ?? true,
+              keyboardWindow.map({ CFEqual($0, window) }) ?? true else { return none }
+        if gesture.isMouse {
+            guard let press else { return none }
+            if let endWindow = hit.flatMap(toolbarWindow), !CFEqual(endWindow, window), menu == .closed { return none }
+            if (hit == nil || hit.flatMap(toolbarWindow) == nil) && menu == .closed {
+                guard hit != nil, axFrame(window)?.contains(pointer.quartz) == true else { return none }
+            }
+            if gesture == .rightClick, let initialFocus = press.focused, let focus,
+               !CFEqual(initialFocus, focus), !focusPath.contains(where: { ["AXMenu", "AXMenuItem"].contains($0.role.role) }) {
+                return none
+            }
+            if gesture == .rightClick, let prior = press.rightSelection, menu != .closed {
+                let snapshot = SelectionActionSnapshot(pid: prior.pid, bundleId: prior.bundleId, appName: prior.appName,
+                    text: prior.text, window: prior.window, fingerprint: prior.fingerprint, geometry: prior.geometry,
+                    windowFrame: prior.windowFrame, cursor: pointer.logical, gesture: gesture, menu: menu,
+                    sourcePrivacy: prior.sourcePrivacy)
+                return ToolbarVerification(snapshot: snapshot, menu: menu)
             }
         }
-        guard let focused else { return nil }
-        var ancestor: AXUIElement? = focused
-        for _ in 0..<12 {
-            guard let element = ancestor else { break }
-            guard Date() < deadline, let role = axString(element, kAXRoleAttribute) else { return nil }
-            if ["AXTextField", "AXComboBox", "AXSearchField", "AXSecureTextField"].contains(role) ||
-                axString(element, kAXSubroleAttribute) == "AXSecureTextField" ||
-                ((role == "AXTextArea" || role == "AXWebArea") &&
-                    (isElementEditable(element) || axRawAttr(element, "AXEditable") as? Bool == true)) { return nil }
-            if role == "AXWindow" { break }
-            ancestor = axElement(element, kAXParentAttribute)
+        let startHitPath = press.map { toolbarPath($0.hit, deadline: deadline) } ?? []
+        let snapshot = readToolbarSelection(source: source, window: window, hit: hitPath, focus: focusPath,
+            pointer: pointer, gesture: gesture, menu: menu, deadline: deadline, press: press, startHit: startHitPath)
+        return ToolbarVerification(snapshot: snapshot, menu: menu)
+    }
+
+    private typealias RolePath = [(element: AXUIElement, role: SelectionRole)]
+
+    private func toolbarApp(_ source: ToolbarSource) -> AXUIElement {
+        let app = AXUIElementCreateApplication(source.pid)
+        AXUIElementSetMessagingTimeout(app, 0.035)
+        return app
+    }
+
+    private func toolbarHit(_ pointer: ToolbarPointer, pid: pid_t) -> AXUIElement? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.035)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(pointer.quartz.x), Float(pointer.quartz.y), &hit) == .success,
+              let hit else { return nil }
+        var hitPID: pid_t = 0
+        return AXUIElementGetPid(hit, &hitPID) == .success && hitPID == pid ? hit : nil
+    }
+
+    private func toolbarWindow(of element: AXUIElement) -> AXUIElement? {
+        if let window = axElement(element, kAXWindowAttribute) { return window }
+        return toolbarPath(element, deadline: Date().addingTimeInterval(0.04)).first { $0.role.role == "AXWindow" }?.element
+    }
+
+    private func toolbarPath(_ element: AXUIElement, deadline: Date) -> RolePath {
+        var path: RolePath = []
+        var next: AXUIElement? = element
+        while let node = next, path.count < 10, Date() < deadline {
+            AXUIElementSetMessagingTimeout(node, 0.035)
+            guard let role = axString(node, kAXRoleAttribute) else { break }
+            let subrole = axString(node, kAXSubroleAttribute) ?? ""
+            let editable = (role == "AXCell" || role == "AXGroup") && (axRawAttr(node, "AXEditable") as? Bool == true || isElementEditable(node))
+            path.append((node, SelectionRole(role: role, subrole: subrole, editable: editable)))
+            if role == "AXWindow" || role == "AXApplication" { break }
+            next = axElement(node, kAXParentAttribute)
         }
-        guard Date() < deadline else { return nil }
-        var anchor = focused
-        var text = readSelectedText(from: focused)
-        if text == nil, let web = findShallowWebArea(window, maxDepth: 10, budget: 150, deadline: deadline),
-           Date() < deadline, !isElementEditable(web), axRawAttr(web, "AXEditable") as? Bool != true {
-            anchor = web
-            text = readSelectedText(from: web)
+        return path
+    }
+
+    private func toolbarCandidates(hit: RolePath, focused: RolePath, window: AXUIElement, deadline: Date,
+                                   searchWeb: Bool = true) -> [AXUIElement] {
+        var candidates: [AXUIElement] = []
+        for entry in hit + focused where ["AXTextArea", "AXTextField", "AXSearchField", "AXStaticText", "AXGroup", "AXWebArea", "AXCell"].contains(entry.role.role) {
+            if !candidates.contains(where: { CFEqual($0, entry.element) }) { candidates.append(entry.element) }
         }
-        guard Date() < deadline, let text, text.contains(where: { !$0.isWhitespace }) else { return nil }
-        let bounds = readSelectionBounds(from: anchor)
-        return SelectionActionSnapshot(pid: pid, bundleId: bundleId, appName: name, text: text,
-                                       window: window, anchor: anchor, bounds: bounds, selectedRange: selectedRange(from: anchor), cursor: cursor, rightClick: rightClick)
+        if searchWeb, !(hit + focused).contains(where: { $0.role.role == "AXWebArea" }), Date() < deadline,
+           let web = findShallowWebArea(window, maxDepth: 8, budget: 100, deadline: deadline),
+           !candidates.contains(where: { CFEqual($0, web) }) { candidates.append(web) }
+        return candidates
+    }
+
+    private func readToolbarSelection(source: ToolbarSource, window: AXUIElement, hit: RolePath, focus: RolePath,
+                                      pointer: ToolbarPointer, gesture: SelectionGesture, menu: SelectionMenuState,
+                                      deadline: Date, press: ToolbarPress? = nil, startHit: RolePath = []) -> SelectionActionSnapshot? {
+        let windowFrame = axFrame(window).map(pointer.coordinates.rect)
+        for element in toolbarCandidates(hit: hit, focused: focus, window: window, deadline: deadline) {
+            guard Date() < deadline else { return nil }
+            let provider = hit.firstIndex(where: { CFEqual($0.element, element) }).map { Array(hit[$0...]) }
+                ?? focus.firstIndex(where: { CFEqual($0.element, element) }).map { Array(focus[$0...]) }
+                ?? toolbarPath(element, deadline: deadline)
+            let roles = provider.map(\.role)
+            guard SelectionRole.allows(hit: hit.map(\.role), focus: focus.map(\.role), provider: roles, isMouse: gesture.isMouse),
+                  startHit.isEmpty || SelectionRole.allows(hit: startHit.map(\.role), focus: [], provider: roles, isMouse: true) else { continue }
+            if gesture.isMouse, hit.contains(where: { ["AXRow", "AXOutlineRow", "AXList"].contains($0.role.role) }),
+               !hit.contains(where: { CFEqual($0.element, element) }) { continue }
+            let usesWebFallback = gesture.isMouse && roles.first?.role == "AXWebArea" &&
+                !hit.contains(where: { CFEqual($0.element, element) })
+            let insideWeb = !usesWebFallback || axFrame(element)?.contains(pointer.quartz) == true
+            guard insideWeb, Date() < deadline, let text = readSelectedText(from: element),
+                  text.contains(where: { !$0.isWhitespace }) else { continue }
+            let fingerprint = selectionFingerprint(element, text: text)
+            let geometry = toolbarGeometry(fingerprint, windowFrame: windowFrame, coordinates: pointer.coordinates)
+            let tail = SelectionToolbarPlacement.tail(geometry: geometry, cursor: pointer.logical, direction: gesture.direction)
+            let mouseBounds = tail.map {
+                SelectionToolbarPlacement.nearSelection(pointer.logical, tail: $0, lineHeight: geometry.lineHeight)
+            } ?? false
+            let rangeDelta = press?.initial.contains { fingerprint.hasRangeDelta(from: $0) } == true
+            let prior = press?.rightSelection?.fingerprint
+            // A right-down baseline itself must be verified before it can authorize right-up.
+            let hasPrior = prior.map { !fingerprint.differs(from: $0) } ?? (press == nil)
+            guard gesture.verifies(hasText: true, hasMouseBounds: mouseBounds, hasRangeDelta: rangeDelta,
+                                   hasPriorSelection: hasPrior, mouseInsideWebFallback: insideWeb) else { continue }
+            return SelectionActionSnapshot(pid: source.pid, bundleId: source.bundleId, appName: source.name, text: text,
+                window: window, fingerprint: fingerprint, geometry: geometry, windowFrame: windowFrame,
+                cursor: pointer.logical, gesture: gesture, menu: menu, sourcePrivacy: QuickReadSourcePrivacy(.axSelection))
+        }
+        return nil
+    }
+
+    private func selectionFingerprint(_ element: AXUIElement, text: String) -> SelectionFingerprint {
+        SelectionFingerprint(anchor: element, selectedRange: selectedRange(from: element),
+                             markers: axRawAttr(element, "AXSelectedTextMarkerRange"), contentRevision: text.hashValue)
+    }
+
+    private func toolbarGeometry(_ selection: SelectionFingerprint, windowFrame: CGRect?,
+                                 coordinates: SelectionDisplayCoordinates) -> SelectionToolbarGeometry {
+        let element = selection.anchor
+        var whole: CGRect?
+        var first: CGRect?
+        var last: CGRect?
+        var lineHeight: CGFloat?
+        if let range = selection.selectedRange, range.location >= 0, range.length > 0,
+           range.location <= Int.max - range.length {
+            whole = boundsForRange(range, in: element)
+            let end = range.location + range.length - 1
+            let firstChar = boundsForRange(CFRange(location: range.location, length: 1), in: element)
+            let lastChar = boundsForRange(CFRange(location: end, length: 1), in: element)
+            lineHeight = firstChar?.height ?? lastChar?.height
+            first = boundsOfEdgeLine(range.location, selection: range, in: element) ?? firstChar
+            last = boundsOfEdgeLine(end, selection: range, in: element) ?? lastChar
+        }
+        if let markers = selection.markers, whole == nil || first == nil || last == nil {
+            let markerBounds = "AXBoundsForTextMarkerRange"
+            whole = whole ?? parameterRect(element, markerBounds, markers)
+            for isStart in [true, false] {
+                let name = isStart ? "AXStartTextMarkerForTextMarkerRange" : "AXEndTextMarkerForTextMarkerRange"
+                let step = isStart ? "AXNextTextMarkerForTextMarker" : "AXPreviousTextMarkerForTextMarker"
+                guard let edge = axParameter(element, name, markers), let neighbor = axParameter(element, step, edge),
+                      let edgeRange = axParameter(element, "AXTextMarkerRangeForUnorderedTextMarkers", [edge, neighbor] as CFArray),
+                      let bounds = parameterRect(element, markerBounds, edgeRange) else { continue }
+                if isStart { first = first ?? bounds } else { last = last ?? bounds }
+                lineHeight = lineHeight ?? bounds.height
+            }
+        }
+        let lineLimit = min(80, (windowFrame?.height ?? 200) * 0.4)
+        first = first.flatMap { $0.height <= lineLimit ? coordinates.rect($0) : nil }
+        last = last.flatMap { $0.height <= lineLimit ? coordinates.rect($0) : nil }
+        let height = lineHeight.flatMap { $0 <= lineLimit ? $0 : nil } ?? 16
+        let usable = SelectionToolbarPlacement.trustworthySelection(whole.map(coordinates.rect), in: windowFrame,
+                                                                     subranges: [first, last].compactMap { $0 })
+        let separatedLines = first.flatMap { first in last.map { abs(first.midY - $0.midY) > height * 0.65 } } ?? false
+        let multiline = (usable?.height ?? 0) > 1.6 * height || separatedLines
+        return SelectionToolbarGeometry(selection: usable, firstLine: first, lastLine: last, lineHeight: height, multiline: multiline)
+    }
+
+    private func axParameter(_ element: AXUIElement, _ attr: String, _ argument: AnyObject) -> AnyObject? {
+        var value: AnyObject?
+        return AXUIElementCopyParameterizedAttributeValue(element, attr as CFString, argument, &value) == .success ? value : nil
+    }
+
+    private func parameterRect(_ element: AXUIElement, _ attr: String, _ argument: AnyObject) -> CGRect? {
+        guard let value = axParameter(element, attr, argument), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var rect = CGRect.zero
+        return AXValueGetValue(value as! AXValue, .cgRect, &rect) && SelectionToolbarPlacement.isRectUsable(rect) ? rect : nil
+    }
+
+    private func boundsForRange(_ range: CFRange, in element: AXUIElement) -> CGRect? {
+        var range = range
+        guard let value = AXValueCreate(.cfRange, &range) else { return nil }
+        return parameterRect(element, kAXBoundsForRangeParameterizedAttribute, value)
+    }
+
+    private func boundsOfEdgeLine(_ index: Int, selection: CFRange, in element: AXUIElement) -> CGRect? {
+        guard let line = axParameter(element, kAXLineForIndexParameterizedAttribute, NSNumber(value: index)),
+              let raw = axParameter(element, kAXRangeForLineParameterizedAttribute, line),
+              CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(raw as! AXValue, .cfRange, &range), range.location >= 0, range.length > 0,
+              range.location <= Int.max - range.length else { return nil }
+        let start = max(range.location, selection.location)
+        let end = min(range.location + range.length, selection.location + selection.length)
+        return end > start ? boundsForRange(CFRange(location: start, length: end - start), in: element) : nil
+    }
+
+    private func axFrame(_ element: AXUIElement) -> CGRect? {
+        guard let point = axRawAttr(element, kAXPositionAttribute), CFGetTypeID(point) == AXValueGetTypeID(),
+              let size = axRawAttr(element, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero
+        var dimensions = CGSize.zero
+        guard AXValueGetValue(point as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
+        let frame = CGRect(origin: origin, size: dimensions)
+        return SelectionToolbarPlacement.isRectUsable(frame) ? frame : nil
     }
 
     public func clearCachedTurns() {
@@ -985,12 +1230,12 @@ public final class AXExtractor {
         let focusedEl = snapshot.focusedElement ?? axElement(axApp, kAXFocusedUIElementAttribute)
         var focusedIsSecure = snapshot.focusedIsSecure
         var selectionText = (explicitServiceText ?? snapshot.selectionText).trimmingCharacters(in: .whitespacesAndNewlines)
-        let privacy = QuickReadSourcePrivacy(explicitServiceText == nil ? .axSelection : .macosService)
+        var privacy = explicitServiceText == nil ? snapshot.sourcePrivacy : QuickReadSourcePrivacy(.macosService)
         var anchorElement = focusedEl
 
         if let f = focusedEl {
             AXUIElementSetMessagingTimeout(f, 0.4)
-            if axString(f, kAXSubroleAttribute) == "AXSecureTextField" || axString(f, kAXRoleAttribute) == "AXSecureTextField" {
+            if toolbarPath(f, deadline: deadline).contains(where: { $0.role.secure }) {
                 focusedIsSecure = true
             } else if selectionText.isEmpty {
                 selectionText = (readSelectedText(from: f) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1026,6 +1271,8 @@ public final class AXExtractor {
                 }
             }
         }
+
+        if !selectionText.isEmpty && privacy.sourceOrigin == .unknown { privacy = QuickReadSourcePrivacy(.axSelection) }
 
         // Mode: Read Selection — NEVER silently fall back to clipboard!
         if mode == .selection {
@@ -1111,15 +1358,16 @@ public final class AXExtractor {
         }
 
         // Try extracting structured main content by app-specific strategy
+        let contentPrivacy = QuickReadSourcePrivacy(.axMainContent, parent: privacy.sourceOrigin == .unknown ? nil : privacy)
         let (preceding, following) = readSelectionContext(from: anchorElement, capturedRange: snapshot.capturedSelectionRange)
         let extracted: (output: AXExtractionOutput, extractorName: String)?
 
         if snapshot.bundleId == "com.google.antigravity" {
-            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: privacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "antigravity_ax")
+            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: contentPrivacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "antigravity_ax")
         } else if snapshot.bundleId == "com.openai.codex" {
-            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: privacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "codex_ax")
+            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: contentPrivacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "codex_ax")
         } else if snapshot.bundleId == "com.deepseek.dsh" {
-            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: privacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "deepseek_harness_ax")
+            extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: contentPrivacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "deepseek_harness_ax")
         } else {
             extracted = (extractGenericApp(win: win, anchor: anchorElement, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "generic_ax")
         }
@@ -1180,7 +1428,7 @@ public final class AXExtractor {
             sourceBundleId: snapshot.bundleId,
             sourceAppName: snapshot.appName,
             extractorName: res.extractorName,
-            privacy: privacy,
+            privacy: contentPrivacy,
             text: res.output.slicedText,
             blocks: res.output.blocks,
             selectionTruncatedToReplyEnd: true,
@@ -1630,22 +1878,6 @@ public final class AXExtractor {
             if AXUIElementCopyParameterizedAttributeValue(el, "AXStringForTextMarkerRange" as CFString, mr, &strVal) == .success,
                let s = strVal as? String, !s.isEmpty {
                 return s
-            }
-        }
-        return nil
-    }
-
-    private func readSelectionBounds(from el: AXUIElement) -> CGRect? {
-        var rangeVal: AnyObject?
-        if AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeVal) == .success,
-           let rv = rangeVal {
-            var boundsVal: AnyObject?
-            if AXUIElementCopyParameterizedAttributeValue(el, kAXBoundsForRangeParameterizedAttribute as CFString, rv, &boundsVal) == .success,
-               let bv = boundsVal, CFGetTypeID(bv as CFTypeRef) == AXValueGetTypeID() {
-                var rect = CGRect.zero
-                if AXValueGetValue(bv as! AXValue, .cgRect, &rect), rect != .zero {
-                    return rect
-                }
             }
         }
         return nil

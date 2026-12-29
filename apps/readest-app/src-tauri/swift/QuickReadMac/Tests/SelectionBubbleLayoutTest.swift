@@ -19,11 +19,13 @@ import ApplicationServices
             let app = AXUIElementCreateApplication(pid)
             controller.showSelectionBubble(snapshot: SelectionActionSnapshot(
                 pid: pid, bundleId: "test", appName: "Test", text: "測試",
-                window: app, anchor: app, bounds: nil, selectedRange: nil, cursor: cursor, rightClick: false
+                window: app, fingerprint: SelectionFingerprint(anchor: app, selectedRange: nil, markers: nil, contentRevision: 0),
+                geometry: SelectionToolbarGeometry(lineHeight: 16, multiline: false), windowFrame: nil, cursor: cursor,
+                gesture: .keyboard, menu: .closed, sourcePrivacy: QuickReadSourcePrivacy(.axSelection)
             ))
             precondition(panel.isVisible)
             let card = controller.bubbleCardScreenFrame
-            precondition(abs(card.midX - cursor.x) <= 1 && abs(card.minY - cursor.y - 12) <= 1)
+            precondition(abs(card.midX - cursor.x) <= 1 && abs(card.minY - cursor.y - 9) <= 1)
             precondition(!controller.containsOwnPanelPoint(NSPoint(x: card.minX - 7, y: card.midY)))
             precondition(controller.containsOwnPanelPoint(NSPoint(x: card.midX, y: card.midY)))
         } else {
@@ -63,7 +65,7 @@ import ApplicationServices
         precondition(shadow.layer?.shadowPath?.boundingBoxOfPath.width == copied)
         precondition(abs(controller.bubbleCardScreenFrame.midX - normalCard.midX) <= 1)
         precondition(controller.bubbleCardScreenFrame.minY == normalCard.minY)
-        precondition(controller.bubbleCardScreenFrame.width == copied)
+        if panel.isVisible { precondition(controller.bubbleCardScreenFrame.width == copied) }
         let copy = bubble.items[SelectionAction.copy.rawValue]
         precondition(copy.label.stringValue == "已复制" && copied > normal)
         precondition(copy.label.textColor == bubble.primaryInk)

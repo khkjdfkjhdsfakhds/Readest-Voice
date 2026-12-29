@@ -5,6 +5,7 @@ import type { ViewSettings } from '@/types/book';
 
 const state = vi.hoisted(() => ({
   uiLocale: 'ja',
+  localMac: false,
   viewSettings: {
     ttsMediaMetadata: 'sentence',
     ttsPlayerStyle: 'full',
@@ -33,7 +34,15 @@ vi.mock('@/hooks/useTranslation', () => ({
 vi.mock('@/utils/misc', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/utils/misc')>()),
   getLocale: () => state.uiLocale,
+  getOSPlatform: () => (state.localMac ? 'macos' : 'linux'),
 }));
+
+vi.mock('@/services/environment', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/environment')>()),
+  isTauriAppPlatform: () => state.localMac,
+}));
+
+vi.mock('@/utils/voiceApp', () => ({ isVoiceAppLocal: () => state.localMac }));
 
 vi.mock('@/context/EnvContext', () => ({
   useEnv: () => ({ envConfig: {} }),
@@ -123,6 +132,19 @@ import { playVoicePreview } from '@/services/tts/voicePreview';
 import { useSettingsStore } from '@/store/settingsStore';
 import { TTSUtils } from '@/services/tts/TTSUtils';
 import TTSPanel from '@/components/settings/TTSPanel';
+
+it('shows the macOS selection toolbar settings and keeps Gemini mini-window copy', async () => {
+  state.localMac = true;
+  try {
+    render(<TTSPanel bookKey='' onRegisterReset={vi.fn()} />);
+    expect(await screen.findByRole('combobox', { name: '划词工具条' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'Gemini 客户端迷你窗' })).toBeTruthy();
+    expect(screen.queryByText(/悬浮球|划词操作浮标/)).toBeNull();
+  } finally {
+    cleanup();
+    state.localMac = false;
+  }
+});
 
 describe('TTSPanel voice library row', () => {
   beforeEach(() => {

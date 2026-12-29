@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-// MARK: - Non-Activating Floating Orb + Action Capsule + Mini-Player NSPanel
+// MARK: - Non-Activating Quick Read Mini-Window and Selection Toolbar
 
 public class NonActivatingPanel: NSPanel {
     public override var canBecomeKey: Bool { false }
@@ -26,48 +26,25 @@ public class NonActivatingPanel: NSPanel {
     }
 }
 
-public enum PanelDisplayMode: String {
-    case orb
-    case capsule
-    case player
-}
-
 public final class QuickReadFloatingPanelController: NSObject {
     public var onAction: ((String) -> Void)?
     public var onSelectVoice: ((String, String) -> Void)?
     public var onSetRate: ((Double) -> Void)?
-    public var onSetBubbleMode: ((String) -> Void)?
     public var onOpenAccessibilitySettings: (() -> Void)?
     public var onOpenMainWindow: (() -> Void)?
 
     private let panel: NonActivatingPanel
     private let rootView: NSView
-    private var mode: PanelDisplayMode = .orb
+    private var presentation = PanelPresentationPolicy()
     private var state: QuickReadPanelState = .initial
     private var voices: [QuickReadVoiceOption] = []
     private var screenObserver: NSObjectProtocol?
 
-    private let orbSize: CGFloat = 44
-    private let capsuleSize = NSSize(width: 288, height: 52)
-    private let playerSize = NSSize(width: 372, height: 184)
-
-    // Orb dragging state
-    private var dragStartScreen: CGPoint?
-    private var dragStartOrigin: CGPoint?
-    private var didDragMove = false
-    private let positionKey = "com.readest.voice.quickReadOrbOrigin"
-
-    // Subviews
-    private let cardView = OrbDragView()
-    private let orbButton = OrbGlyphButton()
-    private let capsuleStack = NSStackView()
-    private let readSelBtn = SelectionBarButton()
-    private let readFromBtn = SelectionBarButton()
-    private let moreBtn = SelectionBarButton()
-    private let foldBtn = SelectionBarButton()
-    private var anchor: PanelAnchor?
-    private var anchorScreen: NSNumber?
-    private let capsuleTimer = CapsuleIdleTimer()
+    private static let playerSize = NSSize(width: 372, height: 184)
+    private var playerSize: NSSize { Self.playerSize }
+    private let positionKey = "com.readest.voice.quickReadMiniWindowOrigin"
+    private let legacyPositionKey = "com.readest.voice.quickReadOrbOrigin"
+    private let cardView = NSView()
     private var monitors: [Any] = []
     private var menuObservers: [NSObjectProtocol] = []
     private var menuDepth = 0
@@ -106,20 +83,21 @@ public final class QuickReadFloatingPanelController: NSObject {
     }
     private var copyFeedbackGeneration = 0
     private var bubbleDismissTimer: Timer?
-    private var bubbleAnchorMidX: CGFloat?
+    private var visibleToolbarActions = 0
 
     public override init() {
-        let initialOrigin = QuickReadFloatingPanelController.defaultOrigin(size: NSSize(width: 44, height: 44))
-        self.panel = NonActivatingPanel(contentRect: NSRect(origin: initialOrigin, size: NSSize(width: 44, height: 44)))
-        self.rootView = NSView(frame: NSRect(x: 0, y: 0, width: 44, height: 44))
+        let initialFrame = NSRect(origin: .zero, size: Self.playerSize)
+        self.panel = NonActivatingPanel(contentRect: initialFrame)
+        self.rootView = NSView(frame: initialFrame)
         self.bubblePanel = NonActivatingPanel(contentRect: NSRect(x: 0, y: 0, width: 484, height: bubbleHeight))
         super.init()
 
         bubblePanel.hasShadow = false
-        if let saved = loadSavedOrigin() {
-            panel.setFrameOrigin(clampOrigin(saved, size: NSSize(width: orbSize, height: orbSize)))
-        }
         panel.contentView = rootView
+        panel.isMovableByWindowBackground = true
+        panel.setAccessibilityLabel(QuickReadPanelCopy.miniWindow)
+        NotificationCenter.default.addObserver(self, selector: #selector(saveMiniWindowPosition),
+                                               name: NSWindow.didMoveNotification, object: panel)
         buildCardUI()
         buildBubbleUI()
         render()
@@ -129,48 +107,44 @@ public final class QuickReadFloatingPanelController: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.ensureOrbVisible()
+            self?.placeMiniWindow()
+            self?.hideSelectionBubble()
         }
     }
 
-    public func showInitialIfNeeded(orbVisible: Bool) {
-        installDismissalMonitors()
-        state.orbVisible = orbVisible
-        if orbVisible {
-            ensureOnScreen()
-            panel.orderFrontRegardless()
-            refreshCapsuleTimer()
-        } else {
-            panel.orderOut(nil)
-            refreshCapsuleTimer()
-        }
+    func start() { installDismissalMonitors() }
+
+    func loadSettings() {
+        presentation.loadSettings()
+        present()
     }
 
-    public func updateState(_ newState: QuickReadPanelState) {
-        let prevStatus = state.status
-        let isNewRequest = state.requestId != newState.requestId
+    @discardableResult
+    func updateState(_ newState: QuickReadPanelState) -> Bool {
+        guard presentation.apply(newState) else { return false }
         state = newState
+        present()
+        return true
+    }
 
-        if !state.orbVisible && (state.status == "idle") {
-            panel.orderOut(nil)
-            refreshCapsuleTimer()
-            return
-        }
+    func invalidate(requestId: String, stateSeq: UInt64) {
+        presentation.invalidate(requestId: requestId, stateSeq: stateSeq)
+        present()
+    }
 
-        let isActiveSession = ["extracting", "loading_model", "playing", "paused", "finished_reply", "awaiting_cloud_confirm", "error"].contains(state.status)
-        if isActiveSession && (prevStatus == "idle" || isNewRequest || (prevStatus != state.status && ["awaiting_cloud_confirm", "error"].contains(state.status))) {
-            dragStartScreen = nil
-            dragStartOrigin = nil
-            mode = .player
-        } else if state.status == "idle" && mode == .player {
-            mode = .orb
-        }
+    var canRestore: Bool { presentation.canRestore }
 
+    func restoreMiniWindow() {
+        presentation.restore()
+        present()
+    }
+
+    private func present() {
+        guard presentation.isVisible else { panel.orderOut(nil); return }
         render()
-        if state.orbVisible || isActiveSession {
-            ensureOnScreen()
+        if !panel.isVisible {
+            placeMiniWindow()
             panel.orderFrontRegardless()
-            refreshCapsuleTimer()
         }
     }
 
@@ -181,29 +155,41 @@ public final class QuickReadFloatingPanelController: NSObject {
     var onSelectionAction: ((SelectionAction, SelectionActionSnapshot) -> Void)?
     private var selection: SelectionActionSnapshot?
     private var selectionMenuOpen = false
-    private var bubbleWidth: CGFloat = 484
     private var feedbackPanel: NonActivatingPanel?
     private var feedbackTimer: Timer?
 
-    func showSelectionBubble(snapshot: SelectionActionSnapshot) {
-        guard !selectionMenuOpen else { return }
+    @discardableResult
+    func showSelectionBubble(snapshot: SelectionActionSnapshot, unknownRetries: Int = 0) -> SelectionToolbarPlacement.Decision {
+        guard !selectionMenuOpen else { return .hide }
         selection = snapshot
         copyFeedbackGeneration += 1
         bubbleContainer.setCopied(false)
-        layoutBubbleItems(resizeVisiblePanel: false)
-        let size = NSSize(width: bubbleWidth, height: bubbleHeight)
-        let cursor = snapshot.cursor
-        let screen = NSScreen.screens.first { $0.frame.contains(cursor) } ?? NSScreen.main
-        guard let frame = screen?.visibleFrame else { return }
-        let offset: CGFloat = snapshot.rightClick ? 38 : 12
-        let x = min(max(frame.minX + 6, cursor.x - size.width / 2), frame.maxX - size.width - 6)
-        let above = cursor.y + offset
-        let y = above + size.height + 6 <= frame.maxY ? above : max(frame.minY + 6, cursor.y - size.height - offset)
-        let cardRect = NSRect(x: x, y: y, width: size.width, height: size.height)
-        bubbleAnchorMidX = cardRect.midX
-        bubblePanel.setFrame(cardRect.insetBy(dx: -bubbleShadowInset, dy: -bubbleShadowInset), display: true)
-        bubblePanel.orderFrontRegardless()
-        startBubbleTimer()
+        let decision = positionSelectionToolbar(snapshot, unknownRetries: unknownRetries)
+        if case .show = decision {
+            bubblePanel.orderFrontRegardless()
+            startBubbleTimer()
+        } else { hideSelectionBubble() }
+        return decision
+    }
+
+    private func positionSelectionToolbar(_ snapshot: SelectionActionSnapshot, unknownRetries: Int) -> SelectionToolbarPlacement.Decision {
+        let sizes = bubbleContainer.actionWidths.map { CGSize(width: $0, height: bubbleHeight) }
+        let screens = NSScreen.screens.map { screen -> CGRect in
+            let insets = screen.safeAreaInsets
+            return screen.visibleFrame.intersection(CGRect(x: screen.frame.minX + insets.left,
+                y: screen.frame.minY + insets.bottom, width: screen.frame.width - insets.left - insets.right,
+                height: screen.frame.height - insets.top - insets.bottom))
+        }
+        let decision = SelectionToolbarPlacement.resolve(geometry: snapshot.geometry, window: snapshot.windowFrame,
+            cursor: snapshot.cursor, gesture: snapshot.gesture, menu: snapshot.menu, screens: screens,
+            sizes: sizes, unknownRetriesRemaining: unknownRetries)
+        if case let .show(card, count) = decision {
+            visibleToolbarActions = count
+            bubbleContainer.limitVisibleActions(to: count)
+            sizeBubbleContent()
+            bubblePanel.setFrame(card.insetBy(dx: -bubbleShadowInset, dy: -bubbleShadowInset), display: true)
+        }
+        return decision
     }
 
     private func startBubbleTimer() {
@@ -221,7 +207,6 @@ public final class QuickReadFloatingPanelController: NSObject {
         bubbleDismissTimer?.invalidate()
         bubbleDismissTimer = nil
         selection = nil
-        bubbleAnchorMidX = nil
         bubblePanel.orderOut(nil)
     }
 
@@ -240,8 +225,9 @@ public final class QuickReadFloatingPanelController: NSObject {
         let size = NSSize(width: max(label.fittingSize.width + 28, CGFloat(actions.count * 94 + 20)),
                           height: actions.isEmpty ? 34 : 73)
         let cursor = NSEvent.mouseLocation
-        let position = clampOrigin(CGPoint(x: cursor.x - size.width / 2, y: cursor.y + 18), size: size)
-        let toast = NonActivatingPanel(contentRect: NSRect(origin: position, size: size))
+        let requested = CGRect(origin: CGPoint(x: cursor.x - size.width / 2, y: cursor.y + 18), size: size)
+        let visible = (NSScreen.screens.first { $0.frame.contains(cursor) } ?? NSScreen.main)?.visibleFrame
+        let toast = NonActivatingPanel(contentRect: visible.map { clampPanelFrame(requested, to: $0) } ?? requested)
         let background = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
         background.material = .popover
         background.state = .active
@@ -278,55 +264,13 @@ public final class QuickReadFloatingPanelController: NSObject {
         feedbackPanel = nil
     }
 
-    func revealOrb() {
-        state.orbVisible = true
-        mode = state.status == "idle" ? .capsule : .player
-        render()
-        ensureOrbVisible()
-    }
-
-    func ensureOrbVisible() {
-        ensureOnScreen()
-        if state.orbVisible || state.status != "idle" { panel.orderFrontRegardless() }
-        refreshCapsuleTimer()
-    }
-
-    public func setOrbVisible(_ visible: Bool) {
-        state.orbVisible = visible
-        if visible {
-            ensureOnScreen()
-            panel.orderFrontRegardless()
-            refreshCapsuleTimer()
-        } else if state.status == "idle" {
-            panel.orderOut(nil)
-            refreshCapsuleTimer()
-        }
-    }
-
-    public func collapseToOrb() {
-        mode = .orb
-        render()
-    }
-
-    public func expandCapsule() {
-        mode = .capsule
-        render()
-    }
-
-    public func expandPlayer() {
-        mode = .player
-        render()
-        ensureOnScreen()
-        panel.orderFrontRegardless()
-    }
-
     public func shutdown() {
         monitors.forEach(NSEvent.removeMonitor)
         monitors.removeAll()
         for observer in menuObservers { NotificationCenter.default.removeObserver(observer) }
         menuObservers.removeAll()
         menuDepth = 0
-        capsuleTimer.stop()
+        presentation = PanelPresentationPolicy()
         hideSelectionBubble()
         feedbackTimer?.invalidate()
         feedbackPanel?.orderOut(nil)
@@ -340,61 +284,12 @@ public final class QuickReadFloatingPanelController: NSObject {
     // MARK: - Build UI
 
     private func buildCardUI() {
-        cardView.onMouseDown = { [weak self] event in
-            guard self?.mode == .capsule else { return }
-            self?.beginDrag(event)
-        }
-        cardView.onMouseDragged = { [weak self] in self?.continueDrag($0) }
-        cardView.onMouseUp = { [weak self] in self?.finishDrag($0) }
-        cardView.onHoverChange = { [weak self] in self?.refreshCapsuleTimer() }
+        cardView.frame = rootView.bounds
         cardView.wantsLayer = true
         cardView.layer?.masksToBounds = true
+        cardView.layer?.cornerRadius = 16
         cardView.layer?.borderWidth = 1
         rootView.addSubview(cardView)
-
-        // Orb button
-        let dragView = OrbDragView(frame: NSRect(x: 0, y: 0, width: orbSize, height: orbSize))
-        dragView.onMouseDown = { [weak self] event in self?.beginDrag(event) }
-        dragView.onMouseDragged = { [weak self] event in self?.continueDrag(event) }
-        dragView.onMouseUp = { [weak self] event in self?.finishDrag(event) }
-        dragView.identifier = NSUserInterfaceItemIdentifier("orb-drag")
-
-        orbButton.bezelStyle = .regularSquare
-        orbButton.isBordered = false
-        orbButton.title = ""
-        orbButton.font = .systemFont(ofSize: 18, weight: .semibold)
-        orbButton.wantsLayer = true
-        orbButton.setAccessibilityLabel("Readest Voice 随手朗读悬浮球")
-        dragView.toolTip = "随手朗读 · 点击展开，拖动调整位置"
-        dragView.addSubview(orbButton)
-        orbButton.frame = dragView.bounds
-        cardView.addSubview(dragView)
-
-        // Capsule buttons
-        capsuleStack.orientation = .horizontal
-        capsuleStack.spacing = 6
-        capsuleStack.alignment = .centerY
-        capsuleStack.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
-
-        stylePillButton(readSelBtn, title: "读这段", target: self, action: #selector(handleReadSelectionClick))
-        stylePillButton(readFromBtn, title: "从这读", target: self, action: #selector(handleReadFromHereClick), primary: true)
-        styleIconButton(moreBtn, symbol: "ellipsis", fallback: "···", target: self, action: #selector(handleMoreMenuClick))
-        readSelBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 82).isActive = true
-        readFromBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 82).isActive = true
-        moreBtn.widthAnchor.constraint(equalToConstant: 32).isActive = true
-
-        styleIconButton(foldBtn, symbol: "chevron.right", fallback: "›", target: self, action: #selector(handleCollapseClick))
-        foldBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
-        foldBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
-        foldBtn.toolTip = "收起为悬浮球"
-        foldBtn.setAccessibilityLabel("收起为悬浮球")
-        capsuleStack.addArrangedSubview(foldBtn)
-        capsuleStack.addArrangedSubview(readSelBtn)
-        capsuleStack.addArrangedSubview(readFromBtn)
-        capsuleStack.addArrangedSubview(moreBtn)
-        cardView.addSubview(capsuleStack)
-
-        // Expanded Mini-Player UI
         buildPlayerUI()
         cardView.addSubview(playerContainer)
     }
@@ -407,7 +302,8 @@ public final class QuickReadFloatingPanelController: NSObject {
         styleCompactButton(speedBtn, title: "1.0×", target: self, action: #selector(handleSpeedMenuClick))
         styleCompactButton(codeToggleBtn, title: "跳代码", target: self, action: #selector(handleCodeToggleClick))
         styleIconButton(expandBtn, symbol: "arrow.up.left.and.arrow.down.right", fallback: "全文", target: self, action: #selector(handleExpandDrawerClick))
-        styleIconButton(collapseBtn, symbol: "minus", fallback: "−", target: self, action: #selector(handleCollapseClick))
+        styleIconButton(collapseBtn, symbol: "minus", fallback: QuickReadPanelCopy.hideMiniWindow, target: self, action: #selector(handleHideClick))
+        collapseBtn.toolTip = QuickReadPanelCopy.hideMiniWindow
 
         let topRow = NSStackView(views: [engineBtn, speedBtn, codeToggleBtn])
         topRow.orientation = .horizontal
@@ -503,6 +399,7 @@ public final class QuickReadFloatingPanelController: NSObject {
         bubbleBackdrop.addSubview(bubbleShadowView)
         bubbleShadowView.addSubview(bubbleContainer)
         bubblePanel.contentView = bubbleBackdrop
+        bubblePanel.setAccessibilityLabel(QuickReadPanelCopy.selectionToolbar)
         layoutBubbleItems(resizeVisiblePanel: false)
         bubblePanel.setContentSize(bubbleBackdrop.frame.size)
     }
@@ -513,21 +410,18 @@ public final class QuickReadFloatingPanelController: NSObject {
     }
 
     func layoutBubbleItems(resizeVisiblePanel: Bool) {
-        let old = bubbleCardScreenFrame
-        bubbleWidth = bubbleContainer.layoutItems(height: bubbleHeight)
-        bubbleBackdrop.setFrameSize(NSSize(width: bubbleWidth + 2 * bubbleShadowInset,
-                                          height: bubbleHeight + 2 * bubbleShadowInset))
-        bubbleShadowView.frame = NSRect(x: bubbleShadowInset, y: bubbleShadowInset,
-                                        width: bubbleWidth, height: bubbleHeight)
+        if resizeVisiblePanel, let selection {
+            if case .show = positionSelectionToolbar(selection, unknownRetries: 0) { return }
+            hideSelectionBubble()
+        }
+        sizeBubbleContent()
+    }
+
+    private func sizeBubbleContent() {
+        let width = bubbleContainer.layoutItems(height: bubbleHeight)
+        bubbleBackdrop.setFrameSize(NSSize(width: width + 2 * bubbleShadowInset, height: bubbleHeight + 2 * bubbleShadowInset))
+        bubbleShadowView.frame = NSRect(x: bubbleShadowInset, y: bubbleShadowInset, width: width, height: bubbleHeight)
         bubbleContainer.frame = bubbleShadowView.bounds
-        guard resizeVisiblePanel else { return }
-        let anchorMidX = bubbleAnchorMidX ?? old.midX
-        let mid = CGPoint(x: anchorMidX, y: old.midY)
-        let visible = (bubblePanel.screen ?? NSScreen.screens.first { $0.frame.contains(mid) })?.visibleFrame
-        let centered = anchorMidX - bubbleWidth / 2
-        let x = visible.map { min(max($0.minX, centered), max($0.minX, $0.maxX - bubbleWidth)) } ?? centered
-        let cardRect = NSRect(x: x, y: old.minY, width: bubbleWidth, height: bubbleHeight)
-        bubblePanel.setFrame(cardRect.insetBy(dx: -bubbleShadowInset, dy: -bubbleShadowInset), display: true)
     }
 
     public func renderSelectionBubblePreview(appearanceName: NSAppearance.Name, copiedState: Bool = false) -> NSImage? {
@@ -538,6 +432,13 @@ public final class QuickReadFloatingPanelController: NSObject {
         guard let snapshot = selection, let action = SelectionAction(rawValue: sender.actionTag) else { return }
         if action == .more {
             let menu = NSMenu()
+            for overflow in bubbleContainer.enabledActionKeys.dropFirst(visibleToolbarActions).compactMap(SelectionAction.init(settingKey:)) {
+                let label = bubbleContainer.items[overflow.rawValue].label.stringValue
+                let item = menu.addItem(withTitle: label, action: #selector(selectOverflowAction(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = overflow.rawValue
+            }
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
             for (title, selector) in [("读剪贴板", #selector(selectionReadClipboard)),
                                       ("在此应用中禁用（\(snapshot.appName)）", #selector(selectionDisableApp)),
                                       ("更多设置…", #selector(selectionOpenSettings))] {
@@ -551,7 +452,18 @@ public final class QuickReadFloatingPanelController: NSObject {
             menu.popUp(positioning: menu.items.first, at: origin, in: nil)
             selectionMenuOpen = false
             hideSelectionBubble()
-        } else if action == .copy {
+            return
+        }
+        performSelectionAction(action, snapshot: snapshot)
+    }
+
+    @objc private func selectOverflowAction(_ item: NSMenuItem) {
+        guard let action = SelectionAction(rawValue: item.tag), let selection else { return }
+        performSelectionAction(action, snapshot: selection)
+    }
+
+    private func performSelectionAction(_ action: SelectionAction, snapshot: SelectionActionSnapshot) {
+        if action == .copy {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             guard pasteboard.setString(snapshot.text, forType: .string) else {
@@ -592,222 +504,121 @@ public final class QuickReadFloatingPanelController: NSObject {
         cardView.layer?.backgroundColor = bgColor.cgColor
         cardView.layer?.borderColor = borderColor.cgColor
 
-        let dragView = cardView.subviews.first { $0.identifier?.rawValue == "orb-drag" }
-        let targetSize: NSSize
-        switch mode {
-        case .orb: targetSize = NSSize(width: orbSize, height: orbSize)
-        case .capsule: targetSize = capsuleSize
-        case .player: targetSize = playerSize
-        }
+        let prefix = state.localOnly ? "本地" : "云端"
+        let usage = state.cloudPrefetchMode == .zeroPrefetch ? "极省" : "已发送约 \(state.actualDispatchedChars) 字"
+        let engineTitle = state.paidCloud ? "\(state.engineBadge) · \(usage)" : "\(prefix) · \(state.engineBadge)"
+        let totals = "预计 \(state.estimatedSpokenChars) · 已发送 \(state.actualDispatchedChars) · 缓存复用 \(state.cacheReusedChars) · 待播预取 \(state.pendingPrefetchChars)"
+        engineBtn.toolTip = state.paidCloud ? ([totals] + state.modelUsage.map { $0.summary } + [state.cloudPrefetchMode.description, "字数按 UTF-16 估算，实际费用以服务商账单为准。"]).joined(separator: "\n") : nil
+        setCompactTitle(engineBtn, attributed(engineTitle, color: state.localOnly ? NSColor(srgbRed: 0.52, green: 0.90, blue: 0.65, alpha: 1) : NSColor(srgbRed: 0.99, green: 0.78, blue: 0.42, alpha: 1), size: 11.5, weight: .semibold))
+        setCompactTitle(speedBtn, attributed(Self.formatRate(state.rate), color: .white, size: 11.5, weight: .medium))
+        setCompactTitle(codeToggleBtn, attributed(state.skipCodeBlocks ? "跳代码" : "读代码", color: state.skipCodeBlocks ? NSColor(white: 0.85, alpha: 1) : NSColor(srgbRed: 0.55, green: 0.78, blue: 1, alpha: 1), size: 11, weight: .medium))
 
-        if dragStartScreen == nil { placePanel(size: targetSize) }
-        refreshCapsuleTimer()
-        rootView.frame = NSRect(origin: .zero, size: targetSize)
-        cardView.frame = rootView.bounds
-        cardView.layer?.cornerRadius = mode == .orb ? orbSize / 2 : (mode == .capsule ? capsuleSize.height / 2 : 16)
+        subtitleLabel.textColor = .white
+        progressLabel.textColor = NSColor(white: 0.75, alpha: 1)
+        statusBanner.textColor = NSColor(srgbRed: 1.0, green: 0.82, blue: 0.52, alpha: 1)
 
-        dragView?.isHidden = mode != .orb
-        capsuleStack.isHidden = mode != .capsule
-        playerContainer.isHidden = mode != .player
+        let hasContextualRow = ["finished_reply", "awaiting_cloud_confirm", "error", "loading_model", "extracting"].contains(state.status)
+        actionRow.isHidden = !hasContextualRow
+        statusBanner.isHidden = hasContextualRow || (!state.partialWarning && (state.errorMessage ?? "").isEmpty)
 
-        // Orb glyph & tint
-        let orbTitle: String
         switch state.status {
-        case "playing": orbTitle = "❚❚"
-        case "paused": orbTitle = "▶"
-        case "loading_model", "extracting": orbTitle = "…"
-        case "error": orbTitle = "!"
-        default: orbTitle = "听"
-        }
-        let attrs: [NSAttributedString.Key: Any] = [
-            .foregroundColor: state.status == "error" ? NSColor.systemOrange : NSColor.white,
-            .font: NSFont.systemFont(ofSize: state.status == "playing" ? 13 : 16, weight: .bold),
-        ]
-        orbButton.attributedTitle = NSAttributedString(string: state.status == "idle" ? "" : orbTitle, attributes: attrs)
-        orbButton.image = state.status == "idle" ? NSImage(systemSymbolName: "waveform", accessibilityDescription: nil) : nil
-        orbButton.imagePosition = state.status == "idle" ? .imageOnly : .noImage
-        orbButton.contentTintColor = .white
-
-        if mode == .capsule {
-            capsuleStack.frame = cardView.bounds
-            setPillTitle(readSelBtn, "读这段", weight: .medium)
-            setPillTitle(readFromBtn, "从这读", weight: .semibold)
-        }
-
-        if mode == .player {
-            let prefix = state.localOnly ? "本地" : "云端"
-            let usage = state.cloudPrefetchMode == .zeroPrefetch ? "极省" : "已发送约 \(state.actualDispatchedChars) 字"
-            let engineTitle = state.paidCloud ? "\(state.engineBadge) · \(usage)" : "\(prefix) · \(state.engineBadge)"
-            let totals = "预计 \(state.estimatedSpokenChars) · 已发送 \(state.actualDispatchedChars) · 缓存复用 \(state.cacheReusedChars) · 待播预取 \(state.pendingPrefetchChars)"
-            engineBtn.toolTip = state.paidCloud ? ([totals] + state.modelUsage.map { $0.summary } + [state.cloudPrefetchMode.description, "字数按 UTF-16 估算，实际费用以服务商账单为准。"]).joined(separator: "\n") : nil
-            setCompactTitle(engineBtn, attributed(engineTitle, color: state.localOnly ? NSColor(srgbRed: 0.52, green: 0.90, blue: 0.65, alpha: 1) : NSColor(srgbRed: 0.99, green: 0.78, blue: 0.42, alpha: 1), size: 11.5, weight: .semibold))
-            setCompactTitle(speedBtn, attributed(Self.formatRate(state.rate), color: .white, size: 11.5, weight: .medium))
-            setCompactTitle(codeToggleBtn, attributed(state.skipCodeBlocks ? "跳代码" : "读代码", color: state.skipCodeBlocks ? NSColor(white: 0.85, alpha: 1) : NSColor(srgbRed: 0.55, green: 0.78, blue: 1, alpha: 1), size: 11, weight: .medium))
-
-            subtitleLabel.textColor = .white
-            progressLabel.textColor = NSColor(white: 0.75, alpha: 1)
-            statusBanner.textColor = NSColor(srgbRed: 1.0, green: 0.82, blue: 0.52, alpha: 1)
-
-            let hasContextualRow = ["finished_reply", "awaiting_cloud_confirm", "error", "loading_model", "extracting"].contains(state.status)
-            actionRow.isHidden = !hasContextualRow
-            statusBanner.isHidden = hasContextualRow || (!state.partialWarning && (state.errorMessage ?? "").isEmpty)
-
-            switch state.status {
-            case "extracting":
-                subtitleLabel.stringValue = "正在提取正文…"
-                setPillTitle(primaryActionBtn, "取消", weight: .semibold)
-                secondaryActionBtn.isHidden = true
-            case "loading_model":
-                subtitleLabel.stringValue = "正在唤醒本地语音模型…"
-                setPillTitle(primaryActionBtn, "取消", weight: .semibold)
-                secondaryActionBtn.isHidden = true
-            case "awaiting_cloud_confirm":
-                subtitleLabel.stringValue = "\(state.engineBadge) · 预计 \(state.estimatedSpokenChars) 字，命中缓存可复用。" + (state.paidCloud ? "\n\(state.cloudPrefetchMode.description)" : "")
-                setPillTitle(primaryActionBtn, "继续云端朗读", weight: .semibold)
+        case "extracting":
+            subtitleLabel.stringValue = "正在提取正文…"
+            setPillTitle(primaryActionBtn, "取消", weight: .semibold)
+            secondaryActionBtn.isHidden = true
+        case "loading_model":
+            subtitleLabel.stringValue = "正在唤醒本地语音模型…"
+            setPillTitle(primaryActionBtn, "取消", weight: .semibold)
+            secondaryActionBtn.isHidden = true
+        case "awaiting_cloud_confirm":
+            subtitleLabel.stringValue = "\(state.engineBadge) · 预计 \(state.estimatedSpokenChars) 字，命中缓存可复用。" + (state.paidCloud ? "\n\(state.cloudPrefetchMode.description)" : "")
+            setPillTitle(primaryActionBtn, "继续云端朗读", weight: .semibold)
+            secondaryActionBtn.isHidden = false
+            setPillTitle(secondaryActionBtn, "取消", weight: .medium)
+        case "finished_reply":
+            subtitleLabel.stringValue = state.partialWarning
+                ? "本条已获取部分已读完（可能还有折叠/未加载内容）"
+                : "本条回复已读完"
+            setPillTitle(primaryActionBtn, "再听一遍", weight: .semibold)
+            secondaryActionBtn.isHidden = !state.hasNextReply
+            setPillTitle(secondaryActionBtn, "继续读下一条回复", weight: .medium)
+        case "error":
+            subtitleLabel.stringValue = state.errorMessage ?? "朗读遇到错误，已暂停。"
+            if state.errorCode == "ax_permission_denied" {
+                setPillTitle(primaryActionBtn, "打开辅助功能设置", weight: .semibold)
                 secondaryActionBtn.isHidden = false
-                setPillTitle(secondaryActionBtn, "取消", weight: .medium)
-            case "finished_reply":
-                subtitleLabel.stringValue = state.partialWarning
-                    ? "本条已获取部分已读完（可能还有折叠/未加载内容）"
-                    : "本条回复已读完"
-                setPillTitle(primaryActionBtn, "再听一遍", weight: .semibold)
-                secondaryActionBtn.isHidden = !state.hasNextReply
-                setPillTitle(secondaryActionBtn, "继续读下一条回复", weight: .medium)
-            case "error":
-                subtitleLabel.stringValue = state.errorMessage ?? "朗读遇到错误，已暂停。"
-                if state.errorCode == "ax_permission_denied" {
-                    setPillTitle(primaryActionBtn, "打开辅助功能设置", weight: .semibold)
-                    secondaryActionBtn.isHidden = false
-                    setPillTitle(secondaryActionBtn, "读剪贴板", weight: .medium)
-                } else if state.canRetry {
-                    setPillTitle(primaryActionBtn, ["uncertain_billing", "succeeded_but_decode_failed"].contains(state.errorCode ?? "") ? "重新请求这句" : "重试", weight: .semibold)
-                    secondaryActionBtn.isHidden = !state.canSkip
-                    setPillTitle(secondaryActionBtn, "跳过这句", weight: .medium)
-                } else if state.canReadClipboard {
-                    setPillTitle(primaryActionBtn, "读剪贴板", weight: .semibold)
-                    secondaryActionBtn.isHidden = true
-                } else {
-                    setPillTitle(primaryActionBtn, "知道了", weight: .semibold)
-                    secondaryActionBtn.isHidden = true
-                }
-            default:
-                let clause = state.currentClause.isEmpty ? "准备就绪" : state.currentClause
-                subtitleLabel.stringValue = clause
-                if state.partialWarning {
-                    statusBanner.isHidden = false
-                    statusBanner.stringValue = "仅获取到部分正文"
-                } else if let hint = state.errorMessage, !hint.isEmpty {
-                    statusBanner.isHidden = false
-                    statusBanner.stringValue = hint
-                }
-            }
-
-            let isPlaying = state.status == "playing"
-            let canPlayPause = ["playing", "paused"].contains(state.status)
-            // Only show the primary Play/Pause pill when playback is active/paused so contextual
-            // states (extracting/loading/finished/confirm/error) never show a dim disabled blue pill.
-            playPauseBtn.isHidden = !canPlayPause
-            playPauseBtn.attributedTitle = attributed(isPlaying ? "暂停" : "继续", color: .white, size: 13, weight: .semibold)
-            let canControl = ["playing", "paused", "finished_reply"].contains(state.status)
-            prevBtn.isEnabled = canControl && state.clauseIndex > 0
-            nextBtn.isEnabled = canControl && state.totalClauses > 0 && state.clauseIndex + 1 < state.totalClauses
-            playPauseBtn.isEnabled = canPlayPause
-            stopBtn.isEnabled = state.status != "idle"
-            prevBtn.alphaValue = prevBtn.isEnabled ? 1.0 : 0.4
-            nextBtn.alphaValue = nextBtn.isEnabled ? 1.0 : 0.4
-            stopBtn.alphaValue = stopBtn.isEnabled ? 1.0 : 0.4
-
-            if state.totalClauses > 0 {
-                let shown = min(state.clauseIndex + 1, state.totalClauses)
-                progressLabel.stringValue = "\(shown) / \(state.totalClauses)"
+                setPillTitle(secondaryActionBtn, "读剪贴板", weight: .medium)
+            } else if state.canRetry {
+                setPillTitle(primaryActionBtn, ["uncertain_billing", "succeeded_but_decode_failed"].contains(state.errorCode ?? "") ? "重新请求这句" : "重试", weight: .semibold)
+                secondaryActionBtn.isHidden = !state.canSkip
+                setPillTitle(secondaryActionBtn, "跳过这句", weight: .medium)
+            } else if state.canReadClipboard {
+                setPillTitle(primaryActionBtn, "读剪贴板", weight: .semibold)
+                secondaryActionBtn.isHidden = true
             } else {
-                progressLabel.stringValue = ""
+                setPillTitle(primaryActionBtn, "知道了", weight: .semibold)
+                secondaryActionBtn.isHidden = true
+            }
+        default:
+            let clause = state.currentClause.isEmpty ? "准备就绪" : state.currentClause
+            subtitleLabel.stringValue = clause
+            if state.partialWarning {
+                statusBanner.isHidden = false
+                statusBanner.stringValue = "仅获取到部分正文"
+            } else if let hint = state.errorMessage, !hint.isEmpty {
+                statusBanner.isHidden = false
+                statusBanner.stringValue = hint
             }
         }
-    }
 
-    // MARK: - Drag & Edge Snap
+        let isPlaying = state.status == "playing"
+        let canPlayPause = ["playing", "paused"].contains(state.status)
+        // Only show the primary Play/Pause pill when playback is active/paused so contextual
+        // states (extracting/loading/finished/confirm/error) never show a dim disabled blue pill.
+        playPauseBtn.isHidden = !canPlayPause
+        playPauseBtn.attributedTitle = attributed(isPlaying ? "暂停" : "继续", color: .white, size: 13, weight: .semibold)
+        let canControl = ["playing", "paused", "finished_reply"].contains(state.status)
+        prevBtn.isEnabled = canControl && state.clauseIndex > 0
+        nextBtn.isEnabled = canControl && state.totalClauses > 0 && state.clauseIndex + 1 < state.totalClauses
+        playPauseBtn.isEnabled = canPlayPause
+        stopBtn.isEnabled = state.status != "idle"
+        prevBtn.alphaValue = prevBtn.isEnabled ? 1.0 : 0.4
+        nextBtn.alphaValue = nextBtn.isEnabled ? 1.0 : 0.4
+        stopBtn.alphaValue = stopBtn.isEnabled ? 1.0 : 0.4
 
-    private func beginDrag(_ event: NSEvent) {
-        dragStartScreen = NSEvent.mouseLocation
-        dragStartOrigin = panel.frame.origin
-        didDragMove = false
-        refreshCapsuleTimer()
-    }
-
-    private func continueDrag(_ event: NSEvent) {
-        guard let startScreen = dragStartScreen, let startOrigin = dragStartOrigin else { return }
-        let cur = NSEvent.mouseLocation
-        let dx = cur.x - startScreen.x
-        let dy = cur.y - startScreen.y
-        if abs(dx) > 4 || abs(dy) > 4 { didDragMove = true }
-        guard didDragMove else { return }
-        let next = clampOrigin(CGPoint(x: startOrigin.x + dx, y: startOrigin.y + dy), size: panel.frame.size)
-        panel.setFrameOrigin(next)
-    }
-
-    private func finishDrag(_ event: NSEvent) {
-        guard dragStartScreen != nil else { return }
-        dragStartScreen = nil
-        dragStartOrigin = nil
-        defer { refreshCapsuleTimer() }
-        if didDragMove {
-            let cursor = NSEvent.mouseLocation
-            if let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) }) ?? NSScreen.main {
-                anchor = PanelAnchor.snapped(at: cursor, bottom: panel.frame.minY, visible: screen.visibleFrame)
-                anchorScreen = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-                if let anchor { saveOrigin(anchor.orb.origin) }
-                render()
-            }
-            return
-        }
-        guard mode == .orb else { return }
-        if event.clickCount >= 2 && state.status != "idle" {
-            expandPlayer()
-        } else if state.status == "playing" || state.status == "paused" {
-            onAction?("toggle_pause")
-        } else if state.status == "idle" {
-            expandCapsule()
+        if state.totalClauses > 0 {
+            let shown = min(state.clauseIndex + 1, state.totalClauses)
+            progressLabel.stringValue = "\(shown) / \(state.totalClauses)"
         } else {
-            expandPlayer()
+            progressLabel.stringValue = ""
         }
     }
 
-    private func ensureOnScreen() {
-        if dragStartScreen == nil { placePanel(size: panel.frame.size) }
+    private var placingMiniWindow = false
+
+    private func placeMiniWindow() {
+        let screens = NSScreen.screens
+        guard let primary = screens.first?.visibleFrame else { return }
+        let saved = loadOrigin(positionKey)
+        let legacy = saved == nil ? loadOrigin(legacyPositionKey) : nil
+        let frame = MiniWindowPlacement.frame(size: playerSize, savedOrigin: saved ?? legacy,
+                                              legacy: legacy != nil, screens: screens.map { $0.visibleFrame },
+                                              primary: primary)
+        placingMiniWindow = true
+        panel.setFrame(frame, display: panel.isVisible)
+        placingMiniWindow = false
+        if legacy != nil { UserDefaults.standard.set([Double(frame.minX), Double(frame.minY)], forKey: positionKey) }
     }
 
-    private func placePanel(size: CGSize) {
-        let screenKey = NSDeviceDescriptionKey("NSScreenNumber")
-        let orb = anchor?.orb ?? CGRect(origin: panel.frame.origin, size: PanelAnchor.orbSize)
-        let center = CGPoint(x: orb.midX, y: orb.midY)
-        guard let screen = NSScreen.screens.first(where: { ($0.deviceDescription[screenKey] as? NSNumber) == anchorScreen && anchorScreen != nil })
-            ?? NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main else { return }
-        let visible = screen.visibleFrame
-        let nextAnchor = PanelAnchor(orb: orb, visible: visible)
-        anchor = nextAnchor
-        anchorScreen = screen.deviceDescription[screenKey] as? NSNumber
-        let symbol = nextAnchor.left ? "chevron.left" : "chevron.right"
-        foldBtn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "收起为悬浮球")
-        let frame = nextAnchor.frame(size: size, visible: visible)
-        if panel.frame != frame {
-            let folding = mode == .orb && panel.frame.size == capsuleSize && panel.isVisible
-            panel.setFrame(frame, display: true,
-                           animate: folding && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        }
+    @objc private func saveMiniWindowPosition() {
+        guard panel.isVisible, !placingMiniWindow else { return }
+        UserDefaults.standard.set([Double(panel.frame.minX), Double(panel.frame.minY)], forKey: positionKey)
     }
 
-    private var dismissal: CapsuleDismissal {
-        CapsuleDismissal(mode: mode, idle: state.status == "idle", visible: panel.isVisible,
-                         hovering: panel.frame.contains(NSEvent.mouseLocation), dragging: dragStartScreen != nil,
-                         menuOpen: menuDepth > 0 || selectionMenuOpen)
-    }
-
-    private func refreshCapsuleTimer() {
-        capsuleTimer.update(enabled: dismissal.startsTimer) { [weak self] in
-            guard let self else { return }
-            if self.dismissal.startsTimer { self.collapseToOrb() }
-        }
+    private func loadOrigin(_ key: String) -> CGPoint? {
+        guard let coordinates = UserDefaults.standard.array(forKey: key) as? [Double], coordinates.count == 2,
+              coordinates.allSatisfy({ $0.isFinite }) else { return nil }
+        return CGPoint(x: coordinates[0], y: coordinates[1])
     }
 
     private func installDismissalMonitors() {
@@ -824,11 +635,9 @@ public final class QuickReadFloatingPanelController: NSObject {
                 guard let self else { return }
                 if name == NSMenu.didBeginTrackingNotification {
                     self.menuDepth += 1
-                    self.refreshCapsuleTimer()
                 } else {
                     DispatchQueue.main.async {
                         self.menuDepth = max(0, self.menuDepth - 1)
-                        self.refreshCapsuleTimer()
                     }
                 }
             })
@@ -838,63 +647,17 @@ public final class QuickReadFloatingPanelController: NSObject {
     private func handleDismissal(_ event: NSEvent) -> Bool {
         if event.type == .keyDown {
             guard event.keyCode == 53, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return false }
-            switch CapsuleDismissal.escape(menu: dismissal.menuOpen, result: resultIsTemporary(),
-                                           toolbar: bubblePanel.isVisible, capsule: mode == .capsule && panel.isVisible) {
-            case .menu, .none: return false
-            case .result: closeTemporaryResult()
-            case .toolbar: hideSelectionBubble()
-            case .capsule: collapseToOrb()
-            }
-            return true
+            guard menuDepth == 0, !selectionMenuOpen else { return false }
+            if resultIsTemporary() { closeTemporaryResult(); return true }
+            if bubblePanel.isVisible { hideSelectionBubble(); return true }
+            return false
         }
         let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
-        let ownPanel = containsOwnPanelPoint(point)
-        if !dismissal.menuOpen && !containsTemporaryResultPoint(point) { closeTemporaryResult() }
-        if dismissal.shouldCollapse(onOwnedPanel: ownPanel) { collapseToOrb() }
+        if menuDepth == 0 && !selectionMenuOpen && !containsTemporaryResultPoint(point) { closeTemporaryResult() }
         return false
     }
 
-    private func clampOrigin(_ origin: CGPoint, size: NSSize) -> CGPoint {
-        let screens = NSScreen.screens
-        let targetScreen = screens.first(where: { $0.frame.contains(CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)) })
-            ?? NSScreen.main
-            ?? screens.first
-        guard let vf = targetScreen?.visibleFrame else { return origin }
-        let pad: CGFloat = 10
-        let x = min(max(vf.minX + pad, origin.x), max(vf.minX + pad, vf.maxX - size.width - pad))
-        let y = min(max(vf.minY + pad, origin.y), max(vf.minY + pad, vf.maxY - size.height - pad))
-        return CGPoint(x: x, y: y)
-    }
-
-    private static func defaultOrigin(size: NSSize) -> CGPoint {
-        guard let vf = NSScreen.main?.visibleFrame else { return CGPoint(x: 100, y: 200) }
-        return CGPoint(x: vf.maxX - size.width - 16, y: vf.midY - size.height / 2)
-    }
-
-    private func saveOrigin(_ pt: CGPoint) {
-        UserDefaults.standard.set([Double(pt.x), Double(pt.y)], forKey: positionKey)
-    }
-
-    private func loadSavedOrigin() -> CGPoint? {
-        guard let arr = UserDefaults.standard.array(forKey: positionKey) as? [Double], arr.count == 2 else {
-            return nil
-        }
-        return CGPoint(x: arr[0], y: arr[1])
-    }
-
     // MARK: - Actions
-
-    @objc private func handleReadSelectionClick() {
-        mode = .player
-        render()
-        onAction?("read_selection")
-    }
-
-    @objc private func handleReadFromHereClick() {
-        mode = .player
-        render()
-        onAction?("read_from_here")
-    }
 
     @objc private func handlePrevClick() { onAction?("prev_clause") }
     @objc private func handlePlayPauseClick() {
@@ -905,16 +668,12 @@ public final class QuickReadFloatingPanelController: NSObject {
         }
     }
     @objc private func handleNextClick() { onAction?("next_clause") }
-    @objc private func handleStopClick() {
-        onAction?("stop")
-        mode = .orb
-        render()
-    }
+    @objc private func handleStopClick() { onAction?("stop") }
     @objc private func handleCodeToggleClick() { onAction?("toggle_skip_code") }
     @objc private func handleExpandDrawerClick() { onAction?("open_drawer") }
-    @objc private func handleCollapseClick() {
-        mode = .orb
-        render()
+    @objc private func handleHideClick() {
+        presentation.hide()
+        present()
     }
 
     @objc private func handlePrimaryContextualAction() {
@@ -934,8 +693,6 @@ public final class QuickReadFloatingPanelController: NSObject {
                 onAction?("read_clipboard")
             } else {
                 onAction?("dismiss_error")
-                mode = .orb
-                render()
             }
         default:
             break
@@ -956,27 +713,6 @@ public final class QuickReadFloatingPanelController: NSObject {
             }
         default:
             break
-        }
-    }
-
-    @objc private func handleMoreMenuClick() {
-        let menu = NSMenu()
-        menu.addItem(withTitle: "收起为悬浮球", action: #selector(handleCollapseClick), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "读剪贴板", action: #selector(menuReadClipboard), keyEquivalent: "").target = self
-        menu.addItem(NSMenuItem.separator())
-        let voiceItem = menu.addItem(withTitle: "切换音色", action: nil, keyEquivalent: "")
-        voiceItem.submenu = buildVoicesSubmenu()
-        let bubbleItem = menu.addItem(withTitle: "划词浮标", action: nil, keyEquivalent: "")
-        bubbleItem.submenu = buildBubbleSubmenu()
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: "打开 Readest Voice 主窗口", action: #selector(menuOpenMain), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "隐藏悬浮球", action: #selector(menuHideOrb), keyEquivalent: "").target = self
-        menuDepth += 1
-        refreshCapsuleTimer()
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: moreBtn.bounds.height), in: moreBtn)
-        DispatchQueue.main.async {
-            self.menuDepth = max(0, self.menuDepth - 1)
-            self.refreshCapsuleTimer()
         }
     }
 
@@ -1027,26 +763,8 @@ public final class QuickReadFloatingPanelController: NSObject {
         return menu
     }
 
-    private func buildBubbleSubmenu() -> NSMenu {
-        let menu = NSMenu()
-        let options: [(String, String)] = [
-            ("off", "关闭"),
-            ("all_apps", "所有支持的应用"),
-            ("ai_apps_only", "仅 AI 应用"),
-        ]
-        for (val, label) in options {
-            let item = NSMenuItem(title: label, action: #selector(menuPickBubbleMode(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = val
-            item.state = state.selectionBubbleMode == val ? .on : .off
-            menu.addItem(item)
-        }
-        return menu
-    }
-
-    @objc private func menuReadClipboard() { onAction?("read_clipboard") }
     @objc private func menuOpenMain() { onOpenMainWindow?() }
-    @objc private func menuHideOrb() { onAction?("hide_orb") }
+
     @objc private func menuPickSpeed(_ sender: NSMenuItem) {
         if let r = sender.representedObject as? Double { onSetRate?(r) }
     }
@@ -1055,12 +773,6 @@ public final class QuickReadFloatingPanelController: NSObject {
             onSelectVoice?(pair[0], pair[1])
         }
     }
-    @objc private func menuPickBubbleMode(_ sender: NSMenuItem) {
-        if let mode = sender.representedObject as? String { onSetBubbleMode?(mode) }
-    }
-
-    // MARK: - Styling Helpers
-
     private func setPillTitle(_ btn: NSButton, _ title: String, size: CGFloat = 12, weight: NSFont.Weight = .medium) {
         let attr = attributed(title, color: .white, size: size, weight: weight)
         btn.attributedTitle = attr
@@ -1142,60 +854,6 @@ public final class QuickReadFloatingPanelController: NSObject {
             .font: NSFont.systemFont(ofSize: size, weight: weight),
         ])
     }
-}
-
-private final class OrbGlyphButton: NSButton {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
-private final class OrbDragView: NSView {
-    var onMouseDown: ((NSEvent) -> Void)?
-    var onMouseDragged: ((NSEvent) -> Void)?
-    var onMouseUp: ((NSEvent) -> Void)?
-    var onHoverChange: (() -> Void)?
-    private var tracking: NSTrackingArea?
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        let hit = super.hitTest(point)
-        return hit is NSStackView ? self : hit
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        guard onHoverChange != nil else { return }
-        let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited],
-                                  owner: self, userInfo: nil)
-        addTrackingArea(area)
-        tracking = area
-    }
-
-    override func mouseEntered(with event: NSEvent) { onHoverChange?() }
-    override func mouseExited(with event: NSEvent) { onHoverChange?() }
-
-    override func mouseDown(with event: NSEvent) { onMouseDown?(event) }
-    override func mouseDragged(with event: NSEvent) { onMouseDragged?(event) }
-    override func mouseUp(with event: NSEvent) { onMouseUp?(event) }
-}
-
-private final class SelectionBarButton: NSButton {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeAlways], owner: self))
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        wantsLayer = true
-        layer?.cornerRadius = 7
-        layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.09).cgColor
-    }
-
-    override func mouseExited(with event: NSEvent) { layer?.backgroundColor = nil }
 }
 
 private final class FeedbackButton: NSButton {
@@ -1323,19 +981,32 @@ final class SelectionBubbleContainerView: NSView {
     func setEnabledActions(_ keys: [String]) {
         let normalized = QuickReadSettings.normalizeSelectionBubbleActions(keys)
         enabledActionKeys = normalized
-        let enabledTags = Set(normalized.compactMap { SelectionAction(settingKey: $0)?.rawValue })
+        limitVisibleActions(to: normalized.count)
+        if copied && items[SelectionAction.copy.rawValue].isHidden { setCopied(false) }
+    }
+
+    var actionWidths: [CGFloat] {
+        let more = items[SelectionAction.more.rawValue]
+        var widths = [10 + more.itemWidth]
+        for key in enabledActionKeys {
+            guard let action = SelectionAction(settingKey: key), let previous = widths.last else { continue }
+            widths.append(previous + items[action.rawValue].itemWidth + (widths.count == 1 ? 11 : 2))
+        }
+        return widths
+    }
+
+    func limitVisibleActions(to count: Int) {
+        let enabledTags = Set(enabledActionKeys.prefix(count).compactMap { SelectionAction(settingKey: $0)?.rawValue })
         for item in items {
             item.isHidden = item.actionTag != SelectionAction.more.rawValue && !enabledTags.contains(item.actionTag)
-        }
-        if copied && items[SelectionAction.copy.rawValue].isHidden {
-            setCopied(false)
         }
     }
 
     @discardableResult func layoutItems(height: CGFloat = 38) -> CGFloat {
         var x: CGFloat = 5
+        divider.isHidden = !items.contains { !$0.isHidden && $0.actionTag != SelectionAction.more.rawValue }
         for item in items where !item.isHidden {
-            if item.actionTag == SelectionAction.more.rawValue {
+            if item.actionTag == SelectionAction.more.rawValue && !divider.isHidden {
                 divider.frame = NSRect(x: x + 4, y: 12, width: 1, height: 14)
                 x += 9
             }

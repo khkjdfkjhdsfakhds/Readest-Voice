@@ -50,7 +50,7 @@ private final class QuickReadMacRuntime: NSObject {
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.recordExternalApp() }
         panelController.setSelectionBubbleActions(settings.selectionBubbleActions)
-        panelController.showInitialIfNeeded(orbVisible: settings.orbVisible)
+        panelController.start()
     }
 
     func setCallback(_ cb: QuickReadEventCallback?) {
@@ -61,12 +61,26 @@ private final class QuickReadMacRuntime: NSObject {
 
     func setRequestState(id: String, seq: UInt64, lifecycle: String) {
         requestLock.lock()
-        defer { requestLock.unlock() }
-        guard seq >= requestSeq else { return }
+        guard seq >= requestSeq else { requestLock.unlock(); return }
         requestId = id
         requestSeq = seq
         requestLifecycle = lifecycle
-        if lifecycle == "cancelled" { axExtractor.clearCachedTurns() }
+        requestLock.unlock()
+        if lifecycle == "cancelled" {
+            axExtractor.clearCachedTurns()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.panelController.invalidate(requestId: id, stateSeq: seq)
+                self.rebuildStatusBarMenu()
+            }
+        }
+    }
+
+    private func isCurrentPanelState(_ state: QuickReadPanelState) -> Bool {
+        requestLock.lock()
+        defer { requestLock.unlock() }
+        return requestId == state.requestId && requestSeq == state.stateSeq &&
+            (requestLifecycle != "cancelled" || state.lifecycle == "cancelled")
     }
 
     private func acceptsRequest(_ id: String, activeOnly: Bool = false) -> Bool {
@@ -82,12 +96,11 @@ private final class QuickReadMacRuntime: NSObject {
         }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            guard decoded.stateSeq >= self.currentState.stateSeq else { return }
+            guard self.isCurrentPanelState(decoded) else { return }
             var state = decoded
-            state.orbVisible = self.settings.orbVisible
             state.selectionBubbleMode = self.settings.selectionBubbleMode
+            guard self.panelController.updateState(state) else { return }
             self.currentState = state
-            self.panelController.updateState(state)
             self.rebuildStatusBarMenu()
         }
     }
@@ -100,7 +113,7 @@ private final class QuickReadMacRuntime: NSObject {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.settings = decoded
-            self.panelController.setOrbVisible(decoded.orbVisible)
+            self.panelController.loadSettings()
             self.panelController.setSelectionBubbleActions(decoded.selectionBubbleActions)
             self.selectionBubbleMonitor?.configure(decoded)
             self.rebuildStatusBarMenu()
@@ -125,6 +138,11 @@ private final class QuickReadMacRuntime: NSObject {
             return "[]"
         }
         return str
+    }
+
+    private func requestCapture(_ mode: QuickReadMode) {
+        let privacy = QuickReadSourcePrivacy(mode == .clipboard ? .clipboard : .unknown)
+        emit(QuickReadNativeEvent(event: "trigger_requested", action: mode.rawValue, sourcePrivacy: privacy))
     }
 
     func triggerMode(requestId: String, mode: QuickReadMode, explicitServiceText: String? = nil) {
@@ -221,15 +239,11 @@ private final class QuickReadMacRuntime: NSObject {
             guard let self = self else { return }
             switch action {
             case "read_selection":
-                self.emit(QuickReadNativeEvent(event: "trigger_requested", action: "selection"))
+                self.requestCapture(.selection)
             case "read_from_here":
-                self.emit(QuickReadNativeEvent(event: "trigger_requested", action: "from_here"))
+                self.requestCapture(.fromHere)
             case "read_clipboard":
-                self.emit(QuickReadNativeEvent(event: "trigger_requested", action: "clipboard"))
-            case "hide_orb":
-                self.settings.orbVisible = false
-                self.panelController.setOrbVisible(false)
-                self.emit(QuickReadNativeEvent(event: "setting_changed", settingKey: "orbVisible", settingValue: "false"))
+                self.requestCapture(.clipboard)
             default:
                 self.emit(QuickReadNativeEvent(event: "control", action: action, requestId: self.currentState.requestId))
             }
@@ -239,12 +253,6 @@ private final class QuickReadMacRuntime: NSObject {
         }
         panelController.onSetRate = { [weak self] rate in
             self?.emit(QuickReadNativeEvent(event: "set_rate", rate: rate))
-        }
-        panelController.onSetBubbleMode = { [weak self] mode in
-            guard let self = self else { return }
-            self.settings.selectionBubbleMode = mode
-            self.selectionBubbleMonitor?.configure(self.settings)
-            self.emit(QuickReadNativeEvent(event: "setting_changed", settingKey: "selectionBubbleMode", settingValue: mode))
         }
         panelController.onOpenAccessibilitySettings = {
             AXExtractor.openAccessibilitySettings()
@@ -259,9 +267,9 @@ private final class QuickReadMacRuntime: NSObject {
             guard let self = self else { return }
             switch action {
             case "read_selection":
-                self.emit(QuickReadNativeEvent(event: "trigger_requested", action: "selection"))
+                self.requestCapture(.selection)
             case "read_from_here":
-                self.emit(QuickReadNativeEvent(event: "trigger_requested", action: "from_here"))
+                self.requestCapture(.fromHere)
             case "toggle_pause", "stop":
                 self.emit(QuickReadNativeEvent(event: "control", action: action))
             default:
@@ -295,7 +303,7 @@ private final class QuickReadMacRuntime: NSObject {
 
         selectionBubbleMonitor = SelectionBubbleMonitor(
             extractor: axExtractor,
-            show: { [weak self] in self?.panelController.showSelectionBubble(snapshot: $0) },
+            show: { [weak self] in self?.panelController.showSelectionBubble(snapshot: $0, unknownRetries: $1) ?? .hide },
             hide: { [weak self] in self?.panelController.hideSelectionBubble() },
             containsPanel: { [weak self] in self?.panelController.containsOwnPanelPoint($0) ?? false }
         )
@@ -315,7 +323,8 @@ private final class QuickReadMacRuntime: NSObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
                 if self?.pendingSelection?.0 == token { self?.pendingSelection = nil }
             }
-            emit(QuickReadNativeEvent(event: "trigger_requested", action: action == .selection ? "selection" : "from_here", selectionToken: token))
+            emit(QuickReadNativeEvent(event: "trigger_requested", action: action == .selection ? "selection" : "from_here",
+                                      selectionToken: token, sourcePrivacy: snapshot.sourcePrivacy))
         case .explain, .translate, .summarize:
             switch QuickActionRouter.route(action, text: snapshot.text, templates: settings.geminiPromptTemplates) {
             case .translation(let direction): showTranslation(snapshot, direction: direction)
@@ -382,7 +391,8 @@ private final class QuickReadMacRuntime: NSObject {
         guard QuickTranslation.resultTextIsValid(text) else {
             emit(QuickReadNativeEvent(event: "extracted", payload: QuickReadTriggerPayload(
                 requestId: requestId, mode: .selection, sourceKind: .none, sourceBundleId: "",
-                sourceAppName: "", extractorName: "quick_result", errorCode: "empty_text"
+                sourceAppName: "", extractorName: "quick_result", privacy: QuickReadSourcePrivacy(.quickResult, parent: parent),
+                errorCode: "empty_text"
             )))
             return
         }
@@ -423,19 +433,11 @@ private final class QuickReadMacRuntime: NSObject {
                                     selectionBounds: selection.bounds, mouseLocation: selection.cursor,
                                     pasteboardChangeCount: 0, capturedAt: selection.capturedAt)
         source.capturedSelectionRange = selection.selectedRange
+        source.sourcePrivacy = selection.sourcePrivacy
         axExtractor.extractAsync(snapshot: source, mode: mode, clipboardTracker: clipboardTracker, verifyFrontmost: false) { [weak self] payload in
             self?.emit(QuickReadNativeEvent(event: "extracted", payload: payload))
         }
     }
-
-    func revealOrb() {
-        settings.orbVisible = true
-        panelController.revealOrb()
-        rebuildStatusBarMenu()
-        emit(QuickReadNativeEvent(event: "setting_changed", settingKey: "orbVisible", settingValue: "true"))
-    }
-
-    func ensureOrbVisible() { panelController.ensureOrbVisible() }
 
     private func setupStatusBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -456,8 +458,6 @@ private final class QuickReadMacRuntime: NSObject {
         guard let item = statusItem else { return }
         let menu = NSMenu()
 
-        let reveal = menu.addItem(withTitle: "显示 / 展开悬浮球", action: #selector(menuRevealOrb), keyEquivalent: "")
-        reveal.target = self
         let readSel = NSMenuItem(title: "读这段文字（⌃⇧⌘1）", action: #selector(menuReadSelection), keyEquivalent: "")
         readSel.target = self
         menu.addItem(readSel)
@@ -486,22 +486,9 @@ private final class QuickReadMacRuntime: NSObject {
 
         menu.addItem(NSMenuItem.separator())
 
-        let orbItem = NSMenuItem(
-            title: settings.orbVisible ? "隐藏悬浮球" : "显示悬浮球",
-            action: #selector(menuToggleOrb),
-            keyEquivalent: ""
-        )
-        orbItem.target = self
-        menu.addItem(orbItem)
-
-        if currentState.status != "idle" {
-            let expandPlayerItem = NSMenuItem(
-                title: "展开悬浮播放条",
-                action: #selector(menuExpandPlayer),
-                keyEquivalent: ""
-            )
-            expandPlayerItem.target = self
-            menu.addItem(expandPlayerItem)
+        if panelController.canRestore {
+            menu.addItem(withTitle: QuickReadPanelCopy.showMiniWindow, action: #selector(menuRestoreMiniWindow),
+                         keyEquivalent: "").target = self
         }
 
         let voiceParent = NSMenuItem(title: "快速切换音色", action: nil, keyEquivalent: "")
@@ -545,20 +532,14 @@ private final class QuickReadMacRuntime: NSObject {
         item.menu = menu
     }
 
-    @objc private func menuRevealOrb() { revealOrb() }
-    @objc private func menuReadSelection() { emit(QuickReadNativeEvent(event: "trigger_requested", action: "selection")) }
-    @objc private func menuReadFromHere() { emit(QuickReadNativeEvent(event: "trigger_requested", action: "from_here")) }
-    @objc private func menuReadClipboard() { emit(QuickReadNativeEvent(event: "trigger_requested", action: "clipboard")) }
+    @objc private func menuReadSelection() { requestCapture(.selection) }
+    @objc private func menuReadFromHere() { requestCapture(.fromHere) }
+    @objc private func menuReadClipboard() { requestCapture(.clipboard) }
     @objc private func menuTogglePause() { emit(QuickReadNativeEvent(event: "control", action: "toggle_pause")) }
     @objc private func menuStop() { emit(QuickReadNativeEvent(event: "control", action: "stop")) }
-    @objc private func menuToggleOrb() {
-        settings.orbVisible.toggle()
-        panelController.setOrbVisible(settings.orbVisible)
-        rebuildStatusBarMenu()
-        emit(QuickReadNativeEvent(event: "setting_changed", settingKey: "orbVisible", settingValue: settings.orbVisible ? "true" : "false"))
-    }
-    @objc private func menuExpandPlayer() {
-        panelController.expandPlayer()
+    @objc private func menuRestoreMiniWindow() {
+        guard let id = currentState.requestId, acceptsRequest(id) else { return }
+        panelController.restoreMiniWindow()
     }
     @objc private func menuPickVoice(_ sender: NSMenuItem) {
         if let pair = sender.representedObject as? [String], pair.count == 2 {
@@ -705,14 +686,4 @@ public func qr_mac_trigger_selection(_ request: UnsafePointer<CChar>?, _ mode: U
     let id = String(cString: request)
     let value = String(cString: token)
     DispatchQueue.main.async { QuickReadMacRuntime.shared.triggerSelection(requestId: id, mode: kind, token: value) }
-}
-
-@_cdecl("qr_mac_reveal_orb")
-public func qr_mac_reveal_orb() {
-    DispatchQueue.main.async { QuickReadMacRuntime.shared.revealOrb() }
-}
-
-@_cdecl("qr_mac_ensure_orb_visible")
-public func qr_mac_ensure_orb_visible() {
-    DispatchQueue.main.async { QuickReadMacRuntime.shared.ensureOrbVisible() }
 }

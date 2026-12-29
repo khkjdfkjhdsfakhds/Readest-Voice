@@ -31,7 +31,7 @@ export function normalizeQuickReadSettings(raw: unknown): QuickReadSettings {
       ? text
       : defaults.geminiPromptTemplates[name];
   };
-  const bool = (name: 'orbVisible' | 'skipCodeBlocks' | 'earconEnabled' | 'geminiAutoSubmit') =>
+  const bool = (name: 'skipCodeBlocks' | 'earconEnabled' | 'geminiAutoSubmit') =>
     typeof value[name] === 'boolean' ? value[name] : defaults[name];
   const mode = value['selectionBubbleMode'];
   const rawActions = value['selectionBubbleActions'];
@@ -41,7 +41,6 @@ export function normalizeQuickReadSettings(raw: unknown): QuickReadSettings {
   );
   const selectionBubbleActions = SELECTION_BUBBLE_ACTION_KEYS.filter((key) => actionKeys.has(key));
   return {
-    orbVisible: bool('orbVisible'),
     cloudPrefetchMode: isCloudPrefetchMode(value['cloudPrefetchMode'])
       ? value['cloudPrefetchMode']
       : defaults.cloudPrefetchMode,
@@ -134,7 +133,7 @@ export function parseNativeSettingChange(
 ): Partial<QuickReadSettings> | null {
   if (key === 'cloudPrefetchMode' && isCloudPrefetchMode(value))
     return { cloudPrefetchMode: value };
-  if (key === 'orbVisible' || key === 'skipCodeBlocks' || key === 'earconEnabled') {
+  if (key === 'skipCodeBlocks' || key === 'earconEnabled') {
     return value === 'true' || value === 'false' ? { [key]: value === 'true' } : null;
   }
   if (key === 'selectionBubbleMode' && ['off', 'ai_apps_only', 'all_apps'].includes(value)) {
