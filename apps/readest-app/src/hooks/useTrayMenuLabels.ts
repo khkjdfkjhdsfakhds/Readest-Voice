@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import i18n from '@/i18n/i18n';
 import { useEnv } from '@/context/EnvContext';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 
 // Not the useTranslation hook: Providers renders before react-i18next is
 // set up, and that hook changes its hook count once it is, which crashes the
@@ -18,10 +19,12 @@ export function useTrayMenuLabels() {
 
   useEffect(() => {
     if (!appService?.isWindowsApp) return;
+    const voiceLocal = isVoiceAppLocal();
     const update = () => {
-      invoke('set_tray_labels', { show: _('Show Readest'), quit: _('Quit Readest') }).catch(
-        () => {},
-      );
+      invoke('set_tray_labels', {
+        show: _(voiceLocal ? 'Show Readest Voice' : 'Show Readest'),
+        quit: _(voiceLocal ? 'Quit Readest Voice' : 'Quit Readest'),
+      }).catch(() => {});
     };
     update();
     i18n.on('languageChanged', update);

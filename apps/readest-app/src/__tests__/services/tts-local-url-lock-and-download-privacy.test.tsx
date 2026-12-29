@@ -43,7 +43,42 @@ describe('P0-02: Local-only preset baseUrl lock & dispatch enforcement', () => {
     useCustomTTSStore.setState({ services: [], loaded: true });
   });
 
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    delete window.__READEST_VOICE_APP_LOCAL;
+  });
+
+  it('skips automatic macOS hub discovery in Windows Voice with imported services', async () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Windows NT 10.0)');
+    const services = getVoiceLocalTTSPresets();
+    const custom: CustomTTSService = {
+      ...services[0]!,
+      id: 'my-custom',
+      baseUrl: 'https://tts.example.test/v1',
+      model: 'tts-1',
+    };
+    const provider = new OpenAICompatibleSpeechProvider(
+      () => [...services, custom],
+      async () => true,
+    );
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+
+    const voices = await provider.getAllVoices();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://tts.example.test/v1/audio/voices',
+      expect.anything(),
+    );
+    expect(voices.some(({ id }) => id.startsWith('my-custom:'))).toBe(true);
+    expect(provider.inspectServiceState(LOCAL_QWEN3_SERVICE_ID)).toEqual({
+      enabled: true,
+      localOnly: true,
+      offline: true,
+    });
+  });
 
   it.each([
     ['minimax hub route', 'http://127.0.0.1:18765/engines/minimax-turbo/v1'],

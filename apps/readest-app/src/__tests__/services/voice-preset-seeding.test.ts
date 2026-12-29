@@ -47,6 +47,7 @@ const envFor = (fs: FileSystem): EnvConfigType =>
 
 describe('Voice build custom TTS preset seeding and multi-window safety', () => {
   beforeEach(() => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Mac OS X)');
     localStorage.clear();
     vi.unstubAllEnvs();
     delete window.__READEST_VOICE_APP_LOCAL;
@@ -57,8 +58,31 @@ describe('Voice build custom TTS preset seeding and multi-window safety', () => 
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     delete window.__READEST_VOICE_APP_LOCAL;
+  });
+
+  it('starts Windows Voice without loopback presets and preserves an imported offline service', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; ARM64)',
+    );
+    window.__READEST_VOICE_APP_LOCAL = true;
+    const { files, ctx } = makeFs();
+    expect((await loadSettings(ctx)).customTTSServices ?? []).toEqual([]);
+
+    const imported = {
+      id: 'local-qwen3',
+      name: 'Imported Qwen3',
+      baseUrl: 'http://127.0.0.1:18765/engines/qwen3/v1',
+      model: 'qwen3',
+      apiKey: 'local',
+      responseFormat: 'wav',
+      addedAt: 100,
+      updatedAt: 100,
+    };
+    files.set(SETTINGS_FILENAME, JSON.stringify({ customTTSServices: [imported] }));
+    expect((await loadSettings(ctx)).customTTSServices).toEqual([imported]);
   });
 
   it('seeds the 4 canonical local hub presets atomically on first hydrated Voice build startup with placeholder keys only', async () => {

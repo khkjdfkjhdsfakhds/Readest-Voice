@@ -7,7 +7,7 @@ use std::{
 fn main() {
     println!("cargo:rerun-if-changed=../extensions/windows-thumbnail/src");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os == "windows" {
+    if target_os == "windows" && !is_voice_app_local_env() {
         build_windows_thumbnail();
     }
     if target_os == "android" {
@@ -182,12 +182,13 @@ fn read_json_string_field(path: &Path, key: &str) -> Option<String> {
     None
 }
 
-/// Returns true when the build is invoked for the standalone Readest Voice
-/// local macOS fork (`NEXT_PUBLIC_VOICE_APP_LOCAL=true`).
+/// Recognizes both the Voice build flag and a standalone Voice Tauri config.
 fn is_voice_app_local_env() -> bool {
-    env::var("NEXT_PUBLIC_VOICE_APP_LOCAL")
-        .ok()
-        .is_some_and(|v| v == "true")
+    env::var("NEXT_PUBLIC_VOICE_APP_LOCAL").as_deref() == Ok("true")
+        || env::var("TAURI_CONFIG")
+            .ok()
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+            .is_some_and(|config| config["identifier"] == "com.readest.voice.local")
 }
 
 /// Bake Readest Voice / updater-disable flags at compile time via
@@ -198,6 +199,7 @@ fn is_voice_app_local_env() -> bool {
 fn propagate_voice_build_flags() {
     println!("cargo::rustc-check-cfg=cfg(readest_voice_local)");
     println!("cargo:rerun-if-env-changed=NEXT_PUBLIC_VOICE_APP_LOCAL");
+    println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
     println!("cargo:rerun-if-env-changed=READEST_DISABLE_UPDATER");
     let voice_local = is_voice_app_local_env();
     let disable_updater = voice_local

@@ -1028,7 +1028,7 @@ pub fn run() {
             });
 
             #[cfg(any(target_os = "windows", target_os = "linux"))]
-            {
+            if !is_voice_app_local_config(app.config()) {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 let _ = app.deep_link().register_all();
             }
@@ -1492,6 +1492,37 @@ mod tests {
             "com.bilingify.readest",
             Some(&[]),
         ));
+    }
+
+    #[test]
+    fn windows_voice_config_replaces_upstream_shell_integrations() {
+        let overlay: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.windows-voice.conf.json")).unwrap();
+        let config: tauri::Config = serde_json::from_value(overlay.clone()).unwrap();
+        assert_eq!(config.identifier, VOICE_LOCAL_BUNDLE_ID);
+        assert!(super::is_voice_app_local_config(&config));
+        assert!(super::updater_disabled_for_config(&config));
+        assert_eq!(overlay["mainBinaryName"], "readest-voice");
+        assert_eq!(
+            overlay["build"]["beforeBuildCommand"],
+            "pnpm build:voice-frontend"
+        );
+        assert_eq!(overlay["bundle"]["targets"], serde_json::json!(["nsis"]));
+        assert_eq!(overlay["bundle"]["createUpdaterArtifacts"], false);
+        assert_eq!(overlay["bundle"]["resources"], serde_json::json!([]));
+        assert_eq!(overlay["bundle"]["fileAssociations"], serde_json::json!([]));
+        assert_eq!(
+            overlay["bundle"]["windows"]["nsis"]["installerHooks"],
+            "nsis/installer-hooks.voice.nsh"
+        );
+        assert_eq!(
+            overlay["plugins"]["deep-link"]["desktop"]["schemes"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            overlay["plugins"]["updater"],
+            serde_json::json!({ "pubkey": "", "endpoints": [] })
+        );
     }
 
     #[test]

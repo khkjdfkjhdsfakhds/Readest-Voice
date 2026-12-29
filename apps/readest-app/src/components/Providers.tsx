@@ -22,6 +22,7 @@ import { useDefaultIconSize } from '@/hooks/useResponsiveSize';
 import { useBackgroundTexture } from '@/hooks/useBackgroundTexture';
 import { useEinkMode } from '@/hooks/useEinkMode';
 import { getLocale, getOSPlatform } from '@/utils/misc';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { getDirFromLanguage } from '@/utils/rtl';
 import { getAndroidPatchedViewportContent } from '@/utils/viewport';
 import {
@@ -72,6 +73,7 @@ const finalizeTelemetryDecision = ({
   isNewUser: boolean;
   onShowPrompt: () => void;
 }) => {
+  if (isVoiceAppLocal()) return;
   const existing = getTelemetryDecision();
   if (existing === 'pending') {
     onShowPrompt();

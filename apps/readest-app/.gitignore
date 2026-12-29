@@ -41,6 +41,7 @@ Entitlements*.plist
 
 # local confs
 tauri.*.conf.json
+!tauri.windows-voice.conf.json
 # tracked exception: the direct-distribution iCloud overlay ships in the repo
 !tauri.macos-nonestore.conf.json
 # tracked exception: standalone Readest Voice local macOS bundle overlay

@@ -1,7 +1,25 @@
 import posthog, { type CaptureResult } from 'posthog-js';
 import { afterEach, expect, it, vi } from 'vitest';
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  delete window.__READEST_VOICE_APP_LOCAL;
+});
+
+it('skips PostHog in Windows Voice even with production consent', async () => {
+  vi.stubEnv('NODE_ENV', 'production');
+  vi.stubEnv('NEXT_PUBLIC_POSTHOG_KEY', 'phc_test');
+  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Windows NT 10.0)');
+  window.__READEST_VOICE_APP_LOCAL = true;
+  localStorage.setItem('readest-telemetry-decision', 'opt-in');
+  const init = vi.spyOn(posthog, 'init');
+
+  const { initPostHog } = await import('@/context/PHContext');
+  initPostHog();
+
+  expect(init).not.toHaveBeenCalled();
+});
 
 it('sends page addresses without what comes after the path', async () => {
   vi.stubEnv('NODE_ENV', 'production');

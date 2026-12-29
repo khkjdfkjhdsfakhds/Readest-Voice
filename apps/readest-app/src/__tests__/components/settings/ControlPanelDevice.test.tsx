@@ -134,6 +134,7 @@ afterEach(() => {
   platform.isMobileApp = false;
   platform.hasOrientationLock = false;
   platform.systemDictionary = false;
+  delete window.__READEST_VOICE_APP_LOCAL;
   vi.mocked(invoke).mockReset();
 });
 
@@ -143,6 +144,18 @@ const thumbnailSwitch = () =>
   )!;
 
 describe('Windows Explorer thumbnail preference (#7206)', () => {
+  it('hides Explorer thumbnails in Windows Voice and keeps the tray settings', async () => {
+    window.__READEST_VOICE_APP_LOCAL = true;
+    platform.isWindowsApp = true;
+    vi.mocked(invoke).mockResolvedValue({ trayIcon: false });
+    render(<ControlPanel bookKey='test' onRegisterReset={() => {}} />);
+    await screen.findByText('Show Tray Icon');
+    expect(screen.queryByText('Use Readest for File Explorer thumbnails')).toBeNull();
+    expect(screen.queryByText('Help improve Readest')).toBeNull();
+    expect(invoke).toHaveBeenCalledWith('get_tray_settings');
+    expect(invoke).not.toHaveBeenCalledWith('get_explorer_thumbnails_enabled');
+  });
+
   it('is hidden outside the Windows app and does not query the registry', () => {
     render(<ControlPanel bookKey='test' onRegisterReset={() => {}} />);
     expect(screen.queryByText('Use Readest for File Explorer thumbnails')).toBeNull();

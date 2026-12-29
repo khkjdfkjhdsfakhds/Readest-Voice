@@ -5,7 +5,7 @@ declare global {
 }
 
 /**
- * Whether this build/runtime is the standalone Readest Voice local macOS fork.
+ * Whether this build/runtime is standalone Readest Voice.
  *
  * Baked at build time via `NEXT_PUBLIC_VOICE_APP_LOCAL=true` (and mirrored by
  * Rust's init script `window.__READEST_VOICE_APP_LOCAL` in packaged builds).

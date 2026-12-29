@@ -4,19 +4,30 @@ use winreg::{
     RegKey,
 };
 
+use super::tray::PREFERENCE_KEY;
+
 const PROVIDER: &str = "{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}";
 const THUMBNAIL_HANDLER: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
 const EXTENSIONS: [&str; 9] = [
     "epub", "mobi", "azw", "azw3", "kf8", "fb2", "cbz", "cbr", "pdf",
 ];
-const PREFERENCE_KEY: &str = r"Software\Readest";
 const PREFERENCE_VALUE: &str = "ExplorerThumbnails";
 
 pub(super) fn get_explorer_thumbnails_enabled() -> Result<bool, String> {
+    if cfg!(readest_voice_local) {
+        return Ok(false);
+    }
     get_enabled(&RegKey::predef(HKEY_CURRENT_USER)).map_err(|err| err.to_string())
 }
 
 pub(super) fn set_explorer_thumbnails_enabled(enabled: bool) -> Result<(), String> {
+    if cfg!(readest_voice_local) {
+        return if enabled {
+            Err("File Explorer thumbnails are unavailable in Readest Voice.".into())
+        } else {
+            Ok(())
+        };
+    }
     set_enabled(
         &RegKey::predef(HKEY_CURRENT_USER),
         &RegKey::predef(HKEY_CLASSES_ROOT),

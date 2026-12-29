@@ -1,11 +1,18 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { invoke } from '@tauri-apps/api/core';
 import type { ViewSettings } from '@/types/book';
+
+vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tauri-apps/api/core')>()),
+  invoke: vi.fn().mockRejectedValue(new Error('Native bridge unavailable in tests')),
+}));
 
 const state = vi.hoisted(() => ({
   uiLocale: 'ja',
   localMac: false,
+  localWindows: false,
   viewSettings: {
     ttsMediaMetadata: 'sentence',
     ttsPlayerStyle: 'full',
@@ -34,15 +41,17 @@ vi.mock('@/hooks/useTranslation', () => ({
 vi.mock('@/utils/misc', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/utils/misc')>()),
   getLocale: () => state.uiLocale,
-  getOSPlatform: () => (state.localMac ? 'macos' : 'linux'),
+  getOSPlatform: () => (state.localMac ? 'macos' : state.localWindows ? 'windows' : 'linux'),
 }));
 
 vi.mock('@/services/environment', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/environment')>()),
-  isTauriAppPlatform: () => state.localMac,
+  isTauriAppPlatform: () => state.localMac || state.localWindows,
 }));
 
-vi.mock('@/utils/voiceApp', () => ({ isVoiceAppLocal: () => state.localMac }));
+vi.mock('@/utils/voiceApp', () => ({
+  isVoiceAppLocal: () => state.localMac || state.localWindows,
+}));
 
 vi.mock('@/context/EnvContext', () => ({
   useEnv: () => ({ envConfig: {} }),
@@ -132,6 +141,23 @@ import { playVoicePreview } from '@/services/tts/voicePreview';
 import { useSettingsStore } from '@/store/settingsStore';
 import { TTSUtils } from '@/services/tts/TTSUtils';
 import TTSPanel from '@/components/settings/TTSPanel';
+
+it('keeps Reader TTS settings and hides Quick Read in Windows Voice', async () => {
+  state.localWindows = true;
+  vi.mocked(invoke).mockClear();
+  try {
+    const { container } = render(<TTSPanel bookKey='' onRegisterReset={vi.fn()} />);
+    expect(await screen.findByRole('combobox', { name: 'Player Style' })).toBeTruthy();
+    expect(screen.getByText('Add TTS color')).toBeTruthy();
+    expect(container.querySelector('[data-setting-id="settings.tts.quickRead"]')).toBeNull();
+    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^quick_read_/)]),
+    );
+  } finally {
+    cleanup();
+    state.localWindows = false;
+  }
+});
 
 it('shows the macOS selection toolbar settings and keeps Gemini mini-window copy', async () => {
   state.localMac = true;

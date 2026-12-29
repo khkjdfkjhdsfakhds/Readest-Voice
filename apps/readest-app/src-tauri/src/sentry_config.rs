@@ -12,6 +12,9 @@ pub fn dsn_from_env(raw: Option<&str>) -> Option<&str> {
 
 /// Compile-time Sentry DSN from the `SENTRY_DSN` env var (baked at build time).
 pub fn sentry_dsn() -> Option<&'static str> {
+    if cfg!(readest_voice_local) {
+        return None;
+    }
     dsn_from_env(option_env!("SENTRY_DSN"))
 }
 
@@ -224,6 +227,13 @@ mod tests {
         assert_eq!(dsn_from_env(None), None);
         assert_eq!(dsn_from_env(Some("")), None);
         assert_eq!(dsn_from_env(Some("   ")), None);
+    }
+
+    #[cfg(readest_voice_local)]
+    #[test]
+    fn voice_build_clears_the_baked_dsn_and_disables_sentry() {
+        assert_eq!(option_env!("SENTRY_DSN"), Some(""));
+        assert_eq!(super::sentry_dsn(), None);
     }
 
     #[test]

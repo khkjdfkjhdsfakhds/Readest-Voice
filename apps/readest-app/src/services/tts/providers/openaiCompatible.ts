@@ -10,6 +10,8 @@
 import type { TTSWordBoundary } from '@/libs/edgeTTS';
 import { getAIFetch } from '@/services/ai/utils/httpFetch';
 import type { CustomTTSService } from '@/types/customTTS';
+import { getOSPlatform } from '@/utils/misc';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import {
   assertLocalOnlyDispatchUrl,
   getAmbiguousBillingFailure,
@@ -263,6 +265,17 @@ const requestVoiceList = async (
   force = false,
 ): Promise<ListedVoice[] | null> => {
   const isLocalHub = isLocalTTSHubService(service);
+  // Imported macOS hub services keep their cached voices. An explicit
+  // refresh still lets the user check a compatible local server.
+  if (
+    !force &&
+    isLocalHub &&
+    isVoiceAppLocal() &&
+    typeof navigator !== 'undefined' &&
+    getOSPlatform() === 'windows'
+  ) {
+    return null;
+  }
   const isLocalOnly =
     isLocalOnlyCustomService(service) || !!TTSUtils.isRememberedLocalOnlyService?.(service.id);
   const targetUrl = voicesEndpoint(service, force);

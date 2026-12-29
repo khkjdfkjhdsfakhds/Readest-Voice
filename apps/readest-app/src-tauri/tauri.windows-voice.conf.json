@@ -1,0 +1,30 @@
+{
+  "productName": "Readest Voice",
+  "mainBinaryName": "readest-voice",
+  "identifier": "com.readest.voice.local",
+  "build": {
+    "beforeBuildCommand": "pnpm build:voice-frontend"
+  },
+  "bundle": {
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": false,
+    "resources": [],
+    "fileAssociations": [],
+    "windows": {
+      "nsis": {
+        "installerHooks": "nsis/installer-hooks.voice.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": []
+      }
+    },
+    "updater": {
+      "pubkey": "",
+      "endpoints": []
+    }
+  }
+}

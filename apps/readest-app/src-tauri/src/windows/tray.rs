@@ -25,16 +25,28 @@ use winreg::{
     RegKey,
 };
 
-const PREFERENCE_KEY: &str = r"Software\Readest";
+pub(super) const PREFERENCE_KEY: &str = if cfg!(readest_voice_local) {
+    r"Software\ReadestVoice"
+} else {
+    r"Software\Readest"
+};
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Where Task Manager's Startup apps page records an app turned off there.
 const STARTUP_APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 /// The Run value Tauri's uninstaller deletes (its product name).
-const RUN_VALUE: &str = "Readest";
+const RUN_VALUE: &str = if cfg!(readest_voice_local) {
+    "Readest Voice"
+} else {
+    "Readest"
+};
 /// Marks a launch from the Run value; declared in tauri.conf.json's CLI args.
 const AUTOSTART_ARG: &str = "--autostart";
-const TRAY_ID: &str = "readest";
+const TRAY_ID: &str = if cfg!(readest_voice_local) {
+    "readest-voice"
+} else {
+    "readest"
+};
 const SHOW_ID: &str = "tray-show";
 const QUIT_ID: &str = "tray-quit";
 
@@ -69,7 +81,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> bool {
     });
     app.manage(TrayState {
         settings: Mutex::new(settings),
-        labels: Mutex::new(["Show Readest".into(), "Quit Readest".into()]),
+        labels: Mutex::new([format!("Show {RUN_VALUE}"), format!("Quit {RUN_VALUE}")]),
         quitting: AtomicBool::new(false),
         hidden: AtomicBool::new(false),
     });
@@ -194,7 +206,7 @@ fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let labels = app.state::<TrayState>().labels.lock().unwrap().clone();
     let menu = build_menu(app, &labels)?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Readest")
+        .tooltip(RUN_VALUE)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
@@ -411,6 +423,38 @@ mod tests {
         assert_eq!(read_settings(&user.key).unwrap(), TraySettings::default());
         assert!(user.key.open_subkey(PREFERENCE_KEY).is_err());
         assert!(user.key.open_subkey(RUN_KEY).is_err());
+    }
+
+    #[test]
+    fn tray_preferences_and_startup_leave_the_other_edition_alone() {
+        let (other_preference, other_run) = if cfg!(readest_voice_local) {
+            assert_eq!(
+                (PREFERENCE_KEY, RUN_VALUE, TRAY_ID),
+                (r"Software\ReadestVoice", "Readest Voice", "readest-voice")
+            );
+            (r"Software\Readest", "Readest")
+        } else {
+            assert_eq!(
+                (PREFERENCE_KEY, RUN_VALUE, TRAY_ID),
+                (r"Software\Readest", "Readest", "readest")
+            );
+            (r"Software\ReadestVoice", "Readest Voice")
+        };
+        let user = User::new();
+        let other_settings = user.key.create_subkey(other_preference).unwrap().0;
+        other_settings.set_value("TrayIcon", &1_u32).unwrap();
+        let run = user.key.create_subkey(RUN_KEY).unwrap().0;
+        run.set_value(other_run, &"other-edition.exe").unwrap();
+
+        assert_eq!(read_settings(&user.key).unwrap(), TraySettings::default());
+        write_settings(&user.key, &ALL_ON, Path::new(EXE)).unwrap();
+        write_settings(&user.key, &TraySettings::default(), Path::new(EXE)).unwrap();
+
+        assert_eq!(other_settings.get_value::<u32, _>("TrayIcon").unwrap(), 1);
+        assert_eq!(
+            run.get_value::<String, _>(other_run).unwrap(),
+            "other-edition.exe"
+        );
     }
 
     #[test]

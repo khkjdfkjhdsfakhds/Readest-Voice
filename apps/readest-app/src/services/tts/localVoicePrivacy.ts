@@ -3,6 +3,7 @@ import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils';
 import type { CustomTTSService } from '@/types/customTTS';
 import type { SystemSettings } from '@/types/settings';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
+import { isMacVoiceAppLocal } from '@/utils/macVoiceApp';
 import { SpeechSynthesisFatalError } from './providers/types';
 import { MULTILINGUAL_LANG, type TTSVoice } from './types';
 import { getSampleText, getShortSampleText } from './voicePreviewText';
@@ -152,6 +153,7 @@ export class TTSVoiceFatalError extends SpeechSynthesisFatalError {
   }
 }
 
+/** Preset definitions for the macOS hub. Seeding checks the current platform. */
 export const getVoiceLocalTTSPresets = (): CustomTTSService[] => [
   {
     id: LOCAL_VOXCPM2_SERVICE_ID,
@@ -519,7 +521,7 @@ export const resolveVoicePreviewText = ({
 };
 
 /**
- * Seeds the 4 canonical Readest Voice TTS presets once on Voice builds,
+ * Seeds the TTS presets for this platform once on Voice builds,
  * recording every seeded preset ID in `settings.seededCustomTTSPresetIds` so
  * user deletions never resurrect. Returns `true` when `settings` was mutated.
  */
@@ -529,14 +531,18 @@ export const seedVoiceCustomTTSPresets = (
 ): boolean => {
   if (!isVoiceAppLocal()) return false;
 
+  const presets =
+    options?.isAndroidApp || options?.isMobile
+      ? getVoiceAndroidTTSPresets()
+      : isMacVoiceAppLocal()
+        ? getVoiceLocalTTSPresets()
+        : [];
+  if (!presets.length) return false;
+
   const seeded = new Set(settings.seededCustomTTSPresetIds ?? []);
   const existing = settings.customTTSServices ? [...settings.customTTSServices] : [];
   const existingIds = new Set(existing.map((s) => s.id));
   const deletedIds = settings.customTTSDeletedIds ?? {};
-  const presets =
-    options?.isAndroidApp || options?.isMobile
-      ? getVoiceAndroidTTSPresets()
-      : getVoiceLocalTTSPresets();
   let changed = false;
 
   for (const preset of presets) {

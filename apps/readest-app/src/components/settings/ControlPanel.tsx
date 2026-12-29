@@ -34,6 +34,7 @@ import { DEFAULT_ANNOTATION_TOOLBAR_ITEMS } from '@/utils/annotationToolbar';
 import { canShareText } from '@/utils/share';
 import { useEinkRefreshSupported } from '@/hooks/useEinkRefreshSupported';
 import { optInTelemetry, optOutTelemetry } from '@/utils/telemetry';
+import { isVoiceAppLocal } from '@/utils/voiceApp';
 import KeyboardShortcutsSettings from './KeyboardShortcutsSettings';
 
 // Mirrors `TraySettings` in src-tauri/src/windows/tray.rs.
@@ -111,12 +112,14 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
   const [screenWakeLock, setScreenWakeLock] = useState(settings.screenWakeLock);
   const [autohideCursor, setAutohideCursor] = useState(settings.autohideCursor);
   const [gamepadEnabled, setGamepadEnabled] = useState(settings.gamepadEnabled);
+  const voiceLocal = isVoiceAppLocal();
+  const showExplorerThumbnails = appService?.isWindowsApp && !voiceLocal;
   const [explorerThumbnails, setExplorerThumbnails] = useState(false);
   const [explorerThumbnailsBusy, setExplorerThumbnailsBusy] = useState(true);
   const [explorerThumbnailsError, setExplorerThumbnailsError] = useState(false);
 
   useEffect(() => {
-    if (!appService?.isWindowsApp) return;
+    if (!showExplorerThumbnails) return;
     let cancelled = false;
     invoke<boolean>('get_explorer_thumbnails_enabled')
       .then((enabled) => {
@@ -134,7 +137,7 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
     return () => {
       cancelled = true;
     };
-  }, [appService?.isWindowsApp]);
+  }, [showExplorerThumbnails]);
 
   // Kept in the registry, not settings.json: the shell reads them at launch,
   // before any page loads (#8727).
@@ -943,7 +946,7 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
         />
       </BoxedList>
 
-      {appService?.isWindowsApp && (
+      {showExplorerThumbnails && (
         <div>
           <BoxedList title={_('File Explorer')}>
             <SettingsSwitchRow
@@ -1039,14 +1042,16 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
         />
       </BoxedList>
 
-      <BoxedList title={_('Privacy')} data-setting-id='settings.control.telemetry'>
-        <SettingsSwitchRow
-          label={_('Help improve Readest')}
-          description={isTelemetryEnabled ? _('Sharing anonymized statistics') : ''}
-          checked={isTelemetryEnabled}
-          onChange={toggleTelemetry}
-        />
-      </BoxedList>
+      {!voiceLocal && (
+        <BoxedList title={_('Privacy')} data-setting-id='settings.control.telemetry'>
+          <SettingsSwitchRow
+            label={_('Help improve Readest')}
+            description={isTelemetryEnabled ? _('Sharing anonymized statistics') : ''}
+            checked={isTelemetryEnabled}
+            onChange={toggleTelemetry}
+          />
+        </BoxedList>
+      )}
     </div>
   );
 };
