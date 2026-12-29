@@ -228,15 +228,6 @@ export interface QuickReadPanelState extends QuickReadUsage {
   earconEnabled: boolean;
 }
 
-export interface QuickReadVoiceOption {
-  id: string;
-  engine: string;
-  label: string;
-  localOnly: boolean;
-  isDefault: boolean;
-  isFavorite: boolean;
-}
-
 export interface QuickReadSnapshot extends QuickReadPanelState, QuickReadSourcePrivacy {
   clauses: QuickReadClause[];
   nextReplyKey: string | null;

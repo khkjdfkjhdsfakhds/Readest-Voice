@@ -1,5 +1,6 @@
 'use client';
 
+import { isMacVoiceAppLocal } from '@/utils/macVoiceApp';
 import {
   createContext,
   useState,
@@ -44,6 +45,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const signingOut = useRef(false);
 
   useEffect(() => {
+    if (isMacVoiceAppLocal()) return;
     type Session = { access_token: string; refresh_token: string; user: User };
     // The SDK's latest report, so a device check that answers late can't
     // publish a session that has changed or ended since.
@@ -142,6 +144,14 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const refresh = useCallback(async () => {
     try {
       const { data, error } = await supabase.auth.refreshSession();
+      if (isMacVoiceAppLocal() && !error && data.session && !signingOut.current) {
+        const { access_token, refresh_token, user } = data.session;
+        localStorage.setItem('token', access_token);
+        localStorage.setItem('refresh_token', refresh_token);
+        localStorage.setItem('user', JSON.stringify(user));
+        setToken(access_token);
+        setUser(user);
+      }
       return !error && !!data.session;
     } catch {
       return false;
@@ -171,6 +181,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     // saw the user signed in, so the library kept them signed in (#7726).
     signingOut.current = true;
     localStorage.removeItem('token');
+    localStorage.removeItem('refresh_token');
     localStorage.removeItem('user');
     setToken(null);
     setUser(null);

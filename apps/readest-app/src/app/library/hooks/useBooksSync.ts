@@ -1,3 +1,4 @@
+import { isMacVoiceAppLocal } from '@/utils/macVoiceApp';
 import { useCallback, useEffect, useRef } from 'react';
 import { Book } from '@/types/book';
 import { useSync } from '@/hooks/useSync';
@@ -213,7 +214,7 @@ export const useBooksSync = () => {
   }, [handleAutoSync]);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || isMacVoiceAppLocal()) return;
     handleAutoSync();
   }, [user, library, handleAutoSync]);
 
@@ -226,7 +227,7 @@ export const useBooksSync = () => {
   }, [user, syncBooks, getNewBooks]);
 
   useEffect(() => {
-    if (!user || !useSyncInited || !libraryLoaded) return;
+    if (!user || !useSyncInited || !libraryLoaded || isMacVoiceAppLocal()) return;
     pullLibrary();
   }, [user, useSyncInited, libraryLoaded, pullLibrary]);
 

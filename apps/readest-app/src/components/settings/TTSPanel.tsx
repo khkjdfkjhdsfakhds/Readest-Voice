@@ -41,6 +41,7 @@ import {
   SettingsSwitchRow,
 } from './primitives';
 import CustomTTSServices from './CustomTTSServices';
+import QuickReadVoiceSettings from './QuickReadVoiceSettings';
 import TTSVoicesPage from './TTSVoicesPage';
 import TTSHighlightStyleEditor, { TTSHighlightStyle } from './theme/TTSHighlightStyleEditor';
 
@@ -72,6 +73,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
       ? requestedSubPage.slice('custom-tts'.length).replace(/^:/, '') || null
       : undefined;
   const [showCustomServices, setShowCustomServices] = useState(initialCustomTarget !== undefined);
+  const [customVisit, setCustomVisit] = useState(0);
   const [initialCustomServiceId, setInitialCustomServiceId] = useState<string | null>(
     initialCustomTarget ?? null,
   );
@@ -82,6 +84,12 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
     returnToVoices = null;
   }, []);
   useEffect(() => {
+    if (requestedSubPage === 'quick-read') {
+      setShowVoices(false);
+      setShowCustomServices(false);
+      setRequestedSubPage?.(null);
+      return;
+    }
     if (typeof requestedSubPage !== 'string' || !requestedSubPage.startsWith('custom-tts')) return;
     if (hasPremium) {
       setInitialCustomServiceId(
@@ -89,6 +97,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
       );
       setShowVoices(false);
       setShowCustomServices(true);
+      setCustomVisit((visit) => visit + 1);
     }
     setRequestedSubPage?.(null);
   }, [requestedSubPage, hasPremium, setRequestedSubPage]);
@@ -178,19 +187,19 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   }, []);
 
   useEffect(() => {
-    if (ttsMediaMetadata === viewSettings.ttsMediaMetadata) return;
+    if (ttsMediaMetadata === (viewSettings.ttsMediaMetadata ?? 'sentence')) return;
     saveViewSettings(envConfig, bookKey, 'ttsMediaMetadata', ttsMediaMetadata, false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsMediaMetadata]);
 
   useEffect(() => {
-    if (ttsPlayerStyle === viewSettings.ttsPlayerStyle) return;
+    if (ttsPlayerStyle === (viewSettings.ttsPlayerStyle ?? 'full')) return;
     saveViewSettings(envConfig, bookKey, 'ttsPlayerStyle', ttsPlayerStyle, false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsPlayerStyle]);
 
   useEffect(() => {
-    if (ttsHighlightGranularity === viewSettings.ttsHighlightGranularity) return;
+    if (ttsHighlightGranularity === (viewSettings.ttsHighlightGranularity ?? 'word')) return;
     saveViewSettings(
       envConfig,
       bookKey,
@@ -203,7 +212,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   }, [ttsHighlightGranularity]);
 
   useEffect(() => {
-    if (ttsSkipInlineAnnotations === viewSettings.ttsSkipInlineAnnotations) return;
+    if (ttsSkipInlineAnnotations === (viewSettings.ttsSkipInlineAnnotations ?? false)) return;
     saveViewSettings(
       envConfig,
       bookKey,
@@ -226,6 +235,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
       appService,
       customServices: getEnabledCustomTTSServices,
       customAllowed: hasPremium,
+      offline: isVoiceAppLocal() && getOSPlatform() === 'macos',
     }).then((library) => current && setVoiceLibrary(library));
     return () => {
       current = false;
@@ -234,12 +244,13 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
 
   const refreshDefaultVoiceName = async () => {
     const chosen = TTSUtils.getDefaultVoice(voiceLang);
-    if (!voiceLibrary || !chosen) return setDefaultVoiceName(null);
+    if (!chosen) return setDefaultVoiceName(null);
+    if (!voiceLibrary) return setDefaultVoiceName(chosen.voiceId);
     const voice = (await voiceLibrary.getVoices(voiceLang))
       .filter((group) => group.engine === chosen.engine)
       .flatMap((group) => group.voices)
       .find((v) => v.id === chosen.voiceId);
-    setDefaultVoiceName(voice ? (voice.literalName ? voice.name : _(voice.name)) : null);
+    setDefaultVoiceName(voice ? (voice.literalName ? voice.name : _(voice.name)) : chosen.voiceId);
   };
 
   useEffect(() => {
@@ -331,6 +342,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
     return (
       <div className='w-full'>
         <CustomTTSServices
+          key={customVisit}
           initialServiceId={initialCustomServiceId}
           onBack={() => {
             setInitialCustomServiceId(null);
@@ -413,6 +425,7 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
 
       {showMacQuickRead && (
         <BoxedList title='随手朗读（macOS）' data-setting-id='settings.tts.quickRead'>
+          <QuickReadVoiceSettings />
           <SettingsRow label='划词工具条'>
             <SettingsSelect
               value={quickReadSettings.selectionBubbleMode}

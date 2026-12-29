@@ -17,6 +17,6 @@ for test in "$sources"/Tests/*Test.swift; do
     -target "$(uname -m)-apple-macosx${MACOSX_DEPLOYMENT_TARGET:-13.0}" \
     "$sources"/Sources/*.swift "$test" \
     -framework AppKit -framework ApplicationServices -framework CoreGraphics \
-    -framework CoreAudio -framework Carbon "${weak_frameworks[@]}" -o "$test_dir/$name"
+    -framework AVFoundation -framework CoreAudio -framework Carbon "${weak_frameworks[@]}" -o "$test_dir/$name"
   "$test_dir/$name"
 done

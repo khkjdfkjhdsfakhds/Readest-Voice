@@ -1,5 +1,6 @@
 'use client';
 
+import { isMacVoiceAppLocal } from '@/utils/macVoiceApp';
 import React, { createContext, useContext, useState, useMemo, ReactNode } from 'react';
 import { EnvConfigType } from '../services/environment';
 import { AppService } from '@/types/system';
@@ -35,7 +36,7 @@ export const EnvProvider = ({ children }: { children: ReactNode }) => {
               deviceId: settings.replicaDeviceId,
               cursorStore: createSettingsCursorStore(service),
             });
-            ctx.manager.startAutoSync();
+            if (!isMacVoiceAppLocal()) ctx.manager.startAutoSync();
             startReplicaTransferIntegration(service);
           }
         } catch (err) {

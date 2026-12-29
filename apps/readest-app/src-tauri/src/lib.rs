@@ -746,6 +746,18 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             macos::quick_read::quick_read_ready,
             #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_voice_feedback,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_settings_navigation,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_refresh_local_voices,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_system_voices,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_synthesize_system_speech,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_cancel_system_speech,
+            #[cfg(target_os = "macos")]
             macos::quick_read::quick_read_request_state,
             #[cfg(target_os = "macos")]
             macos::quick_read::quick_read_get_billing_state,

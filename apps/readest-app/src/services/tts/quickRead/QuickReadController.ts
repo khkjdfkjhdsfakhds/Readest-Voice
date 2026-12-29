@@ -3,8 +3,6 @@ import { applyEdgeFade, findSpeechBounds } from '../pcm';
 import { timeStretchInWorker } from '../timeStretchWorker';
 import {
   digestQuickReadIdentity,
-  getCanonicalLocalOnlyBaseUrl,
-  isValidLocalOnlyTargetUrl,
   isUncertainQuickReadBilling,
   quickReadBillingLedger,
   type QuickReadDispatchGate,
@@ -12,22 +10,26 @@ import {
   type QuickReadSpeechTransport,
   type QuickReadBillingState,
   formatLocalTTSError,
-  isLocalOnlyCustomService,
   TTSVoiceFatalError,
 } from '../localVoicePrivacy';
 import {
   CUSTOM_TTS_PROVIDER_ID,
+  customVoiceId,
   LOOPBACK_MAX_LOOKAHEAD_SENTENCES,
   OpenAICompatibleSpeechProvider,
   type QuickReadSpeechObserver,
 } from '../providers/openaiCompatible';
 import { EdgeSpeechProvider } from '../providers/edge';
 import { TTSUtils } from '../TTSUtils';
+import { MacSystemSpeechAdapter } from './MacSystemSpeechAdapter';
 import {
-  assertQuickReadPrivacy,
-  type ResolvedVoiceTarget,
-  resolveVoiceTarget,
-} from '../voicePolicy';
+  MAC_SYSTEM_SPEECH,
+  UNVERSIONED_QUICK_READ_VOICE,
+  QuickReadVoiceCatalog,
+  QuickReadVoiceError,
+  type FrozenQuickReadTarget,
+  type QuickReadVoiceSelection,
+} from './QuickReadVoiceCatalog';
 import {
   WebAudioPlayer,
   type SessionOptions,
@@ -85,13 +87,15 @@ export interface QuickReadAudioDriver {
 }
 
 export type QuickReadSynthesizer = (
-  target: ResolvedVoiceTarget,
+  target: FrozenQuickReadTarget,
   text: string,
   signal: AbortSignal,
 ) => Promise<ArrayBuffer>;
 
 export interface QuickReadControllerOptions {
   getServices: () => CustomTTSService[];
+  voiceCatalog?: QuickReadVoiceCatalog;
+  systemSpeech?: MacSystemSpeechAdapter;
   isCustomAllowed?: () => boolean;
   audioDriver?: QuickReadAudioDriver;
   synthesize?: QuickReadSynthesizer;
@@ -161,7 +165,9 @@ function subscribeToAudio<Audio>(audio: Promise<Audio>, playback: AbortSignal): 
 const defaultTranslate = (key: string) => key;
 
 export class QuickReadController {
-  #getServices: () => CustomTTSService[];
+  #catalog: QuickReadVoiceCatalog;
+  #systemSpeech: MacSystemSpeechAdapter;
+  #unsubscribePreferences: () => void;
   #isCustomAllowed: () => boolean;
   #customProvider: OpenAICompatibleSpeechProvider;
   #edgeProvider: EdgeSpeechProvider;
@@ -213,7 +219,7 @@ export class QuickReadController {
   #rawBlocks: QuickReadTriggerPayload['blocks'] = [];
   #clauses: QuickReadClause[] = [];
   #clauseIndex = 0;
-  #activeTarget: ResolvedVoiceTarget | null = null;
+  #activeTarget: FrozenQuickReadTarget | null = null;
   #rate = 1.0;
   #hasNextReply = false;
   #nextReplyKey: string | null = null;
@@ -241,7 +247,8 @@ export class QuickReadController {
   #synthesisFlights = new Map<string, SynthesisFlight>();
 
   constructor(options: QuickReadControllerOptions) {
-    this.#getServices = options.getServices;
+    this.#catalog = options.voiceCatalog ?? new QuickReadVoiceCatalog(options.getServices);
+    this.#systemSpeech = options.systemSpeech ?? new MacSystemSpeechAdapter();
     this.#isCustomAllowed = options.isCustomAllowed ?? (() => true);
     this.#customProvider = new OpenAICompatibleSpeechProvider(options.getServices, async () =>
       this.#isCustomAllowed(),
@@ -265,14 +272,23 @@ export class QuickReadController {
     this.#clockVerifyMs = options.clockVerifyMs ?? AUDIO_CLOCK_VERIFY_TIMEOUT_MS;
     this.#rate = this.#clampRate(this.#getRate());
 
-    TTSUtils.subscribePreferences?.(() => {
+    this.#unsubscribePreferences = TTSUtils.subscribePreferences(() => {
       this.#audio.setVolume(TTSUtils.getVolume?.() ?? 1);
-      if (this.#status === 'idle') {
-        const refreshed = resolveVoiceTarget(this.#getServices());
-        if (refreshed) this.#activeTarget = refreshed;
-        this.#emit();
-      }
+      if (this.#status === 'idle') this.#emit();
     });
+  }
+
+  dispose(): void {
+    this.#unsubscribePreferences();
+    void this.stop();
+  }
+
+  #previewTarget(): FrozenQuickReadTarget | null {
+    try {
+      return this.#activeTarget ?? this.#catalog.resolve();
+    } catch {
+      return null;
+    }
   }
 
   subscribe(listener: (snap: QuickReadSnapshot) => void): () => void {
@@ -298,7 +314,7 @@ export class QuickReadController {
   }
 
   getSnapshot(): QuickReadSnapshot {
-    const target = this.#activeTarget ?? resolveVoiceTarget(this.#getServices());
+    const target = this.#previewTarget();
     return {
       requestId: this.#requestId,
       stateSeq: this.#stateSeq,
@@ -470,60 +486,12 @@ export class QuickReadController {
       this.#emit();
       return;
     }
-    await this.#resolveAndPlay(token);
-  }
-
-  async #resolveAndPlay(token: number): Promise<void> {
-    const target = this.#activeTarget ?? resolveVoiceTarget(this.#getServices());
-    if (!target) {
-      this.#status = 'error';
-      this.#errorCode = 'no_voice';
-      this.#errorMessage = '尚未配置可用音色，请先打开主窗口设置。';
-      this.#emit();
-      return;
-    }
-    if (!target.voiceId && target.localOnly) {
-      // Transition to extracting before awaiting local voice discovery so auto-pause can catch it.
-      this.#status = 'extracting';
-      this.#emit();
-      // Zero-friction local default: query ONLY enabled local-only services (never cloud!).
-      try {
-        const localOnlyServices = this.#getServices().filter(
-          (s) =>
-            !s.deletedAt && !s.disabled && s.id === target.serviceId && isLocalOnlyCustomService(s),
-        );
-        if (localOnlyServices.length > 0) {
-          const localOnlyProvider = new OpenAICompatibleSpeechProvider(
-            () => localOnlyServices,
-            async () => true,
-          );
-          const localVoices = await localOnlyProvider.getAllVoices();
-          const firstLocal = localVoices.find((v) => v.id.startsWith(`${target.serviceId}:`));
-          if (firstLocal) {
-            target.voiceId = firstLocal.id;
-          }
-        }
-      } catch {
-        // Handled cleanly below
-      }
-      if (token !== this.#playbackGeneration) return;
-    }
-    if (!target.voiceId) {
-      this.#status = 'error';
-      this.#errorCode = 'no_voice';
-      this.#errorMessage = target.localOnly
-        ? '尚未选中本地音色，或本地语音服务未启动。'
-        : '尚未配置可用音色，请先打开主窗口设置。';
-      this.#emit();
-      return;
-    }
-    this.#activeTarget = target;
     await this.#startPlaybackFrom(this.#clauseIndex, token, this.#resumeOffset);
   }
 
   async confirmCloud(): Promise<void> {
     if (this.#status !== 'awaiting_cloud_confirm' || this.#clauses.length === 0) return;
-    const target = this.#activeTarget ?? resolveVoiceTarget(this.#getServices());
+    const target = this.#activeTarget;
     if (!target || !target.voiceId) return;
     if (this.#lifecycle !== 'active') return;
     const key = this.#buildCloudConfirmKey(target);
@@ -611,7 +579,11 @@ export class QuickReadController {
       }
       this.#lifecycle = 'active';
     }
-    await this.#resolveAndPlay(++this.#playbackGeneration);
+    await this.#startPlaybackFrom(
+      this.#clauseIndex,
+      ++this.#playbackGeneration,
+      this.#resumeOffset,
+    );
   }
 
   async stop(options?: {
@@ -628,6 +600,7 @@ export class QuickReadController {
     this.#clearSessionContent();
     this.#clearMemoryCache();
     this.#status = 'idle';
+    this.#activeTarget = null;
     this.#pendingCloudChars = 0;
     this.#clipboardCharEstimate = 0;
     this.#clipboardAgeSec = null;
@@ -732,12 +705,12 @@ export class QuickReadController {
     this.#onRequestNextReply?.(this.#nextReplyKey);
   }
 
-  async setRate(nextRate: number): Promise<void> {
+  async setRate(nextRate: number, persist = true): Promise<void> {
     const clamped = this.#clampRate(nextRate);
     const position = this.#playbackPosition?.();
     this.#reclaimPrefetch();
     this.#rate = clamped;
-    this.#setRatePersist?.(clamped);
+    if (persist) this.#setRatePersist?.(clamped);
     // Re-stretch current & upcoming clauses from decoded rate-1.0 cache (ZERO extra synthesis!)
     if (this.#abortController && this.#lifecycle === 'active') {
       const token = ++this.#playbackGeneration;
@@ -776,28 +749,18 @@ export class QuickReadController {
     }
   }
 
-  async selectVoice(voiceId: string, engineOverride?: string): Promise<void> {
-    const services = this.#getServices();
-    const target = resolveVoiceTarget(services, {
-      overrideVoiceId: voiceId,
-      overrideEngine: engineOverride,
-    });
-    if (!target) return;
-
+  async selectVoice(selection: QuickReadVoiceSelection): Promise<void> {
+    const target = this.#catalog.select(selection);
     const prevStatus = this.#status;
     // ALWAYS invalidate any in-flight synthesis immediately when switching voices
     // (critical so switching from cloud MiniMax -> local VoxCPM2 mid-request NEVER
     // lets the old task send clause 2+ to the cloud!).
     this.#invalidateSynthesis();
     this.#cancelActivePipeline();
-    this.#activeTarget = target;
+    this.#activeTarget = prevStatus === 'idle' ? null : target;
     this.#resumeOffset = 0;
     this.#confirmedCloudKey = null;
     this.#lastBillingFailureKey = null;
-
-    TTSUtils.setGlobalDefaultVoice(target.engine, target.voiceId, target.lang, {
-      localOnly: target.localOnly,
-    });
 
     if (
       prevStatus === 'playing' ||
@@ -840,24 +803,12 @@ export class QuickReadController {
     await this.pause();
   }
 
-  #buildCloudConfirmKey(
-    target: ResolvedVoiceTarget,
-    configScope = this.#synthesisScope(target),
-  ): string {
-    return digestQuickReadIdentity([
-      this.#contentRevision,
-      this.#synthesisKey(target, '', configScope),
-    ]);
+  #buildCloudConfirmKey(target: FrozenQuickReadTarget): string {
+    return digestQuickReadIdentity([this.#contentRevision, this.#synthesisKey(target, '')]);
   }
 
-  #isPaid(target: ResolvedVoiceTarget): boolean {
-    if (target.engine !== CUSTOM_TTS_PROVIDER_ID) return false;
-    const service = this.#getServices().find((entry) => entry.id === target.serviceId);
-    return (
-      !service ||
-      !getCanonicalLocalOnlyBaseUrl(service.id) ||
-      !isValidLocalOnlyTargetUrl(service, service.baseUrl)
-    );
+  #isPaid(target: FrozenQuickReadTarget): boolean {
+    return target.paidCloud;
   }
 
   #confirmThreshold(): number {
@@ -877,14 +828,18 @@ export class QuickReadController {
       return;
     this.#detachPlayback();
     const requestId = this.#requestId;
-    const resolved = this.#activeTarget ?? resolveVoiceTarget(this.#getServices());
-    if (!resolved?.voiceId) {
-      this.#surfaceError(null, false, startIndex, 'no_voice');
+    const firstIndex = Math.min(Math.max(0, startIndex), this.#clauses.length - 1);
+    let target: FrozenQuickReadTarget | null;
+    try {
+      target = this.#activeTarget ?? this.#catalog.resolve();
+      if (!target?.voiceId) {
+        this.#surfaceError(null, false, firstIndex, 'no_voice');
+        return;
+      }
+    } catch (error) {
+      this.#surfaceError(error, false, firstIndex);
       return;
     }
-    const target = { ...resolved };
-    const configScope = this.#synthesisScope(target);
-    const firstIndex = Math.min(Math.max(0, startIndex), this.#clauses.length - 1);
     const abort = new AbortController();
     this.#abortController = abort;
     const current = () => !abort.signal.aborted && generation === this.#playbackGeneration;
@@ -898,10 +853,9 @@ export class QuickReadController {
     this.#emit();
 
     try {
-      assertQuickReadPrivacy(target, this.#getServices());
       const totalChars = this.#estimatedChars(target);
       if ((this.#isPaid(target) || !target.localOnly) && totalChars > this.#confirmThreshold()) {
-        const confirmKey = this.#buildCloudConfirmKey(target, configScope);
+        const confirmKey = this.#buildCloudConfirmKey(target);
         if (!current()) return;
         if (this.#confirmedCloudKey !== confirmKey) {
           this.#awaitCloudConfirmation(totalChars);
@@ -950,7 +904,7 @@ export class QuickReadController {
 
     let prepared: PreparedAudio;
     try {
-      const first = await this.#fetchClause(firstIndex, target, configScope, abort.signal);
+      const first = await this.#fetchClause(firstIndex, target, abort.signal);
       if (!current()) return;
       this.#clearWarmupTimer();
       prepared = await this.#prepareBuffer(first, this.#rate, rawOffset);
@@ -1085,7 +1039,6 @@ export class QuickReadController {
         const entry = await this.#fetchClause(
           nextIndex,
           target,
-          configScope,
           abort.signal,
           eligible,
           reservation?.abort.signal,
@@ -1138,58 +1091,52 @@ export class QuickReadController {
     return false;
   }
 
-  #speechRequest(target: ResolvedVoiceTarget, text: string) {
-    return { lang: target.lang || 'zh-CN', text, voice: target.voiceId, rate: 1, pitch: 1 };
+  #speechRequest(target: FrozenQuickReadTarget, text: string) {
+    return {
+      lang: target.lang || 'zh-CN',
+      text: text.normalize('NFC'),
+      voice:
+        target.engine === CUSTOM_TTS_PROVIDER_ID
+          ? customVoiceId(target.serviceId, target.voiceId)
+          : target.voiceId,
+      rate: 1,
+      pitch: 1,
+    };
   }
 
-  #effectiveText(target: ResolvedVoiceTarget, text: string): string {
+  #effectiveText(target: FrozenQuickReadTarget, text: string): string {
     if (this.#customSynthesize) return text;
     const request = this.#speechRequest(target, text);
     if (target.engine === CUSTOM_TTS_PROVIDER_ID)
-      return this.#customProvider.effectiveText(request);
+      return this.#customProvider.effectiveText(request, target.service);
     if (target.engine === 'edge-tts') return this.#edgeProvider.effectiveText(request);
     return text;
   }
 
-  #synthesisScope(target: ResolvedVoiceTarget): string {
-    const service = this.#getServices().find((entry) => entry.id === target.serviceId);
-    return digestQuickReadIdentity([
-      service?.apiKey,
-      target.engine === CUSTOM_TTS_PROVIDER_ID
-        ? this.#customProvider.cacheScope(this.#speechRequest(target, ''))
-        : null,
-    ]);
-  }
-
-  #synthesisKey(target: ResolvedVoiceTarget, text: string, configScope: string): string {
+  #synthesisKey(target: FrozenQuickReadTarget, text: string): string {
     const request = this.#speechRequest(target, text);
-    const service = this.#getServices().find((entry) => entry.id === target.serviceId);
     return digestQuickReadIdentity([
-      'quick-read-audio-v1',
+      'quick-read-audio-v2',
       target.engine,
       target.serviceId,
+      target.modelId,
       target.voiceId,
-      this.#customProvider.voiceVersion(target.voiceId),
-      service?.model,
-      service?.responseFormat ?? 'mp3',
+      target.voiceVersion,
+      target.engine === MAC_SYSTEM_SPEECH
+        ? 'native-pcm16-wav-v1'
+        : (target.service?.responseFormat ?? 'mp3'),
       this.#effectiveText(target, text).normalize('NFC'),
       request.lang,
       request.rate,
       request.pitch,
-      service?.instructions,
-      configScope,
+      target.service?.instructions,
+      target.configScopeHash,
     ]);
-  }
-
-  #assertSynthesisScope(target: ResolvedVoiceTarget, configScope: string): void {
-    assertQuickReadPrivacy(target, this.#getServices());
-    if (this.#synthesisScope(target) !== configScope)
-      throw new Error('synthesis_configuration_changed');
   }
 
   #reuseMemoryAudio(
     key: string,
-    target: ResolvedVoiceTarget,
+    target: FrozenQuickReadTarget,
     text: string,
   ): DecodedCacheEntry | undefined {
     const hit = this.#taskAudio.get(key) ?? this.#pcmCache.get(key);
@@ -1203,8 +1150,7 @@ export class QuickReadController {
 
   async #fetchClause(
     index: number,
-    target: ResolvedVoiceTarget,
-    configScope: string,
+    target: FrozenQuickReadTarget,
     playback: AbortSignal,
     eligible = () => true,
     prefetch?: AbortSignal,
@@ -1214,8 +1160,7 @@ export class QuickReadController {
     const epoch = this.#synthesisEpoch;
     const stateSeq = this.#stateSeq;
     if (playback.aborted) throw quickReadAbort();
-    this.#assertSynthesisScope(target, configScope);
-    const key = this.#synthesisKey(target, text, configScope);
+    const key = this.#synthesisKey(target, text);
     const hit = this.#reuseMemoryAudio(key, target, text);
     if (hit) return hit;
     const joinFlight = async (flight: SynthesisFlight): Promise<DecodedCacheEntry> => {
@@ -1229,7 +1174,7 @@ export class QuickReadController {
           eligible() &&
           this.#lifecycle === 'active'
         ) {
-          return this.#fetchClause(index, target, configScope, playback, eligible, prefetch);
+          return this.#fetchClause(index, target, playback, eligible, prefetch);
         }
         throw error;
       }
@@ -1243,7 +1188,6 @@ export class QuickReadController {
     const native = remote ? this.#nativeSpeech : undefined;
     const previous = native ? await native.getBillingState(key) : quickReadBillingLedger.get(key);
     if (playback.aborted || epoch !== this.#synthesisEpoch || !eligible()) throw quickReadAbort();
-    this.#assertSynthesisScope(target, configScope);
     const filled = this.#reuseMemoryAudio(key, target, text);
     if (filled) return filled;
     const existing = this.#synthesisFlights.get(key);
@@ -1288,8 +1232,7 @@ export class QuickReadController {
         this.#lifecycle !== 'active'
       )
         throw quickReadAbort();
-      this.#assertSynthesisScope(target, configScope);
-      const confirmationKey = this.#buildCloudConfirmKey(target, configScope);
+      const confirmationKey = this.#buildCloudConfirmKey(target);
       const estimatedChars = this.#estimatedChars(target);
       if (
         remote &&
@@ -1437,7 +1380,7 @@ export class QuickReadController {
   }
 
   async #synthesizeRaw(
-    target: ResolvedVoiceTarget,
+    target: FrozenQuickReadTarget,
     text: string,
     signal: AbortSignal,
     observer: QuickReadSpeechObserver,
@@ -1445,11 +1388,37 @@ export class QuickReadController {
   ): Promise<ArrayBuffer> {
     if (this.#customSynthesize) {
       observer.onSubmitted(text.length);
-      return this.#customSynthesize(target, text, signal);
+      return this.#customSynthesize(target, text.normalize('NFC'), signal);
     }
     const request = this.#speechRequest(target, text);
     if (target.engine === CUSTOM_TTS_PROVIDER_ID) {
-      return (await this.#customProvider.synthesizeQuickRead(request, signal, observer)).audio;
+      if (!target.service) {
+        throw new QuickReadVoiceError(
+          'selected_voice_unavailable',
+          '所选语音服务已不可用，请重新选择音色。',
+        );
+      }
+      const voiceVersion =
+        target.voiceVersion === UNVERSIONED_QUICK_READ_VOICE ? undefined : target.voiceVersion;
+      return (
+        await this.#customProvider.synthesizeQuickRead(
+          request,
+          signal,
+          observer,
+          target.service,
+          voiceVersion,
+        )
+      ).audio;
+    }
+    if (target.engine === MAC_SYSTEM_SPEECH) {
+      observer.onSubmitted(request.text.length);
+      return this.#systemSpeech.synthesize(
+        this.#requestId!,
+        this.#stateSeq,
+        target.voiceId,
+        request.text,
+        signal,
+      );
     }
     if (target.engine === 'edge-tts') {
       const chars = this.#edgeProvider.effectiveText(request).length;
@@ -1578,26 +1547,22 @@ export class QuickReadController {
     if (owner !== null) this.#onReleaseOwnership?.(owner);
   }
 
-  #estimatedChars(target: ResolvedVoiceTarget | null): number {
+  #estimatedChars(target: FrozenQuickReadTarget | null): number {
     return target
       ? estimateSpokenChars(this.#clauses, (text) => this.#effectiveText(target, text))
       : estimateSpokenChars(this.#clauses);
   }
 
-  #modelName(target: ResolvedVoiceTarget): string {
+  #modelName(target: FrozenQuickReadTarget): string {
     if (target.isMiniMax || target.localOnly) return target.label;
-    return this.#getServices().find((s) => s.id === target.serviceId)?.model || target.label;
+    return target.service?.model || target.label;
   }
 
-  #modelKey(target: ResolvedVoiceTarget): string {
-    return JSON.stringify([
-      target.engine,
-      target.serviceId,
-      this.#getServices().find((s) => s.id === target.serviceId)?.model,
-    ]);
+  #modelKey(target: FrozenQuickReadTarget): string {
+    return JSON.stringify([target.engine, target.serviceId, target.modelId]);
   }
 
-  #usageFor(target: ResolvedVoiceTarget): QuickReadUsage & { model: string } {
+  #usageFor(target: FrozenQuickReadTarget): QuickReadUsage & { model: string } {
     const key = this.#modelKey(target);
     const previous = this.#modelUsage.get(key);
     if (previous) return previous;
@@ -1621,7 +1586,7 @@ export class QuickReadController {
   }
 
   #usage(
-    target: ResolvedVoiceTarget | null,
+    target: FrozenQuickReadTarget | null,
   ): QuickReadUsage & { modelUsage: Array<QuickReadUsage & { model: string }> } {
     const estimated = this.#estimatedChars(target);
     if (target && this.#clauses.length > 0) this.#usageFor(target).estimatedSpokenChars = estimated;
@@ -1676,12 +1641,25 @@ export class QuickReadController {
         : err.decodeFailed
           ? '已收到音频，但无法播放。重新请求这句可能再次计费。'
           : '云端请求的计费状态未知。重新请求这句可能再次计费。';
+    } else if (err instanceof QuickReadVoiceError) {
+      this.#errorCode = err.code;
+      this.#errorMessage = err.message;
     } else if (err instanceof TTSVoiceFatalError) {
       this.#errorCode = err.code;
-      this.#errorMessage = formatLocalTTSError(
-        { ...err.toPlaybackError(), message: '语音服务暂时无法完成请求。' },
-        this.#t,
-      );
+      const localMessages: Record<string, string> = {
+        local_hub_unreachable: '无法连接所选本地语音服务，请启动本地语音 Hub 后重试。',
+        unknown_voice: '找不到所选本地音色，请刷新本地音色并重新选择。',
+        local_service_disabled: '所选本地语音服务已停用，请在语音模型设置中重新启用。',
+        local_service_unavailable: '所选本地语音服务暂时不可用，请检查 Hub 和模型状态后重试。',
+        local_language_mismatch: '所选本地音色不支持这段文字的语言，请换用支持该语言的音色。',
+        local_privacy_blocked: '所选离线服务的地址有误，请在语音模型设置中检查本机地址。',
+      };
+      this.#errorMessage =
+        (err.localOnly ? localMessages[err.code] : undefined) ??
+        formatLocalTTSError(
+          { ...err.toPlaybackError(), message: '语音服务暂时无法完成请求。' },
+          this.#t,
+        );
     } else {
       this.#errorCode = explicitCode ?? 'synthesis_error';
       const messages: Record<string, string> = {

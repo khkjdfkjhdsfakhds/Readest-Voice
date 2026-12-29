@@ -340,7 +340,34 @@ const savedVoices = (service: CustomTTSService): ListedVoice[] | null => {
   if (saved.hasKey !== undefined && saved.hasKey !== Boolean(service.apiKey?.trim())) {
     return null;
   }
-  return saved.voices;
+  return Array.isArray(saved.voices) ? saved.voices : null;
+};
+
+/** Settings can display saved and built-in entries without initializing a provider. */
+export const getOfflineCustomVoiceList = (service: CustomTTSService): TTSVoice[] => {
+  const typed = service.voices?.split(',').flatMap((name) => name.trim() || []);
+  const list: ListedVoice[] = typed?.length
+    ? typed.map((name) => ({ name }))
+    : (savedVoices(service) ??
+      (isMiMoService(service)
+        ? MIMO_VOICES
+        : isFishService(service)
+          ? FISH_VOICES
+          : isElevenLabsService(service)
+            ? ELEVENLABS_VOICES
+            : /^(?:tts-1(?:-hd)?|gpt-4o-mini-tts(?:-.*)?)$/.test(service.model)
+              ? STANDARD_VOICES
+              : []));
+  return list
+    .filter((voice) => typeof voice?.name === 'string' && voice.name.length > 0)
+    .map((voice) => ({
+      id: customVoiceId(service.id, voice.name),
+      name: voice.label ?? voice.name,
+      lang: voiceLang(voice),
+      literalName: true,
+      gender: voiceGender(voice),
+      version: voice.version,
+    }));
 };
 
 const saveVoices = (service: CustomTTSService, voices: ListedVoice[]) => {
@@ -790,8 +817,8 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     return null;
   }
 
-  effectiveText(req: SpeechSynthesisRequest): string {
-    const resolved = this.#resolve(req.voice);
+  effectiveText(req: SpeechSynthesisRequest, service?: Readonly<CustomTTSService>): string {
+    const resolved = service ? { service } : this.#resolve(req.voice);
     if (!resolved || (!isFishService(resolved.service) && !isElevenLabsService(resolved.service))) {
       return req.text;
     }
@@ -811,9 +838,11 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     req: SpeechSynthesisRequest,
     signal: AbortSignal,
     observer: QuickReadSpeechObserver,
+    service: Readonly<CustomTTSService>,
+    voiceVersion?: string,
   ): Promise<SpeechSynthesisResult> {
     try {
-      return await this.#synthesize(req, signal, observer);
+      return await this.#synthesize(req, signal, observer, service, voiceVersion);
     } catch (error) {
       if (error instanceof TTSVoiceFatalError) {
         throw new TTSVoiceFatalError(error.code, error.code, {
@@ -829,8 +858,15 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     req: SpeechSynthesisRequest,
     signal: AbortSignal,
     quickRead?: QuickReadSpeechObserver,
+    frozenService?: Readonly<CustomTTSService>,
+    voiceVersion?: string,
   ): Promise<SpeechSynthesisResult> {
-    const resolved = this.#resolve(req.voice);
+    const parsedVoice = parseCustomVoiceId(req.voice);
+    const resolved = frozenService
+      ? parsedVoice?.serviceId === frozenService.id
+        ? { service: frozenService, voice: parsedVoice.voice }
+        : null
+      : this.#resolve(req.voice);
     if (!resolved) {
       const parsed = parseCustomVoiceId(req.voice);
       if (parsed && this.inspectServiceState(parsed.serviceId).localOnly) {
@@ -845,7 +881,8 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     if (signal.aborted) throw abortError();
     const { service, voice } = resolved;
     const isLocalOnly =
-      isLocalOnlyCustomService(service) || !!TTSUtils.isRememberedLocalOnlyService?.(service.id);
+      isLocalOnlyCustomService(service) ||
+      (!frozenService && !!TTSUtils.isRememberedLocalOnlyService?.(service.id));
     const isMiniMax = isMiniMaxCustomService(service);
     const isDirectMiniMax = isDirectMiniMaxService(service);
     const isMiMo = isMiMoService(service);
@@ -909,7 +946,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
       // voice (`[whispers]`) and a word or two in angle brackets as markup
       // (`<break/>`), but in a book it is text to read. Anything else between
       // `<` and `>` is read as it is, as in `x<y, then z>w` and `x<y-z>w`.
-      const text = this.effectiveText(req);
+      const text = this.effectiveText(req, service);
       const targetUrl = speechEndpoint(service, encodeURIComponent(voice));
       if (isLocalOnly) {
         assertLocalOnlyDispatchUrl(service, targetUrl, req.voice);
@@ -1068,6 +1105,19 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           throw new SpeechSynthesisPermanentError(message);
         }
         throw new Error(message);
+      }
+      if (
+        isLocalOnly &&
+        voiceVersion &&
+        (res.headers.get('X-TTS-Voice-Version') !== voiceVersion ||
+          res.headers.get('X-TTS-Voice') !== voice)
+      ) {
+        await res.body?.cancel().catch(() => {});
+        throw new TTSVoiceFatalError('unknown_voice', 'Local voice version changed', {
+          serviceId: service.id,
+          voiceId: req.voice,
+          localOnly: true,
+        });
       }
       if (isFish || isElevenLabs) {
         try {

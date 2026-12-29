@@ -10,15 +10,17 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { isCustomTTSAllowed } from '@/utils/access';
 import { useAuth } from '@/context/AuthContext';
 import { TTSUtils } from '@/services/tts/TTSUtils';
-import { describeCustomServiceBadge } from '@/services/tts/voicePolicy';
-import { isLocalOnlyCustomService, parseCustomVoiceId } from '@/services/tts/localVoicePrivacy';
-import { OpenAICompatibleSpeechProvider } from '@/services/tts/providers/openaiCompatible';
+import { subscribeCustomTTSVoicesRefreshed } from '@/services/tts/localVoicePrivacy';
+import {
+  QuickReadVoiceCatalog,
+  QuickReadVoiceError,
+  type QuickReadVoiceSelection,
+} from '@/services/tts/quickRead/QuickReadVoiceCatalog';
 import { QuickReadController } from '@/services/tts/quickRead/QuickReadController';
 import {
   type QuickReadRequestState,
   type QuickReadSnapshot,
   type QuickReadTriggerPayload,
-  type QuickReadVoiceOption,
   quickReadSourcePrivacy,
 } from '@/services/tts/quickRead/types';
 import { saveViewSettings } from '@/helpers/settings';
@@ -34,73 +36,24 @@ import QuickReadDrawer from './QuickReadDrawer';
 let sharedQuickReadController: QuickReadController | null = null;
 export const getQuickReadController = (): QuickReadController | null => sharedQuickReadController;
 
-const buildVoiceOptions = (
-  extraLocalVoiceIds: Array<{ voiceId: string; label?: string }> = [],
-): QuickReadVoiceOption[] => {
-  const services = getEnabledCustomTTSServices();
-  const globalDefault = TTSUtils.getGlobalDefaultVoice();
-  const favs = TTSUtils.getFavoriteVoices?.() ?? [];
-  const options: QuickReadVoiceOption[] = [];
-  const seen = new Set<string>();
+export const quickReadVoiceCatalog = new QuickReadVoiceCatalog(getEnabledCustomTTSServices);
 
-  const pushOption = (
-    engine: string,
-    voiceId: string,
-    isDefault: boolean,
-    isFavorite: boolean,
-    displayName?: string,
-  ) => {
-    if (!voiceId || seen.has(voiceId)) return;
-    seen.add(voiceId);
-    const parsed = parseCustomVoiceId(voiceId);
-    const service =
-      engine === 'custom-tts' && parsed
-        ? services.find((s) => s.id === parsed.serviceId)
-        : undefined;
-    const localOnly =
-      engine === 'custom-tts' && service
-        ? isLocalOnlyCustomService(service)
-        : Boolean(globalDefault?.voiceId === voiceId && globalDefault?.localOnly);
-    const badge =
-      engine === 'custom-tts'
-        ? describeCustomServiceBadge(service, parsed?.serviceId)
-        : engine === 'edge-tts'
-          ? 'Edge'
-          : '系统';
-    const shortName = displayName || (parsed?.voice ? parsed.voice : voiceId);
-    options.push({
-      id: voiceId,
-      engine,
-      label: `${badge} · ${shortName}`,
-      localOnly,
-      isDefault,
-      isFavorite,
-    });
-  };
+type SettingsDestination = 'quick_read' | 'custom_tts';
 
-  if (globalDefault?.voiceId) {
-    pushOption(globalDefault.engine, globalDefault.voiceId, true, false);
+export const openQuickReadVoiceManagement = () =>
+  invoke('quick_read_settings_navigation', { destination: 'custom_tts' });
+
+export const refreshQuickReadLocalVoices = (serviceId: string) =>
+  quickReadVoiceCatalog.refresh(serviceId, (id, url) =>
+    invoke('quick_read_refresh_local_voices', { serviceId: id, url }),
+  );
+
+export async function selectQuickReadVoice(selection: QuickReadVoiceSelection): Promise<void> {
+  if (!sharedQuickReadController) {
+    throw new QuickReadVoiceError('voice_catalog_loading', '随手朗读正在启动，请稍后再选音色。');
   }
-  for (const favKey of favs) {
-    const sep = favKey.indexOf(':');
-    if (sep <= 0) continue;
-    const engine = favKey.slice(0, sep);
-    const voiceId = favKey.slice(sep + 1);
-    if (voiceId) {
-      pushOption(engine, voiceId, globalDefault?.voiceId === voiceId, true);
-    }
-  }
-  for (const extra of extraLocalVoiceIds) {
-    pushOption(
-      'custom-tts',
-      extra.voiceId,
-      globalDefault?.voiceId === extra.voiceId,
-      false,
-      extra.label,
-    );
-  }
-  return options;
-};
+  await sharedQuickReadController.selectVoice(selection);
+}
 
 /**
  * Global Quick-Read bridge mounted once inside Providers (Voice local macOS only).
@@ -139,15 +92,16 @@ const QuickReadBridge: React.FC = () => {
 
     let cancelled = false;
     const unlisteners: Array<() => void> = [];
-    let cachedLocalVoices: Array<{ voiceId: string; label?: string }> = [];
     let controller: QuickReadController;
     let unsubController: (() => void) | undefined;
     let unsubPrefs: (() => void) | undefined;
     let unsubCustomStore: (() => void) | undefined;
+    let unsubCatalog: (() => void) | undefined;
 
     try {
       controller = new QuickReadController({
-        getServices: () => getEnabledCustomTTSServices(),
+        getServices: getEnabledCustomTTSServices,
+        voiceCatalog: quickReadVoiceCatalog,
         isCustomAllowed: () => isCustomTTSAllowed(tokenRef.current),
         nativeSpeech: {
           confirmCloud: (requestId, stateSeq, key) =>
@@ -235,26 +189,9 @@ const QuickReadBridge: React.FC = () => {
               Number.isFinite(savedRate) &&
               controller.getSnapshot().status === 'idle'
             ) {
-              void controller.setRate(savedRate);
+              void controller.setRate(savedRate, false);
             }
             await useCustomTTSStore.getState().loadCustomTTSServices(envConfig);
-          }
-        }
-        // Discover local offline MLX voices ONLY (never probe billed cloud endpoints).
-        const localOnlyServices = getEnabledCustomTTSServices().filter((s) =>
-          isLocalOnlyCustomService(s),
-        );
-        if (localOnlyServices.length > 0 && !cancelled) {
-          const localProvider = new OpenAICompatibleSpeechProvider(
-            () => localOnlyServices,
-            async () => true,
-          );
-          const listed = await localProvider.getAllVoices().catch(() => []);
-          if (!cancelled) {
-            cachedLocalVoices = listed.map((v) => ({
-              voiceId: v.id,
-              label: v.name || undefined,
-            }));
           }
         }
       } catch {
@@ -294,22 +231,52 @@ const QuickReadBridge: React.FC = () => {
       return settingsSync;
     };
     const unsubSettings = subscribeQuickReadSettings(pushSettings);
-    const pushVoicesAndSettings = () => {
-      const voices = buildVoiceOptions(cachedLocalVoices);
-      void import('@tauri-apps/api/core').then(({ invoke }) => {
-        void invoke('quick_read_sync_voices', {
-          voicesJson: JSON.stringify(voices),
-        }).catch(() => {});
-      });
+    let voiceSync = Promise.resolve();
+    const pushCatalog = () => {
+      const voicesJson = JSON.stringify(quickReadVoiceCatalog.getSnapshot());
+      voiceSync = voiceSync
+        .then(async () => {
+          if (!cancelled) await invoke('quick_read_sync_voices', { voicesJson });
+        })
+        .catch(() => {});
     };
+    unsubCatalog = quickReadVoiceCatalog.subscribe(pushCatalog);
+    unsubPrefs = TTSUtils.subscribePreferences(() => quickReadVoiceCatalog.sync());
+    const syncCatalog = () => quickReadVoiceCatalog.sync();
+    unsubCustomStore = useCustomTTSStore.subscribe(syncCatalog);
+    const unsubVoiceLists = subscribeCustomTTSVoicesRefreshed(syncCatalog);
+    window.addEventListener('storage', syncCatalog);
+    const unsubSettingsStore = useSettingsStore.subscribe(() => {
+      if (!useCustomTTSStore.getState().loaded) quickReadVoiceCatalog.sync();
+    });
+    const systemVoices = invoke<string>('quick_read_system_voices')
+      .then((json) => {
+        const voices = JSON.parse(json);
+        if (!cancelled && Array.isArray(voices)) quickReadVoiceCatalog.setSystemVoices(voices);
+      })
+      .catch(() => {});
+    quickReadVoiceCatalog.sync();
+    if (quickReadVoiceCatalog.getSnapshot().catalogRevision) pushCatalog();
 
-    unsubPrefs = TTSUtils.subscribePreferences?.(() => {
-      pushVoicesAndSettings();
-      pushPanelState();
-    });
-    unsubCustomStore = useCustomTTSStore.subscribe(() => {
-      pushVoicesAndSettings();
-    });
+    let navigation = Promise.resolve();
+    const consumeNavigation = () => {
+      navigation = navigation
+        .then(async () => {
+          if (cancelled) return;
+          const destination = await invoke<SettingsDestination | null>(
+            'quick_read_settings_navigation',
+          );
+          if (!destination || cancelled) return;
+          controller.setDrawerOpen(false);
+          useSettingsStore.setState({
+            requestedPanel: 'TTS',
+            requestedSubPage: destination === 'custom_tts' ? 'custom-tts' : 'quick-read',
+            activeSettingsItemId: destination === 'quick_read' ? 'settings.tts.quickRead' : null,
+            isSettingsDialogOpen: true,
+          });
+        })
+        .catch(() => {});
+    };
 
     void (async () => {
       const [{ listen }, { invoke }] = await Promise.all([
@@ -341,7 +308,7 @@ const QuickReadBridge: React.FC = () => {
         (evt) => {
           const { action, reason, request } = evt.payload;
           const current = controller.getSnapshot();
-          const navigation = ['open_quick_read_settings', 'open_drawer'].includes(action);
+          const navigation = action === 'open_drawer';
           const transition = ['begin_extract', 'stop', 'auto_pause'].includes(action);
           if (
             !navigation &&
@@ -387,16 +354,7 @@ const QuickReadBridge: React.FC = () => {
                 updateQuickReadSettings({
                   skipCodeBlocks: controller.getSettings().skipCodeBlocks,
                 });
-                pushVoicesAndSettings();
               });
-              break;
-            }
-            case 'open_quick_read_settings': {
-              controller.setDrawerOpen(false);
-              const store = useSettingsStore.getState();
-              store.setRequestedPanel('TTS');
-              store.setActiveSettingsItemId('settings.tts.quickRead');
-              store.setSettingsDialogOpen(true);
               break;
             }
             case 'open_drawer':
@@ -414,12 +372,19 @@ const QuickReadBridge: React.FC = () => {
           }
         },
       );
-      const u3 = await listen<{ voiceId: string; engine?: string }>(
-        'quick-read-select-voice',
-        (evt) => {
-          void controller.selectVoice(evt.payload.voiceId, evt.payload.engine);
-        },
-      );
+      const u3 = await listen<QuickReadVoiceSelection>('quick-read-select-voice', ({ payload }) => {
+        void servicesLoadedPromise
+          .then(async () => {
+            if (!cancelled) await selectQuickReadVoice(payload);
+          })
+          .catch((error) => {
+            if (!cancelled)
+              void invoke('quick_read_voice_feedback', {
+                code:
+                  error instanceof QuickReadVoiceError ? error.code : 'selected_voice_unavailable',
+              }).catch(() => {});
+          });
+      });
       const u4 = await listen<{ rate: number }>('quick-read-set-rate', (evt) => {
         void controller.setRate(evt.payload.rate);
       });
@@ -440,18 +405,30 @@ const QuickReadBridge: React.FC = () => {
         },
       );
 
+      const u7 = await listen('quick-read-settings-navigation', consumeNavigation);
+      const u8 = await listen<string>('quick-read-refresh-voices', ({ payload }) => {
+        void refreshQuickReadLocalVoices(payload).catch((error) => {
+          if (!cancelled)
+            void invoke('quick_read_voice_feedback', {
+              code:
+                error instanceof QuickReadVoiceError ? error.code : 'local_catalog_refresh_failed',
+            }).catch(() => {});
+        });
+      });
+      const handlers = [u1, u2, u3, u4, u5, u6, u7, u8];
       if (cancelled) {
-        for (const unlisten of [u1, u2, u3, u4, u5, u6]) unlisten();
+        handlers.forEach((unlisten) => unlisten());
         return;
       }
-      unlisteners.push(u1, u2, u3, u4, u5, u6);
-      await servicesLoadedPromise;
+      unlisteners.push(...handlers);
+      await Promise.all([servicesLoadedPromise, systemVoices]);
       if (cancelled) return;
-      pushVoicesAndSettings();
+      quickReadVoiceCatalog.sync();
       pushPanelState();
       // Signal Rust that JS listeners are mounted so any cold-start buffered triggers deliver now!
       await pushSettings();
       await invoke('quick_read_ready').catch(() => {});
+      consumeNavigation();
     })();
 
     return () => {
@@ -460,8 +437,12 @@ const QuickReadBridge: React.FC = () => {
       unsubController?.();
       unsubPrefs?.();
       unsubCustomStore?.();
+      unsubVoiceLists();
+      window.removeEventListener('storage', syncCatalog);
+      unsubCatalog?.();
+      unsubSettingsStore();
       for (const fn of unlisteners) fn();
-      void controller.stop();
+      controller.dispose();
       if (sharedQuickReadController === controller) sharedQuickReadController = null;
     };
   }, [active, envConfig, appService]);

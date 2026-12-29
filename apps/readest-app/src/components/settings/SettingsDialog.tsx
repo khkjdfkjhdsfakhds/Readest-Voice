@@ -272,14 +272,14 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
     };
   }, [appService?.isAndroidApp, activePanel]);
 
-  // Clear the deep-link request after the initial render has consumed it,
-  // so the next dialog open doesn't stick on the same panel. Effect runs
-  // once on mount; subsequent callers must call setRequestedPanel before
-  // opening the dialog again.
+  // Apply new navigation requests even when a different tab is already open.
   useEffect(() => {
-    if (requestedPanel) setRequestedPanel(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (!requestedPanel) return;
+    if (tabConfig.some((tab) => tab.tab === requestedPanel && !tab.disabled)) {
+      setActivePanel(requestedPanel as SettingsPanelType);
+    }
+    setRequestedPanel(null);
+  }, [requestedPanel, setRequestedPanel, tabConfig]);
 
   const handleSetActivePanel = (tab: SettingsPanelType) => {
     setActivePanel(tab);

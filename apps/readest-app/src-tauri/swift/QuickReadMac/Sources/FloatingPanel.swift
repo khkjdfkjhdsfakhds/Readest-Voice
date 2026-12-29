@@ -28,16 +28,14 @@ public class NonActivatingPanel: NSPanel {
 
 public final class QuickReadFloatingPanelController: NSObject {
     public var onAction: ((String) -> Void)?
-    public var onSelectVoice: ((String, String) -> Void)?
     public var onSetRate: ((Double) -> Void)?
     public var onOpenAccessibilitySettings: (() -> Void)?
-    public var onOpenMainWindow: (() -> Void)?
 
     private let panel: NonActivatingPanel
     private let rootView: NSView
     private var presentation = PanelPresentationPolicy()
     private var state: QuickReadPanelState = .initial
-    private var voices: [QuickReadVoiceOption] = []
+    let voiceMenu = QuickReadVoiceMenu()
     private var screenObserver: NSObjectProtocol?
 
     private static let playerSize = NSSize(width: 372, height: 184)
@@ -148,8 +146,8 @@ public final class QuickReadFloatingPanelController: NSObject {
         }
     }
 
-    public func updateVoices(_ newVoices: [QuickReadVoiceOption]) {
-        self.voices = newVoices
+    func updateVoices(_ catalog: QuickReadVoiceCatalogState) {
+        voiceMenu.catalog = catalog
     }
 
     var onSelectionAction: ((SelectionAction, SelectionActionSnapshot) -> Void)?
@@ -717,7 +715,7 @@ public final class QuickReadFloatingPanelController: NSObject {
     }
 
     @objc private func handleVoiceMenuClick() {
-        let menu = buildVoicesSubmenu()
+        let menu = voiceMenu.makeMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: engineBtn.bounds.height), in: engineBtn)
     }
 
@@ -743,35 +741,8 @@ public final class QuickReadFloatingPanelController: NSObject {
         return s + "×"
     }
 
-    private func buildVoicesSubmenu() -> NSMenu {
-        let menu = NSMenu()
-        if voices.isEmpty {
-            let item = NSMenuItem(title: "请先在主窗口设置音色", action: #selector(menuOpenMain), keyEquivalent: "")
-            item.target = self
-            menu.addItem(item)
-            return menu
-        }
-        for v in voices {
-            let tag = v.localOnly ? "本地" : "云端"
-            let star = v.isFavorite ? "★ " : ""
-            let item = NSMenuItem(title: "\(star)[\(tag)] \(v.label)", action: #selector(menuPickVoice(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = [v.engine, v.id]
-            item.state = v.id == state.voiceId ? .on : .off
-            menu.addItem(item)
-        }
-        return menu
-    }
-
-    @objc private func menuOpenMain() { onOpenMainWindow?() }
-
     @objc private func menuPickSpeed(_ sender: NSMenuItem) {
         if let r = sender.representedObject as? Double { onSetRate?(r) }
-    }
-    @objc private func menuPickVoice(_ sender: NSMenuItem) {
-        if let pair = sender.representedObject as? [String], pair.count == 2 {
-            onSelectVoice?(pair[0], pair[1])
-        }
     }
     private func setPillTitle(_ btn: NSButton, _ title: String, size: CGFloat = 12, weight: NSFont.Weight = .medium) {
         let attr = attributed(title, color: .white, size: size, weight: weight)

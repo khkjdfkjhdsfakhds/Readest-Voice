@@ -1,3 +1,4 @@
+import { isMacVoiceAppLocal } from '@/utils/macVoiceApp';
 import {
   applyRemoteBookshelfRows,
   replayBookshelfOperations,
@@ -685,8 +686,7 @@ export const useReplicaPull = ({
   }, [user]);
 
   useEffect(() => {
-    if (!appService) return;
-    if (!user) return;
+    if (!appService || !user || isMacVoiceAppLocal()) return;
 
     for (const kind of kinds) registeredKinds.add(kind);
 

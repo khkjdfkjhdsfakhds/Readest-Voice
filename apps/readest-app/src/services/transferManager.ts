@@ -1,3 +1,4 @@
+import { isMacVoiceAppLocal } from '@/utils/macVoiceApp';
 import { Book } from '@/types/book';
 import { AppService, BaseDir } from '@/types/system';
 import {
@@ -148,6 +149,9 @@ class TransferManager {
     this.updateBook = updateBook;
     this._ = translationFn;
     await this.loadPersistedQueue();
+    if (isMacVoiceAppLocal() && useTransferStore.getState().getPendingTransfers().length > 0) {
+      useTransferStore.getState().pauseQueue();
+    }
     this.reconcileUploadsWithProvider();
     this.isInitialized = true;
     this.isInitializing = false;

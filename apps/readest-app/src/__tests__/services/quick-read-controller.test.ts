@@ -4,6 +4,7 @@ import {
   QuickReadController,
   type QuickReadAudioDriver,
 } from '@/services/tts/quickRead/QuickReadController';
+import { QuickReadVoiceCatalog } from '@/services/tts/quickRead/QuickReadVoiceCatalog';
 import type { QuickReadTriggerPayload } from '@/services/tts/quickRead/types';
 import { TTSUtils } from '@/services/tts/TTSUtils';
 import {
@@ -21,6 +22,7 @@ const LOCAL_SERVICE: CustomTTSService = {
   apiKey: 'local',
   model: 'voxcpm2',
   responseFormat: 'wav',
+  voices: 'demo',
   addedAt: 1,
   updatedAt: 1,
 };
@@ -714,6 +716,72 @@ describe('QuickReadController', () => {
     expect(audio.getScheduledCount()).toBe(0);
   });
 
+  it('reuses cached audio across a catalog-only refresh and invalidates it on a voice version change', async () => {
+    const services = [LOCAL_SERVICE];
+    const catalog = new QuickReadVoiceCatalog(() => services);
+    const refresh = (version: string) =>
+      catalog.refresh(LOCAL_SERVICE.id, async () => ({
+        engine: 'voxcpm2',
+        model: LOCAL_SERVICE.model,
+        voices: [{ id: 'demo', name: '测试音色', lang: 'zh-CN', version }],
+      }));
+    const choice = () => catalog.getSnapshot().groups[0]!.voices[0]!;
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => services,
+      voiceCatalog: catalog,
+      audioDriver: makeFakeAudio().driver,
+      synthesize,
+    });
+    await refresh('one');
+    const oldRevision = choice().catalogRevision;
+    await ctrl.selectVoice(choice());
+    await ctrl.handleTrigger(makePayload({ text: 'Caf\u00e9。' }));
+    await refresh('one');
+    expect(choice().catalogRevision).not.toBe(oldRevision);
+    await ctrl.handleTrigger(makePayload({ text: 'Cafe\u0301。' }));
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    await refresh('two');
+    await ctrl.selectVoice(choice());
+    await ctrl.handleTrigger(makePayload({ text: 'Caf\u00e9。' }));
+    expect(synthesize).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops before decoding when the local hub serves a different reference version', async () => {
+    const services = [LOCAL_SERVICE, CLOUD_MINIMAX];
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:female-shaonv', 'zh-CN');
+    const catalog = new QuickReadVoiceCatalog(() => services);
+    await catalog.refresh(LOCAL_SERVICE.id, async () => ({
+      engine: 'voxcpm2',
+      model: LOCAL_SERVICE.model,
+      voices: [{ id: 'demo', name: '测试音色', lang: 'zh-CN', version: 'expected' }],
+    }));
+    const fetchAudio = vi.spyOn(window, 'fetch').mockResolvedValue(
+      new Response(new ArrayBuffer(16), {
+        headers: { 'X-TTS-Voice': 'demo', 'X-TTS-Voice-Version': 'changed' },
+      }),
+    );
+    const audio = makeFakeAudio();
+    const ctrl = new QuickReadController({
+      getServices: () => services,
+      voiceCatalog: catalog,
+      audioDriver: audio.driver,
+    });
+    try {
+      await ctrl.selectVoice(catalog.getSnapshot().groups[0]!.voices[0]!);
+      await ctrl.handleTrigger(makePayload({ text: '本地音色。' }));
+      expect(fetchAudio).toHaveBeenCalledExactlyOnceWith(
+        LOCAL_SERVICE.baseUrl + '/audio/speech',
+        expect.objectContaining({ redirect: 'error' }),
+      );
+      expect(audio.driver.decode).not.toHaveBeenCalled();
+      expect(ctrl.getSnapshot()).toMatchObject({ status: 'error', errorCode: 'unknown_voice' });
+    } finally {
+      ctrl.dispose();
+      fetchAudio.mockRestore();
+    }
+  });
+
   it('latest trigger wins across 3 rapid switches', async () => {
     TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN', {
       localOnly: true,
@@ -775,7 +843,9 @@ describe('QuickReadController', () => {
       },
     );
     const audio = makeFakeAudio();
+    const voiceCatalog = new QuickReadVoiceCatalog(() => [LOCAL_SERVICE, CLOUD_MINIMAX]);
     const ctrl = new QuickReadController({
+      voiceCatalog,
       getServices: () => [LOCAL_SERVICE, CLOUD_MINIMAX],
       audioDriver: audio.driver,
       synthesize,
@@ -783,7 +853,11 @@ describe('QuickReadController', () => {
 
     const p = ctrl.handleTrigger(makePayload({ text: '第一句。第二句。第三句。' }));
     await new Promise((r) => setTimeout(r, 15));
-    await ctrl.selectVoice('local-voxcpm2:demo', 'custom-tts');
+    const localVoice = voiceCatalog
+      .getSnapshot()
+      .groups.find((group) => group.id === LOCAL_SERVICE.id)!.voices[0]!;
+    await ctrl.selectVoice(localVoice);
+    expect(TTSUtils.getGlobalDefaultVoice()?.voiceId).toBe('cloud-minimax-turbo:female-1');
     releaseFirst(new ArrayBuffer(16));
     await p;
 
@@ -855,19 +929,76 @@ describe('QuickReadController', () => {
     expect(audio.getScheduledCount()).toBe(0);
   });
 
-  it('UX-Edge: selecting an Edge Neural voice ID resolves as edge-tts, never custom-tts', async () => {
-    const synthesize = vi.fn(async () => new ArrayBuffer(16));
-    const audio = makeFakeAudio();
+  it('selects Edge independently from the ebook default', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN');
+    const voiceCatalog = new QuickReadVoiceCatalog(() => [LOCAL_SERVICE]);
     const ctrl = new QuickReadController({
-      getServices: () => [LOCAL_SERVICE, CLOUD_MINIMAX],
-      audioDriver: audio.driver,
-      synthesize,
+      voiceCatalog,
+      getServices: () => [LOCAL_SERVICE],
+      audioDriver: makeFakeAudio().driver,
     });
+    voiceCatalog.sync();
+    const edgeVoice = voiceCatalog
+      .getSnapshot()
+      .groups.find((group) => group.id === 'edge-tts')!
+      .languages!.flatMap((language) => language.voices)
+      .find((voice) => voice.voiceId === 'zh-CN-XiaoxiaoNeural')!;
+    await ctrl.selectVoice(edgeVoice);
+    expect(TTSUtils.getGlobalDefaultVoice()?.voiceId).toBe('local-voxcpm2:demo');
+    expect(ctrl.getSnapshot()).toMatchObject({ voiceId: edgeVoice.voiceId, localOnly: false });
+    ctrl.dispose();
+  });
 
-    await ctrl.selectVoice('zh-CN-XiaoxiaoNeural');
-    expect(TTSUtils.getGlobalDefaultVoice()?.engine).toBe('edge-tts');
-    expect(TTSUtils.getGlobalDefaultVoice()?.voiceId).toBe('zh-CN-XiaoxiaoNeural');
-    expect(ctrl.getSnapshot().localOnly).toBe(false);
+  it('dispatches the exact service configuration frozen before cloud confirmation', async () => {
+    const service = { ...CLOUD_MINIMAX, instructions: 'original instructions' };
+    const dispatch = vi.fn<QuickReadNativeSpeech['dispatch']>(
+      async (gate, _transport, submitted) => {
+        submitted(gate.chars);
+        const packet = new ArrayBuffer(18);
+        new DataView(packet).setUint16(0, 200);
+        return packet;
+      },
+    );
+    const confirmCloud = vi.fn<QuickReadNativeSpeech['confirmCloud']>(async () => true);
+    const nativeSpeech: QuickReadNativeSpeech = {
+      dispatch,
+      confirmCloud,
+      getBillingState: async () => 'not_sent',
+      setBillingState: async () => {},
+      clearBillingState: async () => true,
+      cancel: vi.fn(),
+    };
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:female-shaonv', 'zh-CN');
+    const ctrl = new QuickReadController({
+      getServices: () => [service],
+      audioDriver: makeFakeAudio().driver,
+      nativeSpeech,
+    });
+    ctrl.updateSettings({ cloudConfirmThreshold: 4 });
+    const original = { ...service };
+    await ctrl.handleTrigger(makePayload({ text: '一段需要确认的文字。' }));
+    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
+    service.instructions = 'changed instructions';
+    service.model = 'changed-model';
+    service.baseUrl = 'https://edited.invalid';
+    service.apiKey = 'changed-key';
+    await ctrl.confirmCloud();
+    const [gate, transport] = dispatch.mock.calls[0]!;
+    expect(gate.confirmationKey).toBe(confirmCloud.mock.calls[0]?.[2]);
+    expect(transport).toMatchObject({
+      kind: 'http',
+      url: original.baseUrl + '/audio/speech',
+      headers: { Authorization: 'Bearer ' + original.apiKey },
+    });
+    if (transport.kind !== 'http') throw new Error('Wrong TTS transport');
+    expect(JSON.parse(transport.body)).toMatchObject({
+      model: original.model,
+      voice: 'female-shaonv',
+      input: '一段需要确认的文字。',
+      instructions: original.instructions,
+      response_format: original.responseFormat,
+    });
+    ctrl.dispose();
   });
 
   it('surfaces a prefetch failure only when the current clause naturally ends', async () => {

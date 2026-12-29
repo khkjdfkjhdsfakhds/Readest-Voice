@@ -25,7 +25,7 @@ private final class QuickReadMacRuntime: NSObject {
     private var requestLifecycle = "cancelled"
     private var settings: QuickReadSettings = .default
     private var currentState: QuickReadPanelState = .initial
-    private var voices: [QuickReadVoiceOption] = []
+    private let voiceMenu = QuickReadVoiceMenu()
     private var started = false
     private let gemini = GeminiRouter()
     private var results: [UUID: QuickResultPanel] = [:]
@@ -121,15 +121,15 @@ private final class QuickReadMacRuntime: NSObject {
     }
 
     func updateVoicesJSON(_ json: String) {
-        guard let data = json.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([QuickReadVoiceOption].self, from: data) else {
-            return
-        }
         DispatchQueue.main.async { [weak self] in
-            self?.voices = decoded
-            self?.panelController.updateVoices(decoded)
-            self?.rebuildStatusBarMenu()
+            guard let self, self.voiceMenu.catalog.update(json) else { return }
+            self.panelController.updateVoices(self.voiceMenu.catalog)
+            self.rebuildStatusBarMenu()
         }
+    }
+
+    func showVoiceFeedback(_ message: String) {
+        panelController.showTransientFeedback(message)
     }
 
     func hotkeyStatusesJSON() -> String {
@@ -248,17 +248,29 @@ private final class QuickReadMacRuntime: NSObject {
                 self.emit(QuickReadNativeEvent(event: "control", action: action, requestId: self.currentState.requestId))
             }
         }
-        panelController.onSelectVoice = { [weak self] engine, voiceId in
-            self?.emit(QuickReadNativeEvent(event: "select_voice", voiceId: voiceId, engine: engine))
+        let select: (QuickReadVoiceSelection) -> Void = { [weak self] selection in
+            self?.emit(QuickReadNativeEvent(event: "select_voice", voiceSelection: selection))
+        }
+        let refresh: (String) -> Void = { [weak self] serviceId in
+            self?.emit(QuickReadNativeEvent(event: "refresh_local_voices", serviceId: serviceId))
+        }
+        let manage: () -> Void = { [weak self] in
+            self?.emit(QuickReadNativeEvent(event: "control", action: "open_custom_tts"))
+        }
+        let feedback: (String) -> Void = { [weak self] message in
+            self?.showVoiceFeedback(message)
+        }
+        for menu in [voiceMenu, panelController.voiceMenu] {
+            menu.onSelect = select
+            menu.onRefresh = refresh
+            menu.onManage = manage
+            menu.onFeedback = feedback
         }
         panelController.onSetRate = { [weak self] rate in
             self?.emit(QuickReadNativeEvent(event: "set_rate", rate: rate))
         }
         panelController.onOpenAccessibilitySettings = {
             AXExtractor.openAccessibilitySettings()
-        }
-        panelController.onOpenMainWindow = { [weak self] in
-            self?.emit(QuickReadNativeEvent(event: "control", action: "open_main_window"))
         }
     }
 
@@ -492,22 +504,7 @@ private final class QuickReadMacRuntime: NSObject {
         }
 
         let voiceParent = NSMenuItem(title: "快速切换音色", action: nil, keyEquivalent: "")
-        let voiceMenu = NSMenu()
-        if voices.isEmpty {
-            let empty = NSMenuItem(title: "请先打开主窗口配置音色", action: #selector(menuOpenMain), keyEquivalent: "")
-            empty.target = self
-            voiceMenu.addItem(empty)
-        } else {
-            for v in voices {
-                let tag = v.localOnly ? "本地" : "云端"
-                let entry = NSMenuItem(title: "[\(tag)] \(v.label)", action: #selector(menuPickVoice(_:)), keyEquivalent: "")
-                entry.target = self
-                entry.representedObject = [v.engine, v.id]
-                entry.state = v.id == currentState.voiceId ? .on : .off
-                voiceMenu.addItem(entry)
-            }
-        }
-        voiceParent.submenu = voiceMenu
+        voiceParent.submenu = voiceMenu.makeMenu()
         menu.addItem(voiceParent)
 
         let trusted = AXExtractor.isAccessibilityTrusted(prompt: false)
@@ -540,11 +537,6 @@ private final class QuickReadMacRuntime: NSObject {
     @objc private func menuRestoreMiniWindow() {
         guard let id = currentState.requestId, acceptsRequest(id) else { return }
         panelController.restoreMiniWindow()
-    }
-    @objc private func menuPickVoice(_ sender: NSMenuItem) {
-        if let pair = sender.representedObject as? [String], pair.count == 2 {
-            emit(QuickReadNativeEvent(event: "select_voice", voiceId: pair[1], engine: pair[0]))
-        }
     }
     @objc private func menuOpenAX() { AXExtractor.openAccessibilitySettings() }
     @objc private func menuOpenMain() { emit(QuickReadNativeEvent(event: "control", action: "open_main_window")) }
@@ -630,6 +622,13 @@ public func qr_mac_update_settings(_ jsonPtr: UnsafePointer<CChar>?) {
 public func qr_mac_update_voices(_ jsonPtr: UnsafePointer<CChar>?) {
     guard let jsonPtr = jsonPtr else { return }
     QuickReadMacRuntime.shared.updateVoicesJSON(String(cString: jsonPtr))
+}
+
+@_cdecl("qr_mac_voice_feedback")
+public func qr_mac_voice_feedback(_ message: UnsafePointer<CChar>?) {
+    guard let message else { return }
+    let text = String(cString: message)
+    DispatchQueue.main.async { QuickReadMacRuntime.shared.showVoiceFeedback(text) }
 }
 
 @_cdecl("qr_mac_is_ax_trusted")

@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { getRuntimeConfig } from '@/services/runtimeConfig';
+import { isMacVoiceAppLocal } from './macVoiceApp';
 import { withAuthRequestTimeout } from './authRequestTimeout';
 
 const supabaseUrl =
@@ -52,13 +53,26 @@ const proxyAuthFetch: typeof fetch = async (input, init) => {
   }
 };
 
-export const supabase = createClient(
-  supabaseUrl,
-  supabaseAnonKey,
-  READEST_CLOUD_HOSTS.includes(new URL(supabaseUrl).hostname)
-    ? { auth: { storageKey: 'sb-readest-auth-token' }, global: { fetch: proxyAuthFetch } }
-    : { global: { fetch: authFetch } },
-);
+const makeSupabase = (autoRefreshToken = true) => {
+  const readestCloud = READEST_CLOUD_HOSTS.includes(new URL(supabaseUrl).hostname);
+  return createClient(supabaseUrl, supabaseAnonKey, {
+    auth: { autoRefreshToken, ...(readestCloud && { storageKey: 'sb-readest-auth-token' }) },
+    global: { fetch: readestCloud ? proxyAuthFetch : authFetch },
+  });
+};
+
+// Supabase loads its stored session as soon as a client is created. In the local
+// Voice build, defer construction to an explicit cloud action (e.g. signing in).
+let localClient: ReturnType<typeof makeSupabase> | undefined;
+export const supabase = isMacVoiceAppLocal()
+  ? new Proxy({} as ReturnType<typeof makeSupabase>, {
+      get(_target, property) {
+        const client = (localClient ??= makeSupabase(false));
+        const value = Reflect.get(client, property);
+        return typeof value === 'function' ? value.bind(client) : value;
+      },
+    })
+  : makeSupabase();
 
 export const createSupabaseClient = (accessToken?: string) => {
   return createClient(supabaseUrl, supabaseAnonKey, {

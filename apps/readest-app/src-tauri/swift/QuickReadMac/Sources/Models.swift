@@ -155,13 +155,80 @@ public struct QuickReadTriggerPayload: Codable {
 
 // MARK: - Panel State & Settings pushed from Rust/TS
 
-public struct QuickReadVoiceOption: Codable {
-    public let id: String
-    public let engine: String
-    public let label: String
-    public let localOnly: Bool
-    public let isDefault: Bool
-    public let isFavorite: Bool
+struct LegacyQuickReadVoiceOption: Decodable {
+    let id: String
+    let label: String
+}
+
+public struct QuickReadVoiceSelection: Codable, Equatable {
+    let engine: String
+    let serviceId: String
+    let modelId: String
+    let voiceId: String
+    let voiceVersion: String
+    let catalogRevision: String
+}
+
+struct QuickReadVoiceOption: Decodable {
+    let selection: QuickReadVoiceSelection
+    let label: String
+    let localOnly: Bool
+
+    private enum CodingKeys: String, CodingKey { case label, localOnly }
+
+    init(from decoder: Decoder) throws {
+        selection = try QuickReadVoiceSelection(from: decoder)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        label = try container.decode(String.self, forKey: .label)
+        localOnly = try container.decode(Bool.self, forKey: .localOnly)
+    }
+}
+
+struct QuickReadVoiceCatalog: Decodable {
+    struct Group: Decodable {
+        struct Language: Decodable {
+            let label: String
+            let voices: [QuickReadVoiceOption]
+        }
+        let id: String
+        let label: String
+        let voices: [QuickReadVoiceOption]
+        let languages: [Language]?
+        let refreshServiceId: String?
+        let refreshMessage: String?
+
+        var allVoices: [QuickReadVoiceOption] { voices + (languages ?? []).flatMap(\.voices) }
+    }
+    let version: Int
+    let catalogRevision: String
+    let groups: [Group]
+    let selected: QuickReadVoiceSelection?
+
+    func accepts(_ selection: QuickReadVoiceSelection) -> Bool {
+        selection.catalogRevision == catalogRevision &&
+            groups.contains { $0.allVoices.contains { $0.selection == selection } }
+    }
+}
+
+struct QuickReadVoiceCatalogState {
+    private(set) var current: QuickReadVoiceCatalog?
+    private(set) var legacy: [LegacyQuickReadVoiceOption] = []
+
+    mutating func update(_ json: String) -> Bool {
+        let data = Data(json.utf8)
+        let decoder = JSONDecoder()
+        if let catalog = try? decoder.decode(QuickReadVoiceCatalog.self, from: data),
+           catalog.version == 2, !catalog.catalogRevision.isEmpty {
+            current = catalog
+            legacy = []
+            return true
+        }
+        if current == nil, let voices = try? decoder.decode([LegacyQuickReadVoiceOption].self, from: data) {
+            legacy = voices
+            return true
+        }
+        return false
+    }
 }
 
 public enum CloudPrefetchMode: String, Codable {
@@ -475,8 +542,8 @@ public struct QuickReadNativeEvent: Codable {
     public let payload: QuickReadTriggerPayload?
     public let settingKey: String?
     public let settingValue: String?
-    public let voiceId: String?
-    public let engine: String?
+    public let voiceSelection: QuickReadVoiceSelection?
+    public let serviceId: String?
     public let rate: Double?
     public let nextReplyKey: String?
     public let reason: String?
@@ -491,8 +558,8 @@ public struct QuickReadNativeEvent: Codable {
         payload: QuickReadTriggerPayload? = nil,
         settingKey: String? = nil,
         settingValue: String? = nil,
-        voiceId: String? = nil,
-        engine: String? = nil,
+        voiceSelection: QuickReadVoiceSelection? = nil,
+        serviceId: String? = nil,
         rate: Double? = nil,
         nextReplyKey: String? = nil,
         reason: String? = nil,
@@ -506,8 +573,8 @@ public struct QuickReadNativeEvent: Codable {
         self.payload = payload
         self.settingKey = settingKey
         self.settingValue = settingValue
-        self.voiceId = voiceId
-        self.engine = engine
+        self.voiceSelection = voiceSelection
+        self.serviceId = serviceId
         self.rate = rate
         self.nextReplyKey = nextReplyKey
         self.reason = reason

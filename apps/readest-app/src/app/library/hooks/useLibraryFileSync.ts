@@ -1,3 +1,4 @@
+import { isMacVoiceAppLocal } from '@/utils/macVoiceApp';
 import { useEffect, useMemo, useRef } from 'react';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
@@ -57,7 +58,7 @@ export const useLibraryFileSync = () => {
   // plus the initial load pull. A custom font import or delete saves a new
   // `customFonts` list, and the pass carries fonts too (#7793).
   useEffect(() => {
-    if (!hasBackends || !libraryLoaded) return;
+    if (!hasBackends || !libraryLoaded || isMacVoiceAppLocal()) return;
     debouncedSync();
   }, [library, customFonts, libraryLoaded, hasBackends, debouncedSync]);
 };

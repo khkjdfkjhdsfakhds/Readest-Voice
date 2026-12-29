@@ -1,3 +1,4 @@
+import { isMacVoiceAppLocal } from '@/utils/macVoiceApp';
 import { useEffect } from 'react';
 import type { Book } from '@/types/book';
 import { getBookshelfField } from '@/services/bookshelves/fields';
@@ -38,7 +39,7 @@ const getMissingBooks = (library: Book[], keepOffline: Record<string, number> = 
 export const useKeepOffline = (enabled: boolean) => {
   const keepOffline = useSettingsStore((state) => state.settings.keepOffline);
   const missing = useLibraryStore((state) =>
-    enabled
+    enabled && !isMacVoiceAppLocal()
       ? getMissingBooks(state.library, keepOffline)
           .map((book) => book.hash)
           .join()

@@ -1,5 +1,6 @@
 'use client';
 
+import { isMacVoiceAppLocal } from '@/utils/macVoiceApp';
 import posthog, { type CaptureResult } from 'posthog-js';
 import { ReactNode } from 'react';
 import { PostHogProvider } from 'posthog-js/react';
@@ -38,6 +39,7 @@ const cutPageAddresses = (event: CaptureResult | null) => {
  */
 export const initPostHog = () => {
   if (
+    isMacVoiceAppLocal() ||
     initialized ||
     typeof window === 'undefined' ||
     process.env['NODE_ENV'] !== 'production' ||

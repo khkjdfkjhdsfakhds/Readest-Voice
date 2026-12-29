@@ -1,3 +1,4 @@
+import { isMacVoiceAppLocal } from '@/utils/macVoiceApp';
 import { useCallback, useEffect, useRef } from 'react';
 import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
@@ -59,7 +60,7 @@ export function useInboxDrainer(): void {
   const runningRef = useRef(false);
 
   const runDrain = useCallback(async () => {
-    if (!user || !appService || runningRef.current) return;
+    if (!user || !appService || runningRef.current || isMacVoiceAppLocal()) return;
     // Per-device opt-out: this device does not claim/process inbox items.
     if (!isInboxDrainEnabled()) return;
     // Throttle: focus, visibility and remounts fire in bursts, so drain (and so

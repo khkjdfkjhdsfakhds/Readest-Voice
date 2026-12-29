@@ -59,6 +59,12 @@ fn main() {
             "claim_playback_owner",
             "release_playback_owner",
             "quick_read_ready",
+            "quick_read_voice_feedback",
+            "quick_read_settings_navigation",
+            "quick_read_refresh_local_voices",
+            "quick_read_system_voices",
+            "quick_read_synthesize_system_speech",
+            "quick_read_cancel_system_speech",
             "quick_read_request_state",
             "quick_read_get_billing_state",
             "quick_read_confirm_cloud",
@@ -209,7 +215,10 @@ fn propagate_voice_build_flags() {
 
 fn build_quick_read_mac_swift() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let sources_dir = manifest_dir.join("swift").join("QuickReadMac").join("Sources");
+    let sources_dir = manifest_dir
+        .join("swift")
+        .join("QuickReadMac")
+        .join("Sources");
     println!("cargo:rerun-if-changed={}", sources_dir.display());
 
     let mut swift_files: Vec<PathBuf> = fs::read_dir(&sources_dir)
@@ -238,8 +247,11 @@ fn build_quick_read_mac_swift() {
         .args(["--show-sdk-path"])
         .output()
         .expect("Failed to query macOS SDK path via xcrun");
-    let sdk_path = String::from_utf8_lossy(&sdk_output.stdout).trim().to_string();
+    let sdk_path = String::from_utf8_lossy(&sdk_output.stdout)
+        .trim()
+        .to_string();
 
+    let module_cache = out_dir.join("quick-read-swift-modules");
     let mut cmd = Command::new("swiftc");
     cmd.args([
         "-swift-version",
@@ -247,6 +259,10 @@ fn build_quick_read_mac_swift() {
         "-parse-as-library",
         "-emit-library",
         "-static",
+        "-module-cache-path",
+        module_cache
+            .to_str()
+            .expect("valid Swift module cache path"),
         "-module-name",
         "QuickReadMac",
         "-target",
@@ -269,7 +285,14 @@ fn build_quick_read_mac_swift() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=QuickReadMac");
-    for fw in ["AppKit", "ApplicationServices", "Carbon", "CoreAudio", "Foundation"] {
+    for fw in [
+        "AppKit",
+        "ApplicationServices",
+        "AVFoundation",
+        "Carbon",
+        "CoreAudio",
+        "Foundation",
+    ] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
     for fw in [

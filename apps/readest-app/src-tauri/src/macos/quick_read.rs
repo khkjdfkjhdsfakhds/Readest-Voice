@@ -23,6 +23,8 @@ use crate::playback_arbiter;
 pub const QUICK_READ_TRIGGER_EVENT: &str = "quick-read-trigger";
 pub const QUICK_READ_CONTROL_EVENT: &str = "quick-read-control";
 pub const QUICK_READ_SELECT_VOICE_EVENT: &str = "quick-read-select-voice";
+const QUICK_READ_SETTINGS_NAVIGATION_EVENT: &str = "quick-read-settings-navigation";
+const QUICK_READ_REFRESH_VOICES_EVENT: &str = "quick-read-refresh-voices";
 pub const QUICK_READ_SET_RATE_EVENT: &str = "quick-read-set-rate";
 pub const QUICK_READ_SETTING_EVENT: &str = "quick-read-setting-changed";
 pub const QUICK_READ_OWNER_ID: &str = "quick-read";
@@ -33,6 +35,7 @@ mod ffi {
     use std::os::raw::c_char;
 
     pub type EventCallback = extern "C" fn(*const c_char);
+    pub type SystemSpeechCallback = extern "C" fn(*const c_char, *const u8, isize, *const c_char);
 
     extern "C" {
         pub fn qr_mac_init();
@@ -56,6 +59,7 @@ mod ffi {
         pub fn qr_mac_update_state(json: *const c_char);
         pub fn qr_mac_update_settings(json: *const c_char);
         pub fn qr_mac_update_voices(json: *const c_char);
+        pub fn qr_mac_voice_feedback(message: *const c_char);
         pub fn qr_mac_is_ax_trusted() -> bool;
         pub fn qr_mac_prompt_ax_permission() -> bool;
         pub fn qr_mac_open_ax_settings();
@@ -64,6 +68,14 @@ mod ffi {
         pub fn qr_mac_copy_hotkey_status_json() -> *mut c_char;
         pub fn qr_mac_free_string(ptr: *mut c_char);
         pub fn qr_mac_shutdown();
+        pub fn qr_mac_system_voices() -> *mut c_char;
+        pub fn qr_mac_system_synthesize(
+            id: *const c_char,
+            voice: *const c_char,
+            text: *const c_char,
+            callback: Option<SystemSpeechCallback>,
+        );
+        pub fn qr_mac_system_cancel(id: *const c_char);
     }
 }
 
@@ -164,8 +176,8 @@ struct NativeEventEnvelope {
     payload: Option<QuickReadTriggerPayload>,
     setting_key: Option<String>,
     setting_value: Option<String>,
-    voice_id: Option<String>,
-    engine: Option<String>,
+    voice_selection: Option<VoiceSelection>,
+    service_id: Option<String>,
     rate: Option<f64>,
     reason: Option<String>,
     #[cfg_attr(not(readest_voice_local), allow(dead_code))]
@@ -175,6 +187,24 @@ struct NativeEventEnvelope {
     selection_token: Option<String>,
     #[cfg_attr(not(readest_voice_local), allow(dead_code))]
     source_privacy: Option<SourcePrivacy>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceSelection {
+    engine: String,
+    service_id: String,
+    model_id: String,
+    voice_id: String,
+    catalog_revision: String,
+    voice_version: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsDestination {
+    QuickRead,
+    CustomTts,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,7 +248,11 @@ struct BridgeInner {
     panel_revision: u64,
     request: Option<RequestState>,
     pending_payload: Option<QuickReadTriggerPayload>,
-    pending_navigation: bool,
+    pending_navigation: Option<SettingsDestination>,
+    #[cfg(readest_voice_local)]
+    system_speech: HashMap<String, CancellationToken>,
+    #[cfg(readest_voice_local)]
+    cancelled_system_speech: HashSet<String>,
     pending_settings: std::collections::BTreeMap<String, String>,
     billing: HashMap<String, BillingRecord>,
     dispatches: HashMap<String, CancellationToken>,
@@ -241,6 +275,8 @@ impl QuickReadBridgeState {
             lifecycle: RequestLifecycle::Active,
             actual_dispatched_chars: 0,
         };
+        #[cfg(readest_voice_local)]
+        inner.cancel_system_speech();
         inner.request = Some(state.clone());
         inner.confirmed_key = None;
         inner.cancelled_before_dispatch.clear();
@@ -284,6 +320,8 @@ impl QuickReadBridgeState {
         };
         inner.request = Some(after.clone());
         if lifecycle == RequestLifecycle::Cancelled {
+            #[cfg(readest_voice_local)]
+            inner.cancel_system_speech();
             inner.pending_payload = None;
         }
         Some(after)
@@ -321,6 +359,20 @@ impl QuickReadBridgeState {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn queue_navigation(&self, destination: SettingsDestination) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pending_navigation = Some(destination);
+        inner.frontend_ready
+    }
+
+    fn take_navigation(&self) -> Option<SettingsDestination> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_navigation
+            .take()
     }
 
     #[cfg(test)]
@@ -480,14 +532,14 @@ fn handle_native_event(app: &AppHandle, raw_json: &str) {
                     show_main_window(app);
                     return;
                 }
-                "open_quick_read_settings" => {
-                    show_main_window(app);
-                    let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if !inner.frontend_ready {
-                        inner.pending_navigation = true;
-                        return;
-                    }
-                    None
+                "open_quick_read_settings" | "open_custom_tts" => {
+                    let destination = if action == "open_custom_tts" {
+                        SettingsDestination::CustomTts
+                    } else {
+                        SettingsDestination::QuickRead
+                    };
+                    queue_settings_navigation(app, &state, destination);
+                    return;
                 }
                 _ => {
                     let current = state.current(evt.request_id.as_deref());
@@ -504,12 +556,13 @@ fn handle_native_event(app: &AppHandle, raw_json: &str) {
             emit_control(app, action, reason, request);
         }
         "select_voice" => {
-            if let Some(voice_id) = evt.voice_id {
-                let _ = app.emit_to(
-                    "main",
-                    QUICK_READ_SELECT_VOICE_EVENT,
-                    serde_json::json!({ "voiceId": voice_id, "engine": evt.engine }),
-                );
+            if let Some(selection) = evt.voice_selection {
+                let _ = app.emit_to("main", QUICK_READ_SELECT_VOICE_EVENT, selection);
+            }
+        }
+        "refresh_local_voices" => {
+            if let Some(id) = evt.service_id {
+                let _ = app.emit_to("main", QUICK_READ_REFRESH_VOICES_EVENT, id);
             }
         }
         "set_rate" => {
@@ -539,6 +592,35 @@ fn handle_native_event(app: &AppHandle, raw_json: &str) {
         }
         _ => {}
     }
+}
+
+fn queue_settings_navigation(
+    app: &AppHandle,
+    bridge: &QuickReadBridgeState,
+    destination: SettingsDestination,
+) {
+    let ready = bridge.queue_navigation(destination);
+    show_main_window(app);
+    if ready {
+        let _ = app.emit_to("main", QUICK_READ_SETTINGS_NAVIGATION_EVENT, ());
+    }
+}
+
+#[tauri::command]
+pub fn quick_read_settings_navigation(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    destination: Option<SettingsDestination>,
+) -> Option<SettingsDestination> {
+    if window.label() != "main" || !is_voice_bundle(&app) {
+        return None;
+    }
+    let bridge = app.state::<QuickReadBridgeState>();
+    if let Some(destination) = destination {
+        queue_settings_navigation(&app, &bridge, destination);
+        return None;
+    }
+    bridge.take_navigation()
 }
 
 pub fn show_main_window(app: &AppHandle) {
@@ -591,7 +673,7 @@ pub fn quick_read_ready(app: AppHandle) -> Result<(), String> {
     let (navigation, settings) = {
         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
-            std::mem::take(&mut inner.pending_navigation),
+            inner.pending_navigation.is_some(),
             std::mem::take(&mut inner.pending_settings),
         )
     };
@@ -603,11 +685,7 @@ pub fn quick_read_ready(app: AppHandle) -> Result<(), String> {
         );
     }
     if navigation {
-        let _ = app.emit_to(
-            "main",
-            QUICK_READ_CONTROL_EVENT,
-            serde_json::json!({ "action": "open_quick_read_settings" }),
-        );
+        let _ = app.emit_to("main", QUICK_READ_SETTINGS_NAVIGATION_EVENT, ());
     }
     if let Some(request) = state.current(None) {
         if request.lifecycle != RequestLifecycle::Cancelled {
@@ -1262,9 +1340,383 @@ pub fn quick_read_open_main_window(app: AppHandle) {
     show_main_window(&app);
 }
 
+#[tauri::command]
+pub fn quick_read_voice_feedback(app: AppHandle, window: tauri::WebviewWindow, code: String) {
+    #[cfg(readest_voice_local)]
+    if window.label() == "main" && is_voice_bundle(&app) {
+        let message = match code.as_str() {
+            "stale_catalog" => c"音色目录已变化，请重新打开菜单并选择音色。",
+            "local_catalog_busy" => c"另一项本地音色正在刷新，请稍候。",
+            "invalid_local_catalog" => c"本地服务已停用或地址有误，请在语音模型设置检查。",
+            "local_catalog_refresh_failed" => c"刷新失败，已保留上次可用目录。请检查本地语音服务。",
+            "save_voice_failed" => c"无法保存随手朗读音色，请检查应用的本地存储。",
+            _ => c"所选音色已不可用，请检查语音服务并重新选择。",
+        };
+        unsafe { ffi::qr_mac_voice_feedback(message.as_ptr()) };
+    }
+    let _ = (app, window, code);
+}
+
+fn local_voice_catalog_url(service_id: &str, raw: &str) -> Result<reqwest::Url, &'static str> {
+    let route = match service_id {
+        "local-voxcpm2" => "/engines/voxcpm2/v1/audio/voices",
+        "local-qwen3" => "/engines/qwen3/v1/audio/voices",
+        _ => return Err("invalid_local_catalog"),
+    };
+    let url = reqwest::Url::parse(raw).map_err(|_| "invalid_local_catalog")?;
+    if url.as_str() != raw
+        || !matches!(url.scheme(), "http" | "https")
+        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        || url.port() == Some(0)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.path() != route
+        || url.query() != Some("refresh=1")
+    {
+        return Err("invalid_local_catalog");
+    }
+    Ok(url)
+}
+
+async fn fetch_local_voice_catalog(url: reqwest::Url) -> Result<serde_json::Value, &'static str> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve_to_addrs(
+            "localhost",
+            &["127.0.0.1:0".parse().unwrap(), "[::1]:0".parse().unwrap()],
+        )
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|_| "local_catalog_refresh_failed")?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "local_catalog_refresh_failed")?;
+    if !response.status().is_success() {
+        return Err("local_catalog_refresh_failed");
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "local_catalog_refresh_failed")?
+    {
+        if data.len() + chunk.len() > 1024 * 1024 {
+            return Err("local_catalog_refresh_failed");
+        }
+        data.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&data).map_err(|_| "local_catalog_refresh_failed")
+}
+
+#[tauri::command]
+pub async fn quick_read_refresh_local_voices(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    service_id: String,
+    url: String,
+) -> Result<serde_json::Value, &'static str> {
+    if window.label() != "main" || !is_voice_bundle(&app) {
+        return Err("invalid_local_catalog");
+    }
+    fetch_local_voice_catalog(local_voice_catalog_url(&service_id, &url)?).await
+}
+
+#[tauri::command]
+pub async fn quick_read_system_voices(app: AppHandle, window: tauri::WebviewWindow) -> String {
+    #[cfg(readest_voice_local)]
+    if window.label() == "main" && is_voice_bundle(&app) {
+        unsafe {
+            let raw = ffi::qr_mac_system_voices();
+            if !raw.is_null() {
+                let json = std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned();
+                ffi::qr_mac_free_string(raw);
+                return json;
+            }
+        }
+    }
+    let _ = (app, window);
+    "[]".into()
+}
+
+#[cfg(readest_voice_local)]
+mod system_speech {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::c_char;
+    use tokio::sync::oneshot;
+
+    type Output = Result<Vec<u8>, &'static str>;
+    type Callbacks = Mutex<HashMap<String, oneshot::Sender<Output>>>;
+    static CALLBACKS: OnceLock<Callbacks> = OnceLock::new();
+
+    fn callbacks() -> &'static Callbacks {
+        CALLBACKS.get_or_init(Callbacks::default)
+    }
+
+    pub(super) fn valid_id(id: &str) -> bool {
+        uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+    }
+
+    extern "C" fn completed(id: *const c_char, data: *const u8, len: isize, error: *const c_char) {
+        if id.is_null() {
+            return;
+        }
+        let Ok(id) = (unsafe { CStr::from_ptr(id) }).to_str() else {
+            return;
+        };
+        let sender = callbacks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        let Some(sender) = sender else { return };
+        let result = if !error.is_null() {
+            Err(match unsafe { CStr::from_ptr(error) }.to_bytes() {
+                b"system_voice_cancelled" => "system_voice_cancelled",
+                b"system_voice_timeout" => "system_voice_timeout",
+                b"system_voice_format" => "system_voice_format",
+                _ => "system_voice_unavailable",
+            })
+        } else if !data.is_null() && (44..=64 * 1024 * 1024 + 44).contains(&len) {
+            Ok(unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec())
+        } else {
+            Err("system_voice_unavailable")
+        };
+        let _ = sender.send(result);
+    }
+
+    struct Attempt<'a> {
+        bridge: &'a QuickReadBridgeState,
+        id: String,
+        native_id: CString,
+    }
+
+    impl Drop for Attempt<'_> {
+        fn drop(&mut self) {
+            let mut inner = self.bridge.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut callbacks = callbacks().lock().unwrap_or_else(|e| e.into_inner());
+            if callbacks.remove(&self.id).is_some() {
+                unsafe { ffi::qr_mac_system_cancel(self.native_id.as_ptr()) };
+            }
+            inner.system_speech.remove(&self.id);
+        }
+    }
+
+    pub(super) async fn synthesize(
+        bridge: &QuickReadBridgeState,
+        request_id: &str,
+        seq: u64,
+        id: String,
+        voice: String,
+        text: String,
+    ) -> Output {
+        if !valid_id(&id)
+            || voice.is_empty()
+            || voice.len() > 512
+            || text.is_empty()
+            || text.len() > 64 * 1024
+        {
+            return Err("system_voice_unavailable");
+        }
+        let native_id = CString::new(id.as_str()).map_err(|_| "system_voice_unavailable")?;
+        let voice = CString::new(voice).map_err(|_| "system_voice_unavailable")?;
+        let text = CString::new(text).map_err(|_| "system_voice_unavailable")?;
+        let cancel = CancellationToken::new();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut inner = bridge.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.is_active(request_id, seq)
+                || inner.cancelled_system_speech.remove(&id)
+                || inner.system_speech.contains_key(&id)
+            {
+                return Err("system_voice_cancelled");
+            }
+            callbacks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), sender);
+            inner.system_speech.insert(id.clone(), cancel.clone());
+            unsafe {
+                ffi::qr_mac_system_synthesize(
+                    native_id.as_ptr(),
+                    voice.as_ptr(),
+                    text.as_ptr(),
+                    Some(completed),
+                )
+            };
+        }
+        let _attempt = Attempt {
+            bridge,
+            id,
+            native_id,
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("system_voice_cancelled"),
+            response = tokio::time::timeout(Duration::from_secs(50), receiver) => {
+                response.map_err(|_| "system_voice_timeout")?.map_err(|_| "system_voice_unavailable")?
+            }
+        }
+    }
+}
+
+#[cfg(readest_voice_local)]
+impl BridgeInner {
+    fn cancel_system_speech(&mut self) {
+        for token in self.system_speech.values() {
+            token.cancel();
+        }
+        self.cancelled_system_speech.clear();
+    }
+}
+
+#[tauri::command]
+pub async fn quick_read_synthesize_system_speech(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    request_id: String,
+    state_seq: u64,
+    synthesis_id: String,
+    voice_id: String,
+    text: String,
+) -> Result<tauri::ipc::Response, &'static str> {
+    #[cfg(readest_voice_local)]
+    if window.label() == "main" && is_voice_bundle(&app) {
+        let bridge = app.state::<QuickReadBridgeState>();
+        return system_speech::synthesize(
+            &bridge,
+            &request_id,
+            state_seq,
+            synthesis_id,
+            voice_id,
+            text,
+        )
+        .await
+        .map(tauri::ipc::Response::new);
+    }
+    let _ = (
+        app,
+        window,
+        request_id,
+        state_seq,
+        synthesis_id,
+        voice_id,
+        text,
+    );
+    Err("system_voice_unavailable")
+}
+
+#[tauri::command]
+pub fn quick_read_cancel_system_speech(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    request_id: String,
+    synthesis_id: String,
+) {
+    #[cfg(readest_voice_local)]
+    if window.label() == "main" && is_voice_bundle(&app) && system_speech::valid_id(&synthesis_id) {
+        let bridge = app.state::<QuickReadBridgeState>();
+        let mut inner = bridge.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cancel) = inner.system_speech.get(&synthesis_id) {
+            cancel.cancel();
+        } else if inner.request.as_ref().is_some_and(|state| {
+            state.request_id == request_id && state.lifecycle != RequestLifecycle::Cancelled
+        }) {
+            inner.cancelled_system_speech.insert(synthesis_id);
+        }
+        return;
+    }
+    let _ = (app, window, request_id, synthesis_id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_navigation_keeps_only_latest_destination_until_taken() {
+        let bridge = QuickReadBridgeState::default();
+        assert!(!bridge.queue_navigation(SettingsDestination::QuickRead));
+        assert!(!bridge.queue_navigation(SettingsDestination::CustomTts));
+        bridge.mark_ready_and_drain();
+        assert_eq!(
+            bridge.take_navigation(),
+            Some(SettingsDestination::CustomTts)
+        );
+        assert_eq!(bridge.take_navigation(), None);
+        assert!(bridge.queue_navigation(SettingsDestination::QuickRead));
+        assert_eq!(
+            bridge.take_navigation(),
+            Some(SettingsDestination::QuickRead)
+        );
+        assert_eq!(bridge.take_navigation(), None);
+    }
+
+    #[test]
+    fn local_catalog_accepts_only_literal_loopback_on_the_matching_route() {
+        let qwen = "/engines/qwen3/v1/audio/voices?refresh=1";
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            assert!(
+                local_voice_catalog_url("local-qwen3", &format!("http://{host}:18765{qwen}"))
+                    .is_ok()
+            );
+        }
+        for host in [
+            "127.1",
+            "2130706433",
+            "localhost.invalid",
+            "user@127.0.0.1",
+            "127.0.0.2",
+        ] {
+            assert!(
+                local_voice_catalog_url("local-qwen3", &format!("http://{host}:18765{qwen}"))
+                    .is_err()
+            );
+        }
+        let minimax = "http://127.0.0.1:18765/engines/minimax-turbo/v1/audio/voices?refresh=1";
+        assert!(local_voice_catalog_url("local-qwen3", minimax).is_err());
+        assert!(local_voice_catalog_url("cloud-minimax-turbo", minimax).is_err());
+    }
+
+    #[tokio::test]
+    async fn local_catalog_blocks_http_redirects_on_the_wire() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let source = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let destination = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!(
+            "http://{}/engines/qwen3/v1/audio/voices?refresh=1",
+            source.local_addr().unwrap()
+        );
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/blocked\r\nContent-Length: 0\r\n\r\n",
+            destination.local_addr().unwrap()
+        );
+        let response = tokio::spawn(async move {
+            let (mut stream, _) = source.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let bytes = stream.read(&mut request).await.unwrap();
+            assert!(request[..bytes].starts_with(b"GET /engines/qwen3/v1/audio/voices?refresh=1 "));
+            stream.write_all(redirect.as_bytes()).await.unwrap();
+        });
+        assert_eq!(
+            fetch_local_voice_catalog(local_voice_catalog_url("local-qwen3", &url).unwrap()).await,
+            Err("local_catalog_refresh_failed")
+        );
+        response.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), destination.accept())
+                .await
+                .is_err()
+        );
+    }
 
     fn make_gate(state: &RequestState, chars: usize) -> DispatchGate {
         DispatchGate {

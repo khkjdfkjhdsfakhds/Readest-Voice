@@ -1,3 +1,4 @@
+import { isMacVoiceAppLocal } from '@/utils/macVoiceApp';
 import { useEffect } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { useEnv } from '@/context/EnvContext';
@@ -21,7 +22,7 @@ export const useAudioDownloadResume = () => {
   const allowed = isLibraryAudioAllowed(token) && getTTSCacheConfig().enabled;
 
   useEffect(() => {
-    if (!appService || !libraryLoaded) return;
+    if (!appService || !libraryLoaded || isMacVoiceAppLocal()) return;
     if (!allowed) {
       ttsDownloadManager.resumeLibraryDownloads(null);
       return;

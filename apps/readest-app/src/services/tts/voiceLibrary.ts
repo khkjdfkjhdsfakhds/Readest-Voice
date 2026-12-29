@@ -7,6 +7,7 @@ import {
 } from './localVoicePrivacy';
 import {
   CUSTOM_TTS_PROVIDER_ID,
+  getOfflineCustomVoiceList,
   OpenAICompatibleSpeechProvider,
 } from './providers/openaiCompatible';
 import { ReadestVoiceProvider } from './providers/readest';
@@ -34,10 +35,12 @@ export const loadVoiceLibrary = async ({
   appService,
   customServices,
   customAllowed,
+  offline = false,
 }: {
   appService: AppService | null;
   customServices: () => CustomTTSService[];
   customAllowed: boolean;
+  offline?: boolean;
 }): Promise<VoiceLibrary> => {
   const edge = new EdgeSpeechProvider();
   const readest = new ReadestVoiceProvider();
@@ -49,8 +52,10 @@ export const loadVoiceLibrary = async ({
       : null;
   const [edgeVoices, readestVoices, initialCustomVoices] = await Promise.all([
     edge.getAllVoices(),
-    readest.getAllVoices().catch(() => [] as TTSVoice[]),
-    custom.getAllVoices().catch(() => [] as TTSVoice[]),
+    offline ? [] : readest.getAllVoices().catch(() => [] as TTSVoice[]),
+    offline
+      ? customServices().flatMap(getOfflineCustomVoiceList)
+      : custom.getAllVoices().catch(() => [] as TTSVoice[]),
     web.init(),
     native && !native.initialized ? native.init().catch(() => false) : null,
   ]);
@@ -72,9 +77,12 @@ export const loadVoiceLibrary = async ({
   const syncCustomVoicesIfStale = async (force = false) => {
     const currentGen = getCustomTTSCatalogGeneration?.() ?? 0;
     if (!force && currentGen === seenGeneration) return;
-    customVoices = custom.refreshVoices
-      ? await custom.refreshVoices(force).catch(() => [] as TTSVoice[])
-      : await custom.getAllVoices().catch(() => [] as TTSVoice[]);
+    customVoices =
+      offline && !force
+        ? customServices().flatMap(getOfflineCustomVoiceList)
+        : custom.refreshVoices
+          ? await custom.refreshVoices(force).catch(() => [] as TTSVoice[])
+          : await custom.getAllVoices().catch(() => [] as TTSVoice[]);
     seenGeneration = getCustomTTSCatalogGeneration?.() ?? currentGen;
     library.languages = computeLanguages();
   };
