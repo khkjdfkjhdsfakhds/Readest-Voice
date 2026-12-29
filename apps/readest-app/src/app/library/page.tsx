@@ -864,6 +864,16 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
       if (!hasCachedLibrary || library !== libraryBooks) {
         setLibrary(library);
       }
+      if (appService.unavailableRootDir) {
+        eventDispatcher.dispatch('toast', {
+          type: 'error',
+          message: _(
+            'Cannot open the library folder "{{path}}". Reconnect it, or choose another folder in Settings.',
+            { path: appService.unavailableRootDir },
+          ),
+          timeout: 10000,
+        });
+      }
       setLibraryLoaded(true);
       if (loadingTimeout) clearTimeout(loadingTimeout);
       setLoading(false);

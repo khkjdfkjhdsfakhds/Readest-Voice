@@ -736,6 +736,25 @@ export class NativeAppService extends BaseAppService {
         console.warn('[nativeAppService] is_updater_disabled failed:', err);
       }
     }
+    const detectLegacyWindowsCustomRoot = async (root: string): Promise<boolean> => {
+      if (OS_TYPE !== 'windows' || !isVoiceAppLocal()) return false;
+      try {
+        const hasVoiceDir = await this.fs.exists(`${root}/${CUSTOM_DATA_SUBDIR}`, 'None');
+        const hasLegacyDir = await this.fs.exists(`${root}/Readest`, 'None');
+        if (!hasVoiceDir && hasLegacyDir) {
+          this.unavailableRootDir = `${root} (found legacy Readest folder; migrate or choose a folder for ReadestVoice)`;
+          console.warn(
+            '[nativeAppService] legacy Readest folder found without ReadestVoice:',
+            root,
+          );
+          return true;
+        }
+      } catch {
+        // Fall through to standard root usability check.
+      }
+      return false;
+    };
+
     if (
       process.env['NEXT_PUBLIC_PORTABLE_APP'] ||
       (await this.fs.exists(`${execDir}/${SETTINGS_FILENAME}`, 'None'))
@@ -746,6 +765,7 @@ export class NativeAppService extends BaseAppService {
         isPortable: this.isPortableApp,
         execDir,
       });
+      await detectLegacyWindowsCustomRoot(execDir);
     }
     const settings = await this.loadSettings();
     const customRootDir = this.customRootDir || settings.customRootDir;
@@ -761,7 +781,10 @@ export class NativeAppService extends BaseAppService {
       // make the real books look lost once the root comes back. Recording it
       // here lets the library page name the folder instead of dying on an
       // unhandled rejection (blank App Store window, sandbox-denied root).
-      if (!(await this.isRootDirUsable())) {
+      if (
+        !(await detectLegacyWindowsCustomRoot(customRootDir)) &&
+        !(await this.isRootDirUsable())
+      ) {
         this.unavailableRootDir = customRootDir;
         console.error('[nativeAppService] library root is not usable:', customRootDir);
       }

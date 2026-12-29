@@ -409,6 +409,15 @@ impl QuickReadBridgeState {
         }
     }
 
+    pub fn mark_ready_next(&self) -> (u64, Vec<QuickReadTriggerPayload>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.frontend_epoch = inner.frontend_epoch.saturating_add(1);
+        let epoch = inner.frontend_epoch;
+        inner.frontend_ready = true;
+        let drained = self.drain_ready_locked(&mut inner);
+        (epoch, drained)
+    }
+
     pub fn mark_ready_with_epoch(
         &self,
         mount_epoch: Option<u64>,
@@ -421,11 +430,18 @@ impl QuickReadBridgeState {
             inner.frontend_epoch = ep;
         }
         inner.frontend_ready = true;
+        Some(self.drain_ready_locked(&mut inner))
+    }
+
+    fn drain_ready_locked(
+        &self,
+        inner: &mut BridgeInner,
+    ) -> Vec<QuickReadTriggerPayload> {
         let candidate = inner
             .pending_payload
             .take()
             .or_else(|| inner.unacked_payload.clone());
-        let drained = match (inner.request.as_ref(), candidate) {
+        match (inner.request.as_ref(), candidate) {
             (Some(state), Some(payload))
                 if state.request_id == payload.request_id
                     && state.lifecycle != RequestLifecycle::Cancelled =>
@@ -433,8 +449,7 @@ impl QuickReadBridgeState {
                 vec![state.stamp(payload)]
             }
             _ => Vec::new(),
-        };
-        Some(drained)
+        }
     }
 
     pub fn mark_unready(&self, mount_epoch: Option<u64>) {
@@ -766,19 +781,38 @@ pub fn shutdown() {
 
 // MARK: - Tauri Commands (registered in lib.rs, build.rs, capabilities/default.json)
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickReadReadyResponse {
+    pub mount_epoch: u64,
+    pub pending: Vec<QuickReadTriggerPayload>,
+}
+
 #[tauri::command]
 pub fn quick_read_ready(
     app: AppHandle,
     mount_epoch: Option<u64>,
     unready: Option<bool>,
-) -> Result<Vec<QuickReadTriggerPayload>, String> {
+) -> Result<QuickReadReadyResponse, String> {
     let state = app.state::<QuickReadBridgeState>();
     if unready == Some(true) {
         state.mark_unready(mount_epoch);
-        return Ok(Vec::new());
+        return Ok(QuickReadReadyResponse {
+            mount_epoch: mount_epoch.unwrap_or(0),
+            pending: Vec::new(),
+        });
     }
-    let Some(pending) = state.mark_ready_with_epoch(mount_epoch) else {
-        return Ok(Vec::new());
+    let (assigned_epoch, pending) = match mount_epoch {
+        Some(ep) => {
+            let Some(pending) = state.mark_ready_with_epoch(Some(ep)) else {
+                return Ok(QuickReadReadyResponse {
+                    mount_epoch: 0,
+                    pending: Vec::new(),
+                });
+            };
+            (ep, pending)
+        }
+        None => state.mark_ready_next(),
     };
     let (navigation, settings) = {
         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -802,7 +836,10 @@ pub fn quick_read_ready(
             emit_control(&app, "begin_extract", None, Some(request));
         }
     }
-    Ok(pending)
+    Ok(QuickReadReadyResponse {
+        mount_epoch: assigned_epoch,
+        pending,
+    })
 }
 
 #[tauri::command]
@@ -2366,27 +2403,27 @@ mod tests {
     fn reload_recovers_unacked_trigger_and_ack_clears_it() {
         let state = QuickReadBridgeState::default();
         let req = state.allocate();
-        assert_eq!(
-            state
-                .mark_ready_with_epoch(Some(1))
-                .map(|items| items.len()),
-            Some(0)
-        );
+        let (ep1, initial) = state.mark_ready_next();
+        assert_eq!(ep1, 1);
+        assert!(initial.is_empty());
         assert!(state
             .enqueue_or_deliver(make_payload(&req.request_id, "during-reload"))
             .is_some());
-        state.mark_unready(Some(1));
-        let recovered = state.mark_ready_with_epoch(Some(2)).unwrap();
+        state.mark_unready(Some(ep1));
+        let (ep2, recovered) = state.mark_ready_next();
+        assert_eq!(ep2, 2);
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].request_id, req.request_id);
         assert_eq!(recovered[0].text, "during-reload");
         // Stale mount epochs cannot clear unacked triggers or roll back frontend_epoch.
-        assert!(!state.ack_trigger(&req.request_id, Some(1)));
+        assert!(!state.ack_trigger(&req.request_id, Some(ep1)));
         assert!(!state.ack_trigger(&req.request_id, None));
-        assert!(state.mark_ready_with_epoch(Some(1)).is_none());
+        assert!(state.mark_ready_with_epoch(Some(ep1)).is_none());
         assert!(state.mark_ready_with_epoch(None).is_none());
-        assert!(state.ack_trigger(&req.request_id, Some(2)));
-        assert!(state.mark_ready_with_epoch(Some(3)).unwrap().is_empty());
+        assert!(state.ack_trigger(&req.request_id, Some(ep2)));
+        let (ep3, drained_after_ack) = state.mark_ready_next();
+        assert_eq!(ep3, 3);
+        assert!(drained_after_ack.is_empty());
     }
 
     #[test]

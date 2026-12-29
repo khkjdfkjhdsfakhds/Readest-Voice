@@ -1398,7 +1398,7 @@ describe('Quick Read disk playback and external highlighting', () => {
 
   it('tracks duplicate oversized #taskAudio clause hits and prunes superseded keys on voice switch', async () => {
     const services = [LOCAL_SERVICE, CLOUD_MINIMAX];
-    TTSUtils.setGlobalDefaultVoice('custom-tts', `${LOCAL_SERVICE.id}:oversized-a`, 'zh-CN');
+    TTSUtils.setGlobalDefaultVoice('custom-tts', `${LOCAL_SERVICE.id}:demo`, 'zh-CN');
     const catalog = new QuickReadVoiceCatalog(() => services);
     catalog.sync();
     const audio = makeFakeAudio({ duration: 90 });

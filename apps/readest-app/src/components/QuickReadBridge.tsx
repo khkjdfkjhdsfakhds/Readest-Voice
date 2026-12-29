@@ -92,11 +92,10 @@ const QuickReadBridge: React.FC = () => {
     if (!active) return;
 
     let cancelled = false;
-    const w = window as Window & { __readestQuickReadLastEpoch?: number };
-    const candidateEpoch = Date.now() * 1000 + Math.floor(Math.random() * 1000);
-    const mountEpoch = Math.max((w.__readestQuickReadLastEpoch ?? 0) + 1, candidateEpoch);
-    w.__readestQuickReadLastEpoch = mountEpoch;
+    let registeredMountEpoch: number | null = null;
+    const preReadyTriggers: QuickReadTriggerPayload[] = [];
     const handledTriggers = new Set<string>();
+    const ackedTriggers = new Set<string>();
     const unlisteners: Array<() => void> = [];
     let controller: QuickReadController;
     let unsubController: (() => void) | undefined;
@@ -310,20 +309,45 @@ const QuickReadBridge: React.FC = () => {
       if (cancelled) return;
 
       const markUnready = () => {
-        void invoke('quick_read_ready', { mountEpoch, unready: true }).catch(() => {});
+        if (registeredMountEpoch !== null && registeredMountEpoch > 0) {
+          void invoke('quick_read_ready', {
+            mountEpoch: registeredMountEpoch,
+            unready: true,
+          }).catch(() => {});
+        }
       };
       window.addEventListener('pagehide', markUnready);
       unlisteners.push(() => window.removeEventListener('pagehide', markUnready));
 
       const inFlightTriggers = new Set<string>();
       const deliverTriggerPayload = async (payload: QuickReadTriggerPayload) => {
-        if (handledTriggers.has(payload.requestId) || inFlightTriggers.has(payload.requestId)) {
+        const epoch = registeredMountEpoch;
+        if (
+          epoch === null ||
+          ackedTriggers.has(payload.requestId) ||
+          inFlightTriggers.has(payload.requestId)
+        ) {
           return;
         }
         inFlightTriggers.add(payload.requestId);
         try {
           await servicesLoadedPromise;
           if (cancelled) return;
+          // If this mount already accepted playback for the request, only retry the native ACK
+          // instead of re-executing controller playback or charging cloud synthesis again.
+          if (handledTriggers.has(payload.requestId)) {
+            if (epoch > 0) {
+              const acked = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
+                requestId: payload.requestId,
+                action: 'ack',
+                mountEpoch: epoch,
+              }).catch(() => null);
+              if (acked) ackedTriggers.add(payload.requestId);
+            } else {
+              ackedTriggers.add(payload.requestId);
+            }
+            return;
+          }
           // Query native state before acking so an unmounted/cancelled bridge or IPC error
           // never discards unacked_payload.
           const state = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
@@ -346,11 +370,20 @@ const QuickReadBridge: React.FC = () => {
             return;
           }
           handledTriggers.add(payload.requestId);
-          void invoke('quick_read_request_state', {
-            requestId: payload.requestId,
-            action: 'ack',
-            mountEpoch,
-          }).catch(() => {});
+          if (epoch > 0) {
+            const acked = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
+              requestId: payload.requestId,
+              action: 'ack',
+              mountEpoch: epoch,
+            }).catch(() => null);
+            if (acked) ackedTriggers.add(payload.requestId);
+          } else {
+            void invoke('quick_read_request_state', {
+              requestId: payload.requestId,
+              action: 'ack',
+            }).catch(() => {});
+            ackedTriggers.add(payload.requestId);
+          }
           void execution.catch(() => {});
         } finally {
           inFlightTriggers.delete(payload.requestId);
@@ -358,6 +391,10 @@ const QuickReadBridge: React.FC = () => {
       };
 
       const u1 = await listen<QuickReadTriggerPayload>('quick-read-trigger', ({ payload }) => {
+        if (registeredMountEpoch === null) {
+          preReadyTriggers.push(payload);
+          return;
+        }
         void deliverTriggerPayload(payload);
       });
       const u2 = await listen<{ action: string; reason?: string; request?: QuickReadRequestState }>(
@@ -482,24 +519,44 @@ const QuickReadBridge: React.FC = () => {
       if (cancelled) return;
       quickReadVoiceCatalog.sync();
       pushPanelState();
-      // Signal Rust that JS listeners are mounted so any cold-start/reload-window buffered triggers deliver now!
+      // Signal Rust that JS listeners are mounted and let Rust allocate the monotonic mountEpoch.
       await pushSettings();
-      const pending = await invoke<QuickReadTriggerPayload[]>('quick_read_ready', {
-        mountEpoch,
-      }).catch(() => []);
-      if (Array.isArray(pending)) {
-        for (const payload of pending) {
-          void deliverTriggerPayload(payload);
+      const ready = await invoke<
+        | { mountEpoch?: number; pending?: QuickReadTriggerPayload[] }
+        | QuickReadTriggerPayload[]
+        | null
+        | undefined
+      >('quick_read_ready', {}).catch(() => null);
+      const assignedEpoch =
+        !Array.isArray(ready) && ready && typeof ready.mountEpoch === 'number'
+          ? ready.mountEpoch
+          : 0;
+      if (cancelled) {
+        if (assignedEpoch > 0) {
+          void invoke('quick_read_ready', {
+            mountEpoch: assignedEpoch,
+            unready: true,
+          }).catch(() => {});
         }
+        return;
+      }
+      registeredMountEpoch = assignedEpoch;
+      const pending = Array.isArray(ready) ? ready : (ready?.pending ?? []);
+      for (const payload of [...pending, ...preReadyTriggers.splice(0)]) {
+        void deliverTriggerPayload(payload);
       }
       consumeNavigation();
     })();
 
     return () => {
       cancelled = true;
-      void import('@tauri-apps/api/core')
-        .then(({ invoke }) => invoke('quick_read_ready', { mountEpoch, unready: true }))
-        .catch(() => {});
+      if (registeredMountEpoch !== null && registeredMountEpoch > 0) {
+        void import('@tauri-apps/api/core')
+          .then(({ invoke }) =>
+            invoke('quick_read_ready', { mountEpoch: registeredMountEpoch, unready: true }),
+          )
+          .catch(() => {});
+      }
       unsubSettings();
       clearInterval(cacheSweep);
       unsubscribeCache();

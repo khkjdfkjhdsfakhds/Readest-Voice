@@ -21,7 +21,16 @@ const mock = vi.hoisted(() => {
     throw new Error('Unexpected transport');
   });
   const invoke = vi.fn(
-    async (command: string, args?: { destination?: string; action?: string }) => {
+    async (
+      command: string,
+      args?: {
+        destination?: string;
+        action?: string;
+        requestId?: string;
+        mountEpoch?: number;
+        unready?: boolean;
+      },
+    ): Promise<unknown> => {
       switch (command) {
         case 'quick_read_cache_control':
           return {
@@ -239,4 +248,204 @@ it('consumes only the newest cold-start Settings navigation and leaves later ope
   act(() => mock.queue('custom_tts'));
   expect(await screen.findByText('远程模型')).toBeTruthy();
   expect(mock.unexpected).not.toHaveBeenCalled();
+});
+
+it('buffers pre-ready triggers until Rust assigns monotonic mountEpoch, acks once, and drains empty on reload', async () => {
+  TTSUtils.setGlobalDefaultVoice('mac-system-speech', 'test.mac.voice', 'zh-CN');
+  vi.stubGlobal(
+    'AudioContext',
+    class {
+      state = 'running';
+      currentTime = 0;
+      sampleRate = 24000;
+      destination = {};
+      onstatechange = null;
+      resume = vi.fn(async () => {});
+      suspend = vi.fn(async () => {});
+      close = vi.fn(async () => {});
+      createGain = () => ({
+        gain: {
+          value: 1,
+          setValueAtTime: vi.fn(),
+          cancelScheduledValues: vi.fn(),
+          linearRampToValueAtTime: vi.fn(),
+        },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      });
+      createBufferSource = () => ({
+        buffer: null,
+        onended: null,
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        start: vi.fn(),
+        stop: vi.fn(),
+      });
+      createBuffer = (_c: number, length: number, sampleRate: number) => ({
+        length,
+        sampleRate,
+        duration: length / sampleRate,
+        getChannelData: () => new Float32Array(length),
+      });
+      decodeAudioData = vi.fn(async () => ({
+        length: 2400,
+        sampleRate: 24000,
+        duration: 0.1,
+        getChannelData: () => new Float32Array(2400).fill(0.1),
+      }));
+    },
+  );
+
+  // Simulate old mount where unready was lost: Rust begins with frontendEpoch=1, frontendReady=true.
+  let frontendEpoch = 1;
+  let unackedPayload: Record<string, unknown> | null = null;
+  let releaseSystemVoices!: () => void;
+  let holdSystemVoices = true;
+  let synthesizeCount = 0;
+  const readyCalls: number[] = [];
+  const ackCalls: Array<{ requestId?: string; mountEpoch?: number }> = [];
+
+  vi.stubGlobal('fetch', (input: unknown, init?: unknown) => {
+    const url = typeof input === 'string' ? input : (input as Request)?.url;
+    if (url === '/locales/en/translation.json') return Promise.resolve(new Response('{}'));
+    if (url === 'http://127.0.0.1:18765/engines/qwen3/v1/audio/speech') {
+      synthesizeCount += 1;
+      return Promise.resolve(
+        new Response(new Uint8Array([82, 73, 70, 70, 4, 0, 0, 0]), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/wav' },
+        }),
+      );
+    }
+    return mock.unexpected(input, init);
+  });
+
+  mock.invoke.mockImplementation(
+    async (
+      command: string,
+      args?: {
+        action?: string;
+        requestId?: string;
+        mountEpoch?: number;
+        unready?: boolean;
+      },
+    ) => {
+      switch (command) {
+        case 'quick_read_cache_control':
+        case 'quick_read_cache_write':
+          return { clearEpoch: 0, enabled: true, bytes: 0 };
+        case 'quick_read_cache_read':
+          return null;
+        case 'quick_read_sync_settings':
+        case 'quick_read_sync_voices':
+        case 'quick_read_sync_state':
+        case 'quick_read_sync_highlight':
+        case 'quick_read_play_earcon':
+          return undefined;
+        case 'quick_read_get_ax_status':
+          return false;
+        case 'quick_read_get_hotkey_status':
+          return '[]';
+        case 'quick_read_settings_navigation':
+          return null;
+        case 'quick_read_system_voices':
+          if (holdSystemVoices) {
+            await new Promise<void>((resolve) => {
+              releaseSystemVoices = resolve;
+            });
+          }
+          return '[{"id":"test.mac.voice","name":"系统测试音色","lang":"zh-CN","version":"test"}]';
+        case 'quick_read_ready':
+          if (args?.unready) return { mountEpoch: args.mountEpoch ?? 0, pending: [] };
+          frontendEpoch += 1;
+          readyCalls.push(frontendEpoch);
+          return {
+            mountEpoch: frontendEpoch,
+            pending: unackedPayload ? [unackedPayload] : [],
+          };
+        case 'quick_read_request_state': {
+          const current = {
+            requestId: 'req-pre-ready',
+            stateSeq: 1,
+            lifecycle: 'active',
+            sourceOrigin: 'ax_selection',
+            allowDiskCache: true,
+            actualDispatchedChars: 0,
+          };
+          if (args?.action === 'ack') {
+            ackCalls.push({ requestId: args.requestId, mountEpoch: args.mountEpoch });
+            if (
+              args.mountEpoch === frontendEpoch &&
+              unackedPayload?.['requestId'] === args.requestId
+            ) {
+              unackedPayload = null;
+              return current;
+            }
+            return null;
+          }
+          return args?.requestId === 'req-pre-ready' ? current : null;
+        }
+        case 'quick_read_claim_playback':
+          return 1;
+        case 'quick_read_get_billing_state':
+          return 'not_sent';
+        case 'quick_read_cancel_system_speech':
+          return undefined;
+        case 'quick_read_synthesize_system_speech':
+          synthesizeCount += 1;
+          return new ArrayBuffer(16);
+        case 'quick_read_dispatch': {
+          synthesizeCount += 1;
+          return new Uint8Array([0, 200, 1, 2, 3, 4]);
+        }
+        default:
+          return mock.unexpected(command, args);
+      }
+    },
+  );
+
+  const first = render(<App />);
+  // Wait until the quick-read-trigger listener is mounted while quick_read_ready is still blocked.
+  await waitFor(() => expect(readyCalls).toHaveLength(0));
+  await waitFor(() => expect(mock.invoke).toHaveBeenCalledWith('quick_read_system_voices'));
+
+  const payload = {
+    requestId: 'req-pre-ready',
+    stateSeq: 1,
+    lifecycle: 'active',
+    mode: 'selection',
+    sourceKind: 'selection',
+    sourceApp: 'TextEdit',
+    sourceOrigin: 'ax_selection',
+    allowDiskCache: true,
+    charCount: 5,
+    text: '边界测试。',
+    blocks: [],
+  };
+  unackedPayload = payload;
+  act(() => {
+    mock.emit('quick-read-trigger', payload);
+  });
+  await act(async () => {});
+  // Must NOT synthesize or send an ACK before quick_read_ready assigns the new mountEpoch.
+  expect(synthesizeCount).toBe(0);
+  expect(ackCalls).toHaveLength(0);
+
+  holdSystemVoices = false;
+  act(() => {
+    releaseSystemVoices();
+  });
+
+  await waitFor(() => expect(readyCalls).toEqual([2]));
+  await waitFor(() => expect(ackCalls).toEqual([{ requestId: 'req-pre-ready', mountEpoch: 2 }]));
+  await waitFor(() => expect(synthesizeCount).toBe(1));
+  expect(unackedPayload).toBeNull();
+
+  first.unmount();
+  const second = render(<App />);
+  await waitFor(() => expect(readyCalls).toEqual([2, 3]));
+  await act(async () => {});
+  expect(synthesizeCount).toBe(1);
+  expect(ackCalls).toHaveLength(1);
+  second.unmount();
 });
