@@ -33,6 +33,7 @@
             "$APPCACHE/**/*",
             "$TEMP/**/*",
             "**/Readest/**/*",
+            "**/ReadestVoice/**/*",
             "/private/var/mobile/Containers/Data/Application/**/*"
           ],
           "deny": []

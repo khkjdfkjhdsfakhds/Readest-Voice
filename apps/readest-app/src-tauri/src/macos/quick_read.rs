@@ -409,17 +409,23 @@ impl QuickReadBridgeState {
         }
     }
 
-    pub fn mark_ready_with_epoch(&self, mount_epoch: Option<u64>) -> Vec<QuickReadTriggerPayload> {
+    pub fn mark_ready_with_epoch(
+        &self,
+        mount_epoch: Option<u64>,
+    ) -> Option<Vec<QuickReadTriggerPayload>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.frontend_ready = true;
+        if mount_epoch.map_or(inner.frontend_epoch > 0, |ep| ep < inner.frontend_epoch) {
+            return None;
+        }
         if let Some(ep) = mount_epoch {
             inner.frontend_epoch = ep;
         }
+        inner.frontend_ready = true;
         let candidate = inner
             .pending_payload
             .take()
             .or_else(|| inner.unacked_payload.clone());
-        match (inner.request.as_ref(), candidate) {
+        let drained = match (inner.request.as_ref(), candidate) {
             (Some(state), Some(payload))
                 if state.request_id == payload.request_id
                     && state.lifecycle != RequestLifecycle::Cancelled =>
@@ -427,18 +433,22 @@ impl QuickReadBridgeState {
                 vec![state.stamp(payload)]
             }
             _ => Vec::new(),
-        }
+        };
+        Some(drained)
     }
 
     pub fn mark_unready(&self, mount_epoch: Option<u64>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if mount_epoch.is_none_or(|ep| ep == inner.frontend_epoch) {
+        if mount_epoch.map_or(inner.frontend_epoch == 0, |ep| ep == inner.frontend_epoch) {
             inner.frontend_ready = false;
         }
     }
 
-    pub fn ack_trigger(&self, request_id: &str) -> bool {
+    pub fn ack_trigger(&self, request_id: &str, mount_epoch: Option<u64>) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if mount_epoch.map_or(inner.frontend_epoch > 0, |ep| ep != inner.frontend_epoch) {
+            return false;
+        }
         if inner
             .unacked_payload
             .as_ref()
@@ -767,7 +777,9 @@ pub fn quick_read_ready(
         state.mark_unready(mount_epoch);
         return Ok(Vec::new());
     }
-    let pending = state.mark_ready_with_epoch(mount_epoch);
+    let Some(pending) = state.mark_ready_with_epoch(mount_epoch) else {
+        return Ok(Vec::new());
+    };
     let (navigation, settings) = {
         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
@@ -799,6 +811,7 @@ pub fn quick_read_request_state(
     request_id: String,
     action: Option<String>,
     state_seq: Option<u64>,
+    mount_epoch: Option<u64>,
 ) -> Option<RequestState> {
     let bridge = app.state::<QuickReadBridgeState>();
     match action.as_deref() {
@@ -827,8 +840,11 @@ pub fn quick_read_request_state(
             Some(state)
         }
         Some("ack") => {
-            bridge.ack_trigger(&request_id);
-            bridge.current(Some(&request_id))
+            if bridge.ack_trigger(&request_id, mount_epoch) {
+                bridge.current(Some(&request_id))
+            } else {
+                None
+            }
         }
         None => bridge.current(Some(&request_id)),
         _ => None,
@@ -1247,16 +1263,26 @@ async fn dispatch_http(
         request = request.header(name.as_str(), value.as_str());
     }
     let request = request.build().map_err(|_| "speech_transport_failed")?;
-    let response = match client.execute(request).await {
-        Ok(response) => response,
-        Err(_) => {
-            if let Some(code) = *rejection.lock().unwrap_or_else(|e| e.into_inner()) {
-                return Err(code);
+    let response = tokio::select! {
+        biased;
+        _ = attempt.cancel.cancelled() => {
+            return Err(if attempt.committed.load(Ordering::SeqCst) {
+                "in_flight"
+            } else {
+                "dispatch_cancelled"
+            });
+        }
+        result = client.execute(request) => match result {
+            Ok(response) => response,
+            Err(_) => {
+                if let Some(code) = *rejection.lock().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(code);
+                }
+                if attempt.cancel.is_cancelled() && !attempt.committed.load(Ordering::SeqCst) {
+                    return Err("dispatch_cancelled");
+                }
+                return Err("speech_transport_failed");
             }
-            if attempt.cancel.is_cancelled() && !attempt.committed.load(Ordering::SeqCst) {
-                return Err("dispatch_cancelled");
-            }
-            return Err("speech_transport_failed");
         }
     };
     let status = response.status();
@@ -2340,17 +2366,27 @@ mod tests {
     fn reload_recovers_unacked_trigger_and_ack_clears_it() {
         let state = QuickReadBridgeState::default();
         let req = state.allocate();
-        let _ = state.mark_ready_with_epoch(Some(1));
+        assert_eq!(
+            state
+                .mark_ready_with_epoch(Some(1))
+                .map(|items| items.len()),
+            Some(0)
+        );
         assert!(state
             .enqueue_or_deliver(make_payload(&req.request_id, "during-reload"))
             .is_some());
         state.mark_unready(Some(1));
-        let recovered = state.mark_ready_with_epoch(Some(2));
+        let recovered = state.mark_ready_with_epoch(Some(2)).unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].request_id, req.request_id);
         assert_eq!(recovered[0].text, "during-reload");
-        assert!(state.ack_trigger(&req.request_id));
-        assert!(state.mark_ready_with_epoch(Some(3)).is_empty());
+        // Stale mount epochs cannot clear unacked triggers or roll back frontend_epoch.
+        assert!(!state.ack_trigger(&req.request_id, Some(1)));
+        assert!(!state.ack_trigger(&req.request_id, None));
+        assert!(state.mark_ready_with_epoch(Some(1)).is_none());
+        assert!(state.mark_ready_with_epoch(None).is_none());
+        assert!(state.ack_trigger(&req.request_id, Some(2)));
+        assert!(state.mark_ready_with_epoch(Some(3)).unwrap().is_empty());
     }
 
     #[test]
@@ -2373,21 +2409,26 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_http_cancel_before_connect_sends_zero_body_bytes_and_no_billing() {
+        use futures_util::StreamExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
+        // Stall TLS handshake after authorize_preflight() passes so cancel fires deterministically
+        // mid-transport before reqwest can poll body_stream() / commit_on_body_write().
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
-        let received_body = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let received_clone = received_body.clone();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let received_bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let received_clone = received_bytes.clone();
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let _ = accepted_tx.send(());
-            let mut buf = vec![0u8; 4096];
+            let mut buf = [0u8; 512];
             if let Ok(n) = sock.read(&mut buf).await {
                 received_clone.lock().unwrap().extend_from_slice(&buf[..n]);
             }
+            let _ = accepted_tx.send(());
+            let _ = hold_rx.await;
             let _ = sock.shutdown().await;
         });
 
@@ -2412,43 +2453,33 @@ mod tests {
             committed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
-        // Cancel cleanly during transport execution before body bytes commit.
-        let url = format!("http://{}/v1/audio/speech", addr);
-        let res = {
-            let exec_fut = super::dispatch_http(&attempt, url, HashMap::new(), "secret-text".into());
-            tokio::pin!(exec_fut);
-            cancel.cancel();
-            exec_fut.await
-        };
+        let url = format!("https://{}/v1/audio/speech", addr);
+        let gate_key = gate.key.clone();
+        let (res, _) = tokio::join!(
+            super::dispatch_http(&attempt, url, HashMap::new(), "secret-text".into()),
+            async {
+                accepted_rx.await.unwrap();
+                assert!(!attempt.committed.load(Ordering::SeqCst));
+                assert!(bridge.inner.lock().unwrap().billing.get(&gate_key).is_none());
+                cancel.cancel();
+            }
+        );
+        drop(hold_tx);
+        let _ = server.await;
         assert_eq!(res, Err("dispatch_cancelled"));
+        assert!(!attempt.committed.load(Ordering::SeqCst));
+        assert!(!received_bytes
+            .lock()
+            .unwrap()
+            .windows(b"secret-text".len())
+            .any(|w| w == b"secret-text"));
         assert_eq!(submitted_chars.load(Ordering::SeqCst), 0);
         assert_eq!(bridge.current(None).unwrap().actual_dispatched_chars, 0);
         assert!(bridge.inner.lock().unwrap().billing.get(&gate.key).is_none());
         drop(attempt);
         assert!(bridge.inner.lock().unwrap().billing.get(&gate.key).is_none());
-        drop(accepted_rx);
-        server.abort();
 
-        // Also verify async connect stalling before body commit drops 0 body bytes when cancelled via tokio::select!.
-        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr2 = listener2.local_addr().unwrap();
-        let body_received2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let br2 = body_received2.clone();
-        let server2 = tokio::spawn(async move {
-            let (mut sock, _) = listener2.accept().await.unwrap();
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 512];
-            while let Ok(n) = sock.read(&mut chunk).await {
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(b"never-sent-body".len()).any(|w| w == b"never-sent-body") {
-                    br2.store(true, Ordering::SeqCst);
-                    break;
-                }
-            }
-        });
+        // Also verify Freezing lifecycle after authorize_preflight() rejects body_stream before commit.
         let active2 = bridge.allocate();
         let gate2 = make_gate(&active2, 15);
         let attempt2 = DispatchAttempt {
@@ -2458,23 +2489,21 @@ mod tests {
             submitted: tauri::ipc::Channel::new(|_| Ok(())),
             committed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
-        // Freeze lifecycle BEFORE request executes poll_next on the body stream.
-        let _ = bridge.transition(
-            Some(&active2.request_id),
-            Some(active2.state_seq),
-            super::RequestLifecycle::Frozen,
-        );
-        let res2 = super::dispatch_http(
-            &attempt2,
-            format!("http://{}/v1/audio/speech", addr2),
-            HashMap::new(),
-            "never-sent-body".into(),
-        )
-        .await;
-        assert_eq!(res2, Err("dispatch_cancelled"));
-        assert!(!body_received2.load(Ordering::SeqCst));
+        assert!(attempt2.authorize_preflight().is_ok());
+        let rejection = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut stream = Box::pin(attempt2.body_stream(b"never-sent-body".to_vec(), rejection.clone()));
+        assert!(bridge
+            .transition(
+                Some(&active2.request_id),
+                Some(active2.state_seq),
+                super::RequestLifecycle::Frozen,
+            )
+            .is_some());
+        let chunk = stream.next().await;
+        assert!(matches!(chunk, Some(Err(_))));
+        assert_eq!(*rejection.lock().unwrap(), Some("dispatch_cancelled"));
+        assert!(!attempt2.committed.load(Ordering::SeqCst));
         assert!(bridge.inner.lock().unwrap().billing.get(&gate2.key).is_none());
-        server2.abort();
     }
 
     #[tokio::test]

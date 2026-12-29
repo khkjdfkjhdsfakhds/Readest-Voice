@@ -174,4 +174,26 @@ describe('QuickReadVoiceCatalog', () => {
     expect(winB.getSnapshot().independent).toBe(true);
     expect(winB.resolve()?.serviceId).toBe(qwen);
   });
+
+  it('preserves freshly refreshed local catalog when localStorage quota write fails before sync(true)', async () => {
+    localStorage.clear();
+    const qwenService = presets().find((s) => s.id === qwen)!;
+    const catalog = new QuickReadVoiceCatalog(() => [qwenService]);
+    catalog.sync();
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation((key: string) => {
+      if (key === 'readest-quick-read-local-catalog-v2') throw new Error('QuotaExceededError');
+    });
+    try {
+      await catalog.refresh(qwen, async () => ({
+        engine: 'qwen3',
+        model: qwenService.model,
+        voices: [{ id: 'serena', name: 'Serena · 温润女声', lang: 'zh-CN', version: 'v2' }],
+      }));
+    } finally {
+      setItemSpy.mockRestore();
+    }
+    const qwenGroup = catalog.getSnapshot().groups.find((group) => group.id === qwen);
+    expect(qwenGroup?.voices.map((v) => v.voiceId)).toEqual(['serena']);
+    expect(qwenGroup?.voices[0]?.voiceVersion).toBe('v2');
+  });
 });

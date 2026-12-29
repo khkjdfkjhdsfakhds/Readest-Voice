@@ -63,6 +63,10 @@ struct QuickReadHighlightGeometryTest {
         let menuLayerThirdParty = QuickReadHighlightWindow(id: 3, pid: 99, frame: rect, layer: 24)
         precondition(QuickReadHighlightWindow.isSystemChromeWindow(ownerName: "Window Server", bundleIdentifier: nil, layer: 24, dockLayer: 20))
         precondition(QuickReadHighlightWindow.isSystemChromeWindow(ownerName: "Dock", bundleIdentifier: "com.apple.dock", layer: 20, dockLayer: 20))
+        precondition(!QuickReadHighlightWindow.isSystemChromeWindow(ownerName: "ControlCenter", bundleIdentifier: "com.apple.controlcenter", layer: 24, dockLayer: 20))
+        precondition(!QuickReadHighlightWindow.isSystemChromeWindow(ownerName: "NotificationCenter", bundleIdentifier: "com.apple.notificationcenterui", layer: 24, dockLayer: 20))
+        precondition(!QuickReadHighlightWindow.isSystemChromeWindow(ownerName: "Spotlight", bundleIdentifier: "com.apple.Spotlight", layer: 24, dockLayer: 20))
+        precondition(!QuickReadHighlightWindow.isSystemChromeWindow(ownerName: "SecurityAgent", bundleIdentifier: "com.apple.SecurityAgent", layer: 24, dockLayer: 20))
         precondition(!QuickReadHighlightWindow.isSystemChromeWindow(ownerName: "ThirdPartyHUD", bundleIdentifier: "com.example.hud", layer: 24, dockLayer: 20))
         let visible = { (windows: [QuickReadHighlightWindow], front: pid_t, overlays: Set<CGWindowID>) in
             QuickReadHighlightWindow.visibleFrame(windows: windows, source: 9, pid: 4, frontmost: front, ownPid: 8, excluding: overlays, rects: [rect])

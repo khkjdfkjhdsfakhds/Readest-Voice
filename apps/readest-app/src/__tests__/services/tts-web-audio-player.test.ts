@@ -180,17 +180,14 @@ describe('WebAudioPlayer scheduling', () => {
     const { ctx, player, events, onEvent } = setup();
     await player.ensureContext();
     const gen = player.startSession(onEvent);
-    let weakBuf: WeakRef<ReturnType<typeof makeBuffer>> | undefined;
-    {
-      const buf = makeBuffer(2);
-      weakBuf = new WeakRef(buf);
-      player.scheduleChunk(gen, buf, { trimStartSec: 0, mediaScale: 1, gapSec: 0.2 });
-    }
     player.scheduleChunk(gen, makeBuffer(2), { trimStartSec: 0, mediaScale: 1, gapSec: 0.2 });
+    player.scheduleChunk(gen, makeBuffer(2), { trimStartSec: 0, mediaScale: 1, gapSec: 0.2 });
+    expect(player.hasRetainedChunkBufferForTest(gen, 0)).toBe(true);
     await ctx.advanceTo(SAFETY + 2.5);
     expect(events.some((e) => e.type === 'chunk-end' && e.chunkIndex === 0)).toBe(true);
     expect(player.getPlaybackPosition(gen)?.chunkIndex).toBe(1);
-    expect(weakBuf).toBeDefined();
+    expect(player.hasRetainedChunkBufferForTest(gen, 0)).toBe(false);
+    expect(player.hasRetainedChunkBufferForTest(gen, 1)).toBe(true);
   });
 });
 

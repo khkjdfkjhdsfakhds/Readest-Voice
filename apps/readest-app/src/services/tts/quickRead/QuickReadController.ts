@@ -308,7 +308,13 @@ export class QuickReadController {
   }
 
   #syncWithCatalogChange(): void {
-    if (!this.#activeTarget || this.#status === 'idle' || this.#status === 'finished_reply') {
+    if (this.#status === 'finished_reply') {
+      this.#activeTarget = null;
+      this.#confirmedCloudKey = null;
+      this.#emit();
+      return;
+    }
+    if (!this.#activeTarget || this.#status === 'idle') {
       if (this.#status === 'idle') this.#emit();
       return;
     }
@@ -486,11 +492,12 @@ export class QuickReadController {
   }
 
   /** Entry point when native Rust/AX delivers an extracted payload. */
-  async handleTrigger(payload: QuickReadTriggerPayload): Promise<void> {
+  async handleTrigger(payload: QuickReadTriggerPayload, onAccepted?: () => void): Promise<void> {
     const wasPaused = this.#requestId === payload.requestId && this.#status === 'paused';
     if (!this.#adoptRequest(payload) || this.#receivedPayload || this.#lifecycle === 'cancelled')
       return;
     this.#receivedPayload = true;
+    onAccepted?.();
     const token = ++this.#playbackGeneration;
     this.#contentRevision += 1;
     this.#mode = payload.mode;
@@ -1019,6 +1026,7 @@ export class QuickReadController {
           undefined,
           undefined,
           false,
+          false,
         );
       } catch (error) {
         if (current() && !isQuickReadAbort(error)) this.#surfaceError(error, true, firstIndex);
@@ -1262,11 +1270,20 @@ export class QuickReadController {
     key: string,
     target: FrozenQuickReadTarget,
     text: string,
+    clauseIndex?: number,
   ): DecodedCacheEntry | undefined {
     const hit = this.#taskAudio.get(key) ?? this.#pcmCache.get(key);
     if (hit) {
       hit.privacy.allowDiskCache &&= this.#sourcePrivacy.allowDiskCache;
-      if (this.#pcmCache.delete(key)) this.#pcmCache.set(key, hit);
+      const inPcm = this.#pcmCache.delete(key);
+      if (inPcm) this.#pcmCache.set(key, hit);
+      if (typeof clauseIndex === 'number') {
+        if (this.#status !== 'finished_reply' && this.#taskAudio.has(key)) {
+          this.#bindTaskAudioClause(clauseIndex, key);
+        } else if (inPcm) {
+          this.#unbindTaskAudioClause(clauseIndex);
+        }
+      }
       this.#usageFor(target).cacheReusedChars += this.#effectiveText(target, text).length;
     }
     return hit;
@@ -1279,6 +1296,7 @@ export class QuickReadController {
     eligible = () => true,
     prefetch?: AbortSignal,
     allowDiskRead = true,
+    allowDiskWrite = true,
   ): Promise<DecodedCacheEntry> {
     const text = this.#clauses[index]!.text;
     const requestId = this.#requestId!;
@@ -1289,7 +1307,7 @@ export class QuickReadController {
     const diskEpoch = disk?.capture(privacy.allowDiskCache);
     if (playback.aborted) throw quickReadAbort();
     const key = this.#synthesisKey(target, text);
-    const hit = this.#reuseMemoryAudio(key, target, text);
+    const hit = this.#reuseMemoryAudio(key, target, text, index);
     if (hit) return hit;
     const joinFlight = async (flight: SynthesisFlight): Promise<DecodedCacheEntry> => {
       flight.privacy.allowDiskCache &&= this.#sourcePrivacy.allowDiskCache;
@@ -1302,7 +1320,15 @@ export class QuickReadController {
           eligible() &&
           this.#lifecycle === 'active'
         ) {
-          return this.#fetchClause(index, target, playback, eligible, prefetch, allowDiskRead);
+          return this.#fetchClause(
+            index,
+            target,
+            playback,
+            eligible,
+            prefetch,
+            allowDiskRead,
+            allowDiskWrite,
+          );
         }
         throw error;
       }
@@ -1362,7 +1388,7 @@ export class QuickReadController {
     const native = remote ? this.#nativeSpeech : undefined;
     const previous = native ? await native.getBillingState(key) : quickReadBillingLedger.get(key);
     if (playback.aborted || epoch !== this.#synthesisEpoch || !eligible()) throw quickReadAbort();
-    const filled = this.#reuseMemoryAudio(key, target, text);
+    const filled = this.#reuseMemoryAudio(key, target, text, index);
     if (filled) return filled;
     const existing = this.#synthesisFlights.get(key);
     if (existing) return joinFlight(existing);
@@ -1526,7 +1552,7 @@ export class QuickReadController {
         };
         if (epoch === this.#synthesisEpoch && this.#requestId === requestId) {
           this.#insertMemoryCache(key, entry, index);
-          if (privacy.allowDiskCache && disk?.isCurrent(diskToken)) {
+          if (allowDiskWrite && privacy.allowDiskCache && disk?.isCurrent(diskToken)) {
             void disk.write(diskToken, requestId, key, raw);
           }
         }
@@ -1618,8 +1644,17 @@ export class QuickReadController {
     prefetch?: AbortSignal,
     canPlayImmediately = () => true,
     allowDisk = true,
+    allowDiskWrite = true,
   ): Promise<PreparedAudio> {
-    const entry = await this.#fetchClause(index, target, playback, eligible, prefetch, allowDisk);
+    const entry = await this.#fetchClause(
+      index,
+      target,
+      playback,
+      eligible,
+      prefetch,
+      allowDisk,
+      allowDiskWrite,
+    );
     const prepared = await this.#prepareBuffer(entry, this.#rate, offset);
     if (!entry.diskHit) return prepared;
     if (entry.diskHit.valid(prepared.buffer.duration * 1000 + 250) && canPlayImmediately()) {
@@ -1628,7 +1663,15 @@ export class QuickReadController {
     // A prefetched disk hit is retained only until the preceding clause ends.
     // At that point it gets a fresh epoch/expiry check before scheduling.
     if (!canPlayImmediately()) throw new DeferredDiskHit();
-    const replacement = await this.#fetchClause(index, target, playback, eligible, prefetch, false);
+    const replacement = await this.#fetchClause(
+      index,
+      target,
+      playback,
+      eligible,
+      prefetch,
+      false,
+      false,
+    );
     return this.#prepareBuffer(replacement, this.#rate, offset);
   }
 
@@ -1670,6 +1713,28 @@ export class QuickReadController {
     };
   }
 
+  #bindTaskAudioClause(clauseIndex: number, key: string): void {
+    const prevKey = this.#taskAudioKeysByClause.get(clauseIndex);
+    this.#taskAudioKeysByClause.set(clauseIndex, key);
+    if (prevKey && prevKey !== key) {
+      this.#pruneUnreferencedTaskAudioKey(prevKey);
+    }
+  }
+
+  #unbindTaskAudioClause(clauseIndex: number): void {
+    const prevKey = this.#taskAudioKeysByClause.get(clauseIndex);
+    if (prevKey === undefined) return;
+    this.#taskAudioKeysByClause.delete(clauseIndex);
+    this.#pruneUnreferencedTaskAudioKey(prevKey);
+  }
+
+  #pruneUnreferencedTaskAudioKey(key: string): void {
+    for (const remainingKey of this.#taskAudioKeysByClause.values()) {
+      if (remainingKey === key) return;
+    }
+    this.#taskAudio.delete(key);
+  }
+
   #releaseFinishedTaskAudio(upToClauseIndex: number): void {
     const expiredKeys = new Set<string>();
     for (const [clauseIndex, key] of this.#taskAudioKeysByClause.entries()) {
@@ -1679,14 +1744,7 @@ export class QuickReadController {
       }
     }
     for (const key of expiredKeys) {
-      let stillReferenced = false;
-      for (const remainingKey of this.#taskAudioKeysByClause.values()) {
-        if (remainingKey === key) {
-          stillReferenced = true;
-          break;
-        }
-      }
-      if (!stillReferenced) this.#taskAudio.delete(key);
+      this.#pruneUnreferencedTaskAudioKey(key);
     }
   }
 
@@ -1694,10 +1752,11 @@ export class QuickReadController {
     if (entry.byteLength > MAX_MEMORY_AUDIO_BYTES) {
       if (this.#status !== 'finished_reply') {
         this.#taskAudio.set(key, entry);
-        if (typeof clauseIndex === 'number') this.#taskAudioKeysByClause.set(clauseIndex, key);
+        if (typeof clauseIndex === 'number') this.#bindTaskAudioClause(clauseIndex, key);
       }
       return;
     }
+    if (typeof clauseIndex === 'number') this.#unbindTaskAudioClause(clauseIndex);
     const previous = this.#pcmCache.get(key);
     if (previous) {
       this.#pcmCacheBytes -= previous.byteLength;

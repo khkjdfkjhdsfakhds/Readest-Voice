@@ -143,9 +143,18 @@ export const MigrateDataWindow = () => {
       return;
     }
     const newDataDir = await join(baseDir, appDataSubdir);
-    if (appDataSubdir === VOICE_WINDOWS_DATA_SUBDIR) {
-      const existing = await appService?.readDirectory(newDataDir, 'None').catch(() => []);
-      if (existing && existing.length > 0 && newDataDir !== currentDataDir) {
+    if (appDataSubdir === VOICE_WINDOWS_DATA_SUBDIR && newDataDir !== currentDataDir) {
+      let existing: FileItem[] = [];
+      try {
+        existing = (await appService?.readDirectory(newDataDir, 'None')) ?? [];
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const notFound = /enoent|not found|cannot find|no such file|os error [23]\b/i.test(message);
+        if (!notFound) {
+          throw error;
+        }
+      }
+      if (existing.length > 0) {
         setErrorMessage(
           _('Target ReadestVoice folder already contains files. Choose an empty directory.'),
         );

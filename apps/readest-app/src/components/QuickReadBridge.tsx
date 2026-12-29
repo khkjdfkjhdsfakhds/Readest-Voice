@@ -92,7 +92,10 @@ const QuickReadBridge: React.FC = () => {
     if (!active) return;
 
     let cancelled = false;
-    const mountEpoch = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+    const w = window as Window & { __readestQuickReadLastEpoch?: number };
+    const candidateEpoch = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+    const mountEpoch = Math.max((w.__readestQuickReadLastEpoch ?? 0) + 1, candidateEpoch);
+    w.__readestQuickReadLastEpoch = mountEpoch;
     const handledTriggers = new Set<string>();
     const unlisteners: Array<() => void> = [];
     let controller: QuickReadController;
@@ -312,25 +315,45 @@ const QuickReadBridge: React.FC = () => {
       window.addEventListener('pagehide', markUnready);
       unlisteners.push(() => window.removeEventListener('pagehide', markUnready));
 
+      const inFlightTriggers = new Set<string>();
       const deliverTriggerPayload = async (payload: QuickReadTriggerPayload) => {
-        if (handledTriggers.has(payload.requestId)) return;
-        handledTriggers.add(payload.requestId);
-        await servicesLoadedPromise;
-        if (cancelled) return;
-        void invoke('quick_read_request_state', {
-          requestId: payload.requestId,
-          action: 'ack',
-        }).catch(() => {});
-        // A route change or stop can happen after Rust queued this event.
-        const state = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
-          requestId: payload.requestId,
-        }).catch(() => null);
-        if (!cancelled && state && state.lifecycle !== 'cancelled') {
-          void controller.handleTrigger({
-            ...payload,
-            ...state,
-            ...quickReadSourcePrivacy(payload),
-          });
+        if (handledTriggers.has(payload.requestId) || inFlightTriggers.has(payload.requestId)) {
+          return;
+        }
+        inFlightTriggers.add(payload.requestId);
+        try {
+          await servicesLoadedPromise;
+          if (cancelled) return;
+          // Query native state before acking so an unmounted/cancelled bridge or IPC error
+          // never discards unacked_payload.
+          const state = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
+            requestId: payload.requestId,
+          }).catch(() => null);
+          if (cancelled || !state || state.lifecycle === 'cancelled') return;
+          let accepted = false;
+          const execution = controller.handleTrigger(
+            {
+              ...payload,
+              ...state,
+              ...quickReadSourcePrivacy(payload),
+            },
+            () => {
+              accepted = true;
+            },
+          );
+          if (cancelled || !accepted) {
+            void execution.catch(() => {});
+            return;
+          }
+          handledTriggers.add(payload.requestId);
+          void invoke('quick_read_request_state', {
+            requestId: payload.requestId,
+            action: 'ack',
+            mountEpoch,
+          }).catch(() => {});
+          void execution.catch(() => {});
+        } finally {
+          inFlightTriggers.delete(payload.requestId);
         }
       };
 

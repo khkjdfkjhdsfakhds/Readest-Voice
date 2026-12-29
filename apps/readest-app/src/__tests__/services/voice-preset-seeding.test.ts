@@ -298,4 +298,31 @@ describe('Voice build custom TTS preset seeding and multi-window safety', () => 
     expect(getAppDataSubdir('macos')).toBe('Readest');
     expect(getAppDataSubdir('darwin')).toBe('Readest');
   });
+
+  it('R12: keeps Windows default AppData on Readest for upgrades while isolating customRootDir under ReadestVoice', async () => {
+    const prevPlatform = process.platform;
+    const prevVoiceLocal = process.env['VOICE_APP_LOCAL'];
+    const prevNextVoiceLocal = process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    process.env['VOICE_APP_LOCAL'] = 'true';
+    process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = 'true';
+    vi.resetModules();
+    try {
+      const { NodeAppService } = await import('@/services/nodeAppService');
+      const defaultSvc = new NodeAppService();
+      expect(await defaultSvc.resolveFilePath('library.json', 'Data')).toMatch(
+        /[\\/]Readest[\\/]+library\.json$/,
+      );
+      const customSvc = new NodeAppService('/tmp/win-custom-root');
+      expect(await customSvc.resolveFilePath('library.json', 'Data')).toContain('ReadestVoice');
+      expect(await customSvc.resolveFilePath('book.epub', 'Books')).toContain('ReadestVoice');
+    } finally {
+      Object.defineProperty(process, 'platform', { value: prevPlatform, configurable: true });
+      if (prevVoiceLocal === undefined) delete process.env['VOICE_APP_LOCAL'];
+      else process.env['VOICE_APP_LOCAL'] = prevVoiceLocal;
+      if (prevNextVoiceLocal === undefined) delete process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'];
+      else process.env['NEXT_PUBLIC_VOICE_APP_LOCAL'] = prevNextVoiceLocal;
+      vi.resetModules();
+    }
+  });
 });

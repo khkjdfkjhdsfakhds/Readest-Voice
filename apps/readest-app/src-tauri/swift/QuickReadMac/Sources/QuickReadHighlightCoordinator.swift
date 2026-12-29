@@ -38,11 +38,7 @@ struct QuickReadHighlightWindow {
     private static let systemChromeBundleIds: Set<String> = [
         "com.apple.dock",
         "com.apple.WindowManager",
-        "com.apple.controlcenter",
-        "com.apple.notificationcenterui",
-        "com.apple.Spotlight",
         "com.apple.systemuiserver",
-        "com.apple.SecurityAgent",
     ]
 
     static func isSystemChromeWindow(ownerName: String?, bundleIdentifier: String?, layer: Int, dockLayer: Int) -> Bool {

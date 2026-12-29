@@ -797,6 +797,13 @@ export class WebAudioPlayer implements TTSAudioPlayer {
     this.#maybeEmitSessionEnd(session);
   }
 
+  /** Test-only check that finished chunk buffers and output nodes have been released. */
+  hasRetainedChunkBufferForTest(generation: number, chunkIndex: number): boolean {
+    if (!this.#session || this.#session.generation !== generation) return false;
+    const chunk = this.#session.chunks[chunkIndex];
+    return Boolean(chunk?.buffer || chunk?.output);
+  }
+
   #maybeEmitSessionEnd(session: PlayerSession): void {
     if (!session.ended || session.endedEmitted) return;
     if (session.chunks.some((c) => !c.ended)) return;

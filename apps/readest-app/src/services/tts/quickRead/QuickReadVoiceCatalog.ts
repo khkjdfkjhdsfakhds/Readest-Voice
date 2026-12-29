@@ -257,6 +257,8 @@ type CatalogRequest = (serviceId: string, url: string) => Promise<unknown>;
 export class QuickReadVoiceCatalog {
   #selectionState: SelectionReadState = readSelectionState();
   #local = read<Record<string, RefreshRecord>>(LOCAL_CATALOG_KEY, {});
+  #unsavedLocal = new Map<string, RefreshRecord>();
+  #unsavedLocalStorageRaw: string | null | undefined;
   #system: CatalogVoice[] = [];
   #messages = new Map<string, string>();
   #listeners = new Set<() => void>();
@@ -296,9 +298,29 @@ export class QuickReadVoiceCatalog {
     ]);
   }
 
+  #readRawLocalStorage(): string | null | undefined {
+    try {
+      return typeof localStorage === 'undefined' ? null : localStorage.getItem(LOCAL_CATALOG_KEY);
+    } catch {
+      return undefined;
+    }
+  }
+
   sync(forceRevision = false) {
     this.#selectionState = readSelectionState();
+    const currentRaw = this.#readRawLocalStorage();
+    if (
+      this.#unsavedLocal.size > 0 &&
+      currentRaw !== undefined &&
+      currentRaw !== this.#unsavedLocalStorageRaw
+    ) {
+      this.#unsavedLocal.clear();
+      this.#unsavedLocalStorageRaw = undefined;
+    }
     this.#local = read<Record<string, RefreshRecord>>(LOCAL_CATALOG_KEY, {});
+    for (const [id, record] of this.#unsavedLocal) {
+      this.#local[id] = record;
+    }
     const selectionState = this.#selectionState;
     const selection = selectionState.status === 'selected' ? selectionState.selection : null;
     const services = this.#services();
@@ -618,11 +640,16 @@ export class QuickReadVoiceCatalog {
           throw new Error('duplicate_voice');
         const current = this.#services().find((entry) => entry.id === serviceId);
         if (!current || revision !== serviceRevision(current)) throw new Error('service_changed');
-        this.#local[serviceId] = { serviceRevision: revision, voices };
+        const record = { serviceRevision: revision, voices };
+        this.#local[serviceId] = record;
         try {
           localStorage.setItem(LOCAL_CATALOG_KEY, JSON.stringify(this.#local));
+          this.#unsavedLocal.delete(serviceId);
+          this.#unsavedLocalStorageRaw = undefined;
         } catch {
           /* Keep the valid in-memory result. */
+          this.#unsavedLocalStorageRaw = this.#readRawLocalStorage();
+          this.#unsavedLocal.set(serviceId, record);
         }
         this.#messages.set(
           serviceId,

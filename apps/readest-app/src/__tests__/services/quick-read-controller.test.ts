@@ -1322,4 +1322,113 @@ describe('Quick Read disk playback and external highlighting', () => {
     });
     ctrl.dispose();
   });
+
+  it('clears stale #activeTarget in finished_reply when catalog selection changes so rereadReply uses the new voice', async () => {
+    const services = [LOCAL_SERVICE, CLOUD_MINIMAX];
+    TTSUtils.setGlobalDefaultVoice('custom-tts', `${CLOUD_MINIMAX.id}:cloud-voice`, 'zh-CN');
+    const catalog = new QuickReadVoiceCatalog(() => services);
+    catalog.sync();
+    const audio = makeFakeAudio();
+    const synthesizedServices: string[] = [];
+    const synthesize = vi.fn(async (target: { serviceId: string }) => {
+      synthesizedServices.push(target.serviceId);
+      return new ArrayBuffer(16);
+    });
+    const ctrl = new QuickReadController({
+      getServices: () => services,
+      voiceCatalog: catalog,
+      audioDriver: audio.driver,
+      synthesize,
+    });
+    await ctrl.handleTrigger(makePayload({ text: '重读切换音色。' }));
+    audio.emitChunkEnd(0);
+    audio.emitEnd();
+    await Promise.resolve();
+    expect(ctrl.getSnapshot().status).toBe('finished_reply');
+
+    const localVoice = catalog.getSnapshot().groups.find((g) => g.id === LOCAL_SERVICE.id)!
+      .voices[0]!;
+    catalog.select(localVoice);
+    await ctrl.rereadReply();
+    expect(synthesizedServices).toEqual([CLOUD_MINIMAX.id, LOCAL_SERVICE.id]);
+    ctrl.dispose();
+  });
+
+  it('skips disk cache write on replacement synthesis when disk cache is cleared during buffer prepare', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN');
+    const status = { clearEpoch: 0, enabled: true, bytes: 0 };
+    const allowed = { sourceOrigin: 'ax_selection' as const, allowDiskCache: true };
+    const packet = () => {
+      const buffer = new ArrayBuffer(24);
+      new DataView(buffer).setBigInt64(0, BigInt(Date.now() + 30_000));
+      return buffer;
+    };
+    const write = vi.fn(async () => status);
+    const read = vi.fn(async () => packet());
+    const disk = new QuickReadAudioCache({
+      control: vi.fn(async (action) =>
+        action === 'clear' ? { clearEpoch: 1, enabled: true, bytes: 0 } : status,
+      ),
+      read,
+      write,
+    });
+    const fake = makeFakeAudio();
+    let clearedOnce = false;
+    vi.mocked(fake.driver.createMonoBuffer).mockImplementation(async (samples, sr) => {
+      if (!clearedOnce) {
+        clearedOnce = true;
+        await disk.clear();
+      }
+      return makeFakeBuffer(samples.length / sr, sr);
+    });
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => [LOCAL_SERVICE],
+      audioDriver: fake.driver,
+      synthesize,
+      diskCache: disk,
+    });
+    ctrl.updateSettings({});
+    await ctrl.handleTrigger(makePayload({ ...allowed, text: '清理竞态测试。' }));
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+    ctrl.dispose();
+  });
+
+  it('tracks duplicate oversized #taskAudio clause hits and prunes superseded keys on voice switch', async () => {
+    const services = [LOCAL_SERVICE, CLOUD_MINIMAX];
+    TTSUtils.setGlobalDefaultVoice('custom-tts', `${LOCAL_SERVICE.id}:oversized-a`, 'zh-CN');
+    const catalog = new QuickReadVoiceCatalog(() => services);
+    catalog.sync();
+    const audio = makeFakeAudio({ duration: 90 });
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => services,
+      voiceCatalog: catalog,
+      audioDriver: audio.driver,
+      synthesize,
+    });
+    ctrl.updateSettings({ cloudPrefetchMode: 'eager' });
+    await ctrl.handleTrigger(makePayload({ text: '重复长句。重复长句。' }));
+    await vi.waitFor(() => expect(audio.getScheduledCount()).toBe(2));
+    expect(synthesize).toHaveBeenCalledTimes(1);
+
+    // Finishing clause 0 must NOT evict the oversized entry still bound to clause 1.
+    audio.emitChunkEnd(0);
+    await ctrl.prevClause();
+    expect(synthesize).toHaveBeenCalledTimes(1);
+
+    // Switching voice overwrites clause 0's key and prunes the orphaned old oversized entry.
+    const cloudVoice = catalog.getSnapshot().groups.find((g) => g.id === CLOUD_MINIMAX.id)!
+      .voices[0]!;
+    await ctrl.selectVoice(cloudVoice);
+    await vi.waitFor(() => expect(audio.getScheduledCount()).toBe(2));
+    expect(synthesize).toHaveBeenCalledTimes(2);
+    const localVoice = catalog.getSnapshot().groups.find((g) => g.id === LOCAL_SERVICE.id)!
+      .voices[0]!;
+    await ctrl.selectVoice(localVoice);
+    expect(synthesize).toHaveBeenCalledTimes(3);
+    ctrl.dispose();
+  });
 });
