@@ -39,6 +39,15 @@ mod ffi {
 
     extern "C" {
         pub fn qr_mac_init();
+        pub fn qr_mac_cache(
+            operation: i32,
+            epoch: u64,
+            key: *const c_char,
+            data: *const u8,
+            len: isize,
+            callback: extern "C" fn(*const u8, isize),
+        );
+        pub fn qr_mac_update_highlight(json: *const c_char);
         pub fn qr_mac_trigger_selection(
             request: *const c_char,
             mode: *const c_char,
@@ -87,9 +96,33 @@ pub struct ExtractedBlock {
     #[serde(default)]
     pub is_code_block: bool,
     #[serde(default)]
-    pub start_utf16: usize,
+    pub block_id: Option<String>,
     #[serde(default)]
-    pub end_utf16: usize,
+    pub source_spans: Vec<QuickReadSourceSpan>,
+    pub start_utf16: Option<usize>,
+    #[serde(default)]
+    pub end_utf16: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickReadSourceSpan {
+    block_id: String,
+    start_utf16: Option<usize>,
+    end_utf16: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_offset_utf16: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickReadSourceMap {
+    pid: i32,
+    window_identity: u32,
+    element_identity: String,
+    content_revision: String,
+    original_range: QuickReadSourceSpan,
+    allow_follow_highlight: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +144,7 @@ pub struct QuickReadTriggerPayload {
     pub text: String,
     #[serde(default)]
     pub blocks: Vec<ExtractedBlock>,
+    pub source_map: Option<QuickReadSourceMap>,
     #[serde(default)]
     pub char_count: usize,
     pub clipboard_age_sec: Option<f64>,
@@ -248,6 +282,7 @@ struct BridgeInner {
     panel_revision: u64,
     request: Option<RequestState>,
     pending_payload: Option<QuickReadTriggerPayload>,
+    allow_disk_cache: Option<bool>,
     pending_navigation: Option<SettingsDestination>,
     #[cfg(readest_voice_local)]
     system_speech: HashMap<String, CancellationToken>,
@@ -278,6 +313,7 @@ impl QuickReadBridgeState {
         #[cfg(readest_voice_local)]
         inner.cancel_system_speech();
         inner.request = Some(state.clone());
+        inner.allow_disk_cache = None;
         inner.confirmed_key = None;
         inner.cancelled_before_dispatch.clear();
         inner.pending_payload = None;
@@ -338,8 +374,11 @@ impl QuickReadBridgeState {
         {
             return None;
         }
+        let mut payload = request.stamp(payload);
+        payload.source_privacy.allow_disk_cache &= inner.allow_disk_cache != Some(false);
+        inner.allow_disk_cache = Some(payload.source_privacy.allow_disk_cache);
         if inner.frontend_ready {
-            Some(request.stamp(payload))
+            Some(payload)
         } else {
             inner.pending_payload = Some(payload);
             None
@@ -1176,6 +1215,168 @@ async fn dispatch_edge(
     Err("speech_transport_failed")
 }
 
+#[cfg(readest_voice_local)]
+mod disk_cache {
+    use super::*;
+    use std::{cell::RefCell, ffi::CString, ptr};
+
+    pub(super) const CAPACITY: usize = 100_000_000;
+    thread_local! {
+        static RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    extern "C" fn receive(data: *const u8, len: isize) {
+        if !data.is_null() && len > 0 && len as usize <= CAPACITY + 8 {
+            RESULT.with(|result| {
+                *result.borrow_mut() =
+                    unsafe { std::slice::from_raw_parts(data, len as usize).to_vec() }
+            });
+        }
+    }
+
+    pub(super) fn valid_key(key: &str) -> bool {
+        key.len() == 64
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    pub(super) fn allowed(app: &AppHandle, request_id: &str) -> bool {
+        let bridge = app.state::<QuickReadBridgeState>();
+        let inner = bridge.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.allow_disk_cache == Some(true)
+            && inner.request.as_ref().is_some_and(|request| {
+                request.request_id == request_id && request.lifecycle != RequestLifecycle::Cancelled
+            })
+    }
+
+    pub(super) fn run(operation: i32, epoch: u64, key: Option<&str>, audio: &[u8]) -> Vec<u8> {
+        let key = key.and_then(|key| CString::new(key).ok());
+        unsafe {
+            ffi::qr_mac_cache(
+                operation,
+                epoch,
+                key.as_ref().map_or(ptr::null(), |key| key.as_ptr()),
+                audio.as_ptr(),
+                audio.len() as isize,
+                receive,
+            );
+        }
+        RESULT.with(|result| std::mem::take(&mut *result.borrow_mut()))
+    }
+}
+
+#[tauri::command]
+pub async fn quick_read_cache_control(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    action: String,
+) -> Result<serde_json::Value, &'static str> {
+    #[cfg(readest_voice_local)]
+    if window.label() == "main" && is_voice_bundle(&app) {
+        let operation = match action.as_str() {
+            "enable" => 0,
+            "disable" => 1,
+            "clear" => 2,
+            "status" => 3,
+            _ => return Err("invalid_cache_action"),
+        };
+        return tauri::async_runtime::spawn_blocking(move || {
+            serde_json::from_slice(&disk_cache::run(operation, 0, None, &[]))
+                .map_err(|_| "cache_unavailable")
+        })
+        .await
+        .map_err(|_| "cache_unavailable")?;
+    }
+    let _ = (app, window, action);
+    Err("cache_unavailable")
+}
+
+#[tauri::command]
+pub async fn quick_read_cache_read(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    request_id: String,
+    key: String,
+    clear_epoch: u64,
+    discard: bool,
+) -> tauri::ipc::Response {
+    #[cfg(readest_voice_local)]
+    if window.label() == "main"
+        && is_voice_bundle(&app)
+        && disk_cache::valid_key(&key)
+        && disk_cache::allowed(&app, &request_id)
+    {
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            if !disk_cache::allowed(&app, &request_id) {
+                return Vec::new();
+            }
+            let data = disk_cache::run(if discard { 6 } else { 4 }, clear_epoch, Some(&key), &[]);
+            if disk_cache::allowed(&app, &request_id) {
+                data
+            } else {
+                Vec::new()
+            }
+        })
+        .await
+        .unwrap_or_default();
+        return tauri::ipc::Response::new(bytes);
+    }
+    let _ = (app, window, request_id, key, clear_epoch, discard);
+    tauri::ipc::Response::new(Vec::<u8>::new())
+}
+
+#[tauri::command]
+pub async fn quick_read_cache_write(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> Result<serde_json::Value, &'static str> {
+    #[cfg(readest_voice_local)]
+    if window.label() == "main" && is_voice_bundle(&app) {
+        let header = |name| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+        };
+        let id = header("x-quick-read-request").ok_or("invalid_cache_request")?;
+        let key = header("x-quick-read-key")
+            .filter(|key| disk_cache::valid_key(key))
+            .ok_or("invalid_cache_request")?;
+        let epoch = header("x-quick-read-epoch")
+            .and_then(|epoch| epoch.parse::<u64>().ok())
+            .ok_or("invalid_cache_request")?;
+        if let tauri::ipc::InvokeBody::Raw(audio) = request.body() {
+            if audio.len() <= disk_cache::CAPACITY && disk_cache::allowed(&app, id) {
+                let (id, key, audio) = (id.to_owned(), key.to_owned(), audio.clone());
+                return tauri::async_runtime::spawn_blocking(move || {
+                    if !disk_cache::allowed(&app, &id) {
+                        return Err("cache_unavailable");
+                    }
+                    serde_json::from_slice(&disk_cache::run(5, epoch, Some(&key), &audio))
+                        .map_err(|_| "cache_unavailable")
+                })
+                .await
+                .map_err(|_| "cache_unavailable")?;
+            }
+        }
+    }
+    let _ = (app, window, request);
+    Err("cache_unavailable")
+}
+
+#[tauri::command]
+pub fn quick_read_sync_highlight(app: AppHandle, window: tauri::WebviewWindow, update: String) {
+    #[cfg(readest_voice_local)]
+    if window.label() == "main" && is_voice_bundle(&app) && update.len() <= 32_768 {
+        if let Ok(update) = std::ffi::CString::new(update.as_str()) {
+            unsafe { ffi::qr_mac_update_highlight(update.as_ptr()) };
+        }
+    }
+    let _ = (app, window, update);
+}
+
 #[tauri::command]
 pub fn quick_read_sync_state(app: AppHandle, state_json: String) -> Result<(), String> {
     #[cfg(readest_voice_local)]
@@ -1349,6 +1550,7 @@ pub fn quick_read_voice_feedback(app: AppHandle, window: tauri::WebviewWindow, c
             "local_catalog_busy" => c"另一项本地音色正在刷新，请稍候。",
             "invalid_local_catalog" => c"本地服务已停用或地址有误，请在语音模型设置检查。",
             "local_catalog_refresh_failed" => c"刷新失败，已保留上次可用目录。请检查本地语音服务。",
+            "cache_protection_failed" => c"无法保护随手朗读磁盘缓存，本次运行仅在内存中播放。",
             "save_voice_failed" => c"无法保存随手朗读音色，请检查应用的本地存储。",
             _ => c"所选音色已不可用，请检查语音服务并重新选择。",
         };
@@ -1847,6 +2049,7 @@ mod tests {
             extractor_name: "selection_exact".into(),
             text: text.into(),
             blocks: vec![],
+            source_map: None,
             char_count: text.chars().count(),
             clipboard_age_sec: None,
             selection_truncated_to_reply_end: false,

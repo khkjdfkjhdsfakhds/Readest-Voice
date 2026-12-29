@@ -1,3 +1,5 @@
+import type { QuickReadHighlightColor } from './highlightColors';
+
 export type QuickReadBlockKind =
   | 'heading'
   | 'paragraph'
@@ -11,8 +13,34 @@ export interface QuickReadBlock {
   kind: QuickReadBlockKind;
   text: string;
   isCodeBlock?: boolean;
-  startUtf16?: number;
-  endUtf16?: number;
+  blockId?: string;
+  startUtf16?: number | null;
+  endUtf16?: number | null;
+  sourceSpans?: QuickReadSourceSpan[];
+}
+
+export interface QuickReadSourceSpan {
+  blockId: string;
+  blockOffsetUtf16?: number;
+  startUtf16: number | null;
+  endUtf16: number | null;
+}
+
+export interface QuickReadSourceMap {
+  pid: number;
+  windowIdentity: number;
+  elementIdentity: string;
+  contentRevision: string;
+  originalRange: QuickReadSourceSpan;
+  allowFollowHighlight: boolean;
+}
+
+export interface QuickReadHighlightUpdate {
+  requestId: string;
+  playbackGeneration: number;
+  highlightRevision: number;
+  sourceMap: QuickReadSourceMap | null;
+  sourceSpans: QuickReadSourceSpan[];
 }
 
 export type QuickReadMode = 'selection' | 'from_here' | 'clipboard' | 'next_reply';
@@ -45,18 +73,21 @@ export function quickReadSourcePrivacy(
       : (source.sourceOrigin ?? 'unknown');
   const derived = sourceOrigin === 'quick_result' || sourceOrigin === 'derived_translation';
   const trustedChain =
-    originChain?.[0] === 'ax_selection' &&
+    (originChain?.[0] === 'ax_selection' || originChain?.[0] === 'ax_main_content') &&
     originChain.every(
       (origin) =>
-        origin === 'ax_selection' || origin === 'derived_translation' || origin === 'quick_result',
+        origin === 'ax_selection' ||
+        origin === 'ax_main_content' ||
+        origin === 'derived_translation' ||
+        origin === 'quick_result',
     );
+  const direct = sourceOrigin === 'ax_selection' || sourceOrigin === 'ax_main_content';
   return {
     sourceOrigin,
     originChain,
     allowDiskCache:
       allowDiskCache === true &&
-      ((sourceOrigin === 'ax_selection' && !originChain?.length) ||
-        ((sourceOrigin === 'ax_selection' || derived) && trustedChain === true)),
+      ((direct && !originChain?.length) || ((direct || derived) && trustedChain === true)),
   };
 }
 
@@ -79,6 +110,7 @@ export interface QuickReadTriggerPayload
   extractorName: string;
   text: string;
   blocks: QuickReadBlock[];
+  sourceMap?: QuickReadSourceMap | null;
   charCount: number;
   clipboardAgeSec?: number | null;
   selectionTruncatedToReplyEnd?: boolean;
@@ -158,6 +190,8 @@ export interface QuickReadUsage {
 }
 
 export interface QuickReadSettings {
+  diskCacheEnabled: boolean;
+  quickReadHighlightColor: QuickReadHighlightColor;
   cloudPrefetchMode: CloudPrefetchMode;
   selectionBubbleMode: SelectionBubbleMode;
   selectionBubbleActions: SelectionBubbleActionKey[];
@@ -172,6 +206,8 @@ export interface QuickReadSettings {
 }
 
 export const DEFAULT_QUICK_READ_SETTINGS: QuickReadSettings = {
+  diskCacheEnabled: true,
+  quickReadHighlightColor: 'amber',
   selectionBubbleMode: 'all_apps',
   selectionBubbleActions: [...DEFAULT_SELECTION_BUBBLE_ACTIONS],
   disabledBubbleBundleIds: [],
@@ -195,6 +231,9 @@ export interface QuickReadClause {
   text: string;
   kind: QuickReadBlockKind;
   isCodePlaceholder?: boolean;
+  sourceSpans: QuickReadSourceSpan[];
+  /** Position in the extracted blocks, including unmappable sources and placeholders. */
+  anchor: { blockId: string; offsetUtf16: number };
 }
 
 export interface QuickReadPanelState extends QuickReadUsage {

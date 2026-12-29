@@ -37,7 +37,8 @@ import {
   type WebAudioPlayerEvent,
 } from '../WebAudioPlayer';
 import { normalizeQuickReadSettings } from './settings';
-import { buildQuickReadClauses, estimateSpokenChars } from './textCleaner';
+import type { QuickReadAudioCache } from './QuickReadAudioCache';
+import { buildQuickReadClauses, estimateSpokenChars, relocateQuickReadClause } from './textCleaner';
 import {
   CLOUD_PREFETCH_CHAR_LIMIT,
   DEFAULT_QUICK_READ_SETTINGS,
@@ -54,6 +55,8 @@ import {
   type QuickReadSourceKind,
   type QuickReadStatus,
   type QuickReadTriggerPayload,
+  type QuickReadSourceMap,
+  type QuickReadHighlightUpdate,
 } from './types';
 
 const MAX_MEMORY_AUDIO_BYTES = 8 * 1024 * 1024;
@@ -94,6 +97,8 @@ export type QuickReadSynthesizer = (
 
 export interface QuickReadControllerOptions {
   getServices: () => CustomTTSService[];
+  diskCache?: QuickReadAudioCache;
+  onHighlight?: (update: QuickReadHighlightUpdate) => void;
   voiceCatalog?: QuickReadVoiceCatalog;
   systemSpeech?: MacSystemSpeechAdapter;
   isCustomAllowed?: () => boolean;
@@ -120,6 +125,7 @@ interface DecodedCacheEntry {
   sampleRate: number;
   byteLength: number;
   privacy: QuickReadSourcePrivacy;
+  diskHit?: { valid: (ms?: number) => boolean; count: () => void };
 }
 
 type PreparedAudio = {
@@ -128,6 +134,7 @@ type PreparedAudio = {
   mediaScale: number;
   rawStartSec: number;
   rawDurationSec: number;
+  diskHit?: DecodedCacheEntry['diskHit'];
 };
 
 type PrefetchReservation = { chars: number; model: string; abort: AbortController };
@@ -136,6 +143,8 @@ type SynthesisFlight = {
   abort: AbortController;
   privacy: QuickReadSourcePrivacy;
 };
+
+class DeferredDiskHit extends Error {}
 
 class QuickReadBillingError extends Error {
   constructor(
@@ -214,6 +223,11 @@ export class QuickReadController {
   #mode: QuickReadMode | null = null;
   #sourceKind: QuickReadSourceKind = 'none';
   #sourcePrivacy = quickReadSourcePrivacy({});
+  #diskCache?: QuickReadAudioCache;
+  #onHighlight?: (update: QuickReadHighlightUpdate) => void;
+  #sourceMap: QuickReadSourceMap | null = null;
+  #highlightRevision = 0;
+  #audibleClause: number | undefined;
   #sourceLabel = '';
   #rawText = '';
   #rawBlocks: QuickReadTriggerPayload['blocks'] = [];
@@ -247,6 +261,8 @@ export class QuickReadController {
   #synthesisFlights = new Map<string, SynthesisFlight>();
 
   constructor(options: QuickReadControllerOptions) {
+    this.#diskCache = options.diskCache;
+    this.#onHighlight = options.onHighlight;
     this.#catalog = options.voiceCatalog ?? new QuickReadVoiceCatalog(options.getServices);
     this.#systemSpeech = options.systemSpeech ?? new MacSystemSpeechAdapter();
     this.#isCustomAllowed = options.isCustomAllowed ?? (() => true);
@@ -306,6 +322,7 @@ export class QuickReadController {
   updateSettings(patch: Partial<QuickReadSettings>): void {
     const oldMode = this.#settings.cloudPrefetchMode;
     this.#settings = normalizeQuickReadSettings({ ...this.#settings, ...patch });
+    void this.#diskCache?.configure(this.#settings.diskCacheEnabled);
     if (oldMode !== this.#settings.cloudPrefetchMode) {
       this.#reclaimPrefetch();
       this.#wakePrefetch?.();
@@ -427,6 +444,7 @@ export class QuickReadController {
     this.#mode = payload.mode;
     this.#sourceKind = payload.sourceKind;
     this.#sourcePrivacy = quickReadSourcePrivacy(payload);
+    this.#sourceMap = payload.sourceMap ?? null;
     this.#hasNextReply = Boolean(payload.hasNextReply);
     this.#nextReplyKey = payload.nextReplyKey ?? null;
     this.#partialWarning = Boolean(payload.partialContentWarning);
@@ -579,6 +597,7 @@ export class QuickReadController {
       }
       this.#lifecycle = 'active';
     }
+    void this.#diskCache?.sweep();
     await this.#startPlaybackFrom(
       this.#clauseIndex,
       ++this.#playbackGeneration,
@@ -728,7 +747,7 @@ export class QuickReadController {
     const wasPlaying = this.#abortController !== null || this.#status === 'awaiting_cloud_confirm';
     this.#contentRevision += 1;
     this.#reclaimPrefetch();
-    const currentText = this.#clauses[this.#clauseIndex]?.text ?? '';
+    const current = this.#clauses[this.#clauseIndex];
     this.#settings.skipCodeBlocks = !this.#settings.skipCodeBlocks;
     this.#confirmedCloudKey = null;
     if (this.#rawText) {
@@ -738,8 +757,7 @@ export class QuickReadController {
         skipCodeBlocks: this.#settings.skipCodeBlocks,
         explicitSelection: this.#mode === 'selection' || this.#sourceKind === 'selection',
       });
-      const relocated = currentText ? this.#clauses.findIndex((c) => c.text === currentText) : 0;
-      this.#clauseIndex = relocated >= 0 ? relocated : 0;
+      this.#clauseIndex = relocateQuickReadClause(current, this.#clauses);
     }
     if (wasPlaying && this.#clauses.length > 0) {
       const token = ++this.#playbackGeneration;
@@ -904,10 +922,9 @@ export class QuickReadController {
 
     let prepared: PreparedAudio;
     try {
-      const first = await this.#fetchClause(firstIndex, target, abort.signal);
+      prepared = await this.#prepareClause(firstIndex, target, abort.signal, rawOffset);
       if (!current()) return;
       this.#clearWarmupTimer();
-      prepared = await this.#prepareBuffer(first, this.#rate, rawOffset);
     } catch (err) {
       if (current() && !isQuickReadAbort(err)) this.#surfaceError(err, true, firstIndex);
       return;
@@ -915,6 +932,24 @@ export class QuickReadController {
     if (!current()) return;
     if (this.#isRequestActive && !(await this.#isRequestActive(requestId))) return;
     if (!current()) return;
+    if (prepared.diskHit && !prepared.diskHit.valid(prepared.buffer.duration * 1000 + 250)) {
+      try {
+        prepared = await this.#prepareClause(
+          firstIndex,
+          target,
+          abort.signal,
+          rawOffset,
+          undefined,
+          undefined,
+          undefined,
+          false,
+        );
+      } catch (error) {
+        if (current() && !isQuickReadAbort(error)) this.#surfaceError(error, true, firstIndex);
+        return;
+      }
+      if (!current()) return;
+    }
 
     const paid = this.#isPaid(target);
     const scheduled: Array<{ index: number; audio: Omit<PreparedAudio, 'buffer'> }> = [];
@@ -922,6 +957,7 @@ export class QuickReadController {
     let started = -1;
     let nextIndex = firstIndex + 1;
     let feeding = false;
+    let deferDisk = -1;
     let ready = false;
     let failure: { index: number; error: unknown } | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -935,6 +971,7 @@ export class QuickReadController {
           if (!chunk) return;
           started = event.chunkIndex;
           this.#clauseIndex = chunk.index;
+          this.#updateHighlight(chunk.index);
           this.#resumeOffset = chunk.audio.trimStartSec;
           this.#reservations.delete(chunk.index);
           this.#emit();
@@ -943,6 +980,7 @@ export class QuickReadController {
           const chunk = scheduled[event.chunkIndex];
           if (!chunk || chunk.index !== naturalEnd + 1) return;
           naturalEnd = chunk.index;
+          if (this.#audibleClause === chunk.index) this.#updateHighlight();
           kick();
         } else if (event.type === 'session-end') {
           this.#detachPlayback();
@@ -967,7 +1005,8 @@ export class QuickReadController {
       return chunk ? { index: chunk.index, offset: position.mediaTimeSec } : undefined;
     };
     const schedule = (index: number, audio: PreparedAudio) => {
-      const { buffer, ...timing } = audio;
+      const { buffer, diskHit, ...timing } = audio;
+      diskHit?.count();
       scheduled.push({ index, audio: timing });
       this.#audio.scheduleChunk(session, buffer, {
         trimStartSec: audio.trimStartSec,
@@ -986,6 +1025,7 @@ export class QuickReadController {
         return;
       }
       const required = nextIndex <= naturalEnd + 1;
+      if (!required && nextIndex === deferDisk) return;
       let reservation: PrefetchReservation | undefined;
       if (!required) {
         if (
@@ -1036,15 +1076,15 @@ export class QuickReadController {
         candidateIndex <= naturalEnd + 1 ||
         this.#reservations.get(candidateIndex) === reservation;
       try {
-        const entry = await this.#fetchClause(
+        const audio = await this.#prepareClause(
           nextIndex,
           target,
           abort.signal,
+          0,
           eligible,
           reservation?.abort.signal,
+          () => nextIndex <= naturalEnd + 1,
         );
-        if (!current()) return;
-        const audio = await this.#prepareBuffer(entry, this.#rate);
         if (!current()) return;
         if (!eligible()) return;
         schedule(nextIndex, audio);
@@ -1052,6 +1092,12 @@ export class QuickReadController {
       } catch (error) {
         if (!current() || !eligible() || isQuickReadAbort(error)) return;
         this.#reservations.delete(nextIndex);
+        if (error instanceof DeferredDiskHit) {
+          deferDisk = nextIndex;
+          this.#emit();
+          if (nextIndex <= naturalEnd + 1) queueMicrotask(kick);
+          return;
+        }
         failure = { index: nextIndex, error };
         this.#emit();
       } finally {
@@ -1154,11 +1200,15 @@ export class QuickReadController {
     playback: AbortSignal,
     eligible = () => true,
     prefetch?: AbortSignal,
+    allowDiskRead = true,
   ): Promise<DecodedCacheEntry> {
     const text = this.#clauses[index]!.text;
     const requestId = this.#requestId!;
     const epoch = this.#synthesisEpoch;
     const stateSeq = this.#stateSeq;
+    const privacy = { ...this.#sourcePrivacy };
+    const disk = this.#diskCache;
+    const diskEpoch = disk?.capture(privacy.allowDiskCache);
     if (playback.aborted) throw quickReadAbort();
     const key = this.#synthesisKey(target, text);
     const hit = this.#reuseMemoryAudio(key, target, text);
@@ -1174,7 +1224,7 @@ export class QuickReadController {
           eligible() &&
           this.#lifecycle === 'active'
         ) {
-          return this.#fetchClause(index, target, playback, eligible, prefetch);
+          return this.#fetchClause(index, target, playback, eligible, prefetch, allowDiskRead);
         }
         throw error;
       }
@@ -1183,6 +1233,41 @@ export class QuickReadController {
     if (flight) return joinFlight(flight);
     if (this.#isRequestActive && !(await this.#isRequestActive(requestId))) throw quickReadAbort();
     if (playback.aborted || epoch !== this.#synthesisEpoch || !eligible()) throw quickReadAbort();
+    const diskToken = await diskEpoch;
+    if (disk && allowDiskRead) {
+      const cached = await disk.read(diskToken, requestId, key);
+      if (playback.aborted || epoch !== this.#synthesisEpoch || !eligible()) throw quickReadAbort();
+      if (cached) {
+        let decoded: TTSAudioBuffer | undefined;
+        try {
+          decoded = await subscribeToAudio(this.#audio.decode(cached.audio), playback);
+          if (!decoded.length) throw new Error('empty_audio');
+        } catch (error) {
+          if (isQuickReadAbort(error)) throw error;
+          await disk.discard(diskToken, requestId, key);
+          decoded = undefined;
+        }
+        const valid = (ms = 0) =>
+          disk.isCurrent(diskToken) &&
+          Date.now() + ms < cached.expiresAtMs &&
+          performance.now() + ms < cached.expiresAtMonotonicMs;
+        if (decoded && valid() && epoch === this.#synthesisEpoch && eligible()) {
+          const samples = decoded.getChannelData(0).slice();
+          return {
+            samples,
+            sampleRate: decoded.sampleRate,
+            byteLength: samples.byteLength,
+            privacy,
+            diskHit: {
+              valid,
+              count: () => {
+                this.#usageFor(target).cacheReusedChars += this.#effectiveText(target, text).length;
+              },
+            },
+          };
+        }
+      }
+    }
     // Another generation may have been waiting on the native lifecycle check.
     const remote = this.#isPaid(target) || target.engine === 'edge-tts';
     const native = remote ? this.#nativeSpeech : undefined;
@@ -1201,7 +1286,7 @@ export class QuickReadController {
       );
     }
     const abort = new AbortController();
-    const privacy = { ...this.#sourcePrivacy };
+    const synthDiskToken = disk?.captureCurrent(privacy.allowDiskCache);
     const usage = this.#usageFor(target);
     const billing: { state: QuickReadBillingState } = { state: 'not_sent' };
     let gate: QuickReadDispatchGate | undefined;
@@ -1351,8 +1436,10 @@ export class QuickReadController {
           byteLength: samples.byteLength,
           privacy,
         };
-        if (epoch === this.#synthesisEpoch && this.#requestId === requestId)
+        if (epoch === this.#synthesisEpoch && this.#requestId === requestId) {
           this.#insertMemoryCache(key, entry);
+          if (privacy.allowDiskCache) void disk?.write(synthDiskToken, requestId, key, raw);
+        }
         return entry;
       } catch (error) {
         if (native && gate) {
@@ -1430,6 +1517,29 @@ export class QuickReadController {
       });
     }
     throw new Error('unsupported_engine');
+  }
+
+  async #prepareClause(
+    index: number,
+    target: FrozenQuickReadTarget,
+    playback: AbortSignal,
+    offset: number,
+    eligible = () => true,
+    prefetch?: AbortSignal,
+    canPlayImmediately = () => true,
+    allowDisk = true,
+  ): Promise<PreparedAudio> {
+    const entry = await this.#fetchClause(index, target, playback, eligible, prefetch, allowDisk);
+    const prepared = await this.#prepareBuffer(entry, this.#rate, offset);
+    if (!entry.diskHit) return prepared;
+    if (entry.diskHit.valid(prepared.buffer.duration * 1000 + 250) && canPlayImmediately()) {
+      return { ...prepared, diskHit: entry.diskHit };
+    }
+    // A prefetched disk hit is retained only until the preceding clause ends.
+    // At that point it gets a fresh epoch/expiry check before scheduling.
+    if (!canPlayImmediately()) throw new DeferredDiskHit();
+    const replacement = await this.#fetchClause(index, target, playback, eligible, prefetch, false);
+    return this.#prepareBuffer(replacement, this.#rate, offset);
   }
 
   async #prepareBuffer(
@@ -1510,6 +1620,7 @@ export class QuickReadController {
     this.#partialWarning = false;
     this.#sourceLabel = '';
     this.#sourcePrivacy = quickReadSourcePrivacy({});
+    this.#sourceMap = null;
     this.#resumeOffset = 0;
   }
 
@@ -1518,7 +1629,22 @@ export class QuickReadController {
     this.#detachPlayback();
   }
 
+  #updateHighlight(index?: number): void {
+    this.#audibleClause = index;
+    if (!this.#requestId || !this.#onHighlight) return;
+    const sourceSpans = index === undefined ? [] : (this.#clauses[index]?.sourceSpans ?? []);
+    this.#onHighlight({
+      requestId: this.#requestId,
+      playbackGeneration: this.#playbackGeneration,
+      highlightRevision: ++this.#highlightRevision,
+      sourceMap:
+        sourceSpans.length && this.#sourceMap?.allowFollowHighlight ? this.#sourceMap : null,
+      sourceSpans,
+    });
+  }
+
   #detachPlayback(): void {
+    this.#updateHighlight();
     this.#clearWarmupTimer();
     this.#wakePrefetch = undefined;
     this.#playbackPosition = undefined;

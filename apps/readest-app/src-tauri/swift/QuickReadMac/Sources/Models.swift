@@ -14,26 +14,82 @@ public enum QuickReadBlockKind: String, Codable, Equatable {
     case quote
 }
 
+public struct QuickReadSourceSpan: Codable, Equatable {
+    public let blockId: String
+    public let startUtf16: Int?
+    public let endUtf16: Int?
+    public var blockOffsetUtf16: Int? = nil
+}
+
+public struct QuickReadSourceMap: Codable, Equatable {
+    public let pid: pid_t
+    public let windowIdentity: UInt32
+    public let elementIdentity: String
+    public let contentRevision: String
+    public let originalRange: QuickReadSourceSpan
+    public let allowFollowHighlight: Bool
+}
+
+struct QuickReadHighlightUpdate: Decodable {
+    let requestId: String
+    let playbackGeneration: UInt64
+    let highlightRevision: UInt64
+    let sourceMap: QuickReadSourceMap?
+    let sourceSpans: [QuickReadSourceSpan]
+}
+
 public struct ExtractedBlock: Codable, Equatable {
     public let kind: QuickReadBlockKind
     public let text: String
     public let isCodeBlock: Bool
-    /// UTF-16 offset in the raw turn snapshot (for debugging / verification).
-    public let startUtf16: Int
-    public let endUtf16: Int
+    public let blockId: String
+    /// Half-open UTF-16 offsets in the captured AX element, when verified.
+    public let startUtf16: Int?
+    public let endUtf16: Int?
+    private let mappedSpans: [QuickReadSourceSpan]
+    public var sourceSpans: [QuickReadSourceSpan] {
+        if text.isEmpty { return [] }
+        return mappedSpans.isEmpty ? [QuickReadSourceSpan(blockId: blockId, startUtf16: startUtf16, endUtf16: endUtf16)] : mappedSpans
+    }
+    enum CodingKeys: String, CodingKey { case kind, text, isCodeBlock, blockId, startUtf16, endUtf16, sourceSpans }
 
-    public init(
-        kind: QuickReadBlockKind,
-        text: String,
-        isCodeBlock: Bool = false,
-        startUtf16: Int = 0,
-        endUtf16: Int = 0
-    ) {
+    public init(kind: QuickReadBlockKind, text: String, isCodeBlock: Bool = false,
+                blockId: String = UUID().uuidString, startUtf16: Int? = nil, endUtf16: Int? = nil,
+                sourceSpans: [QuickReadSourceSpan] = []) {
         self.kind = kind
         self.text = text
         self.isCodeBlock = isCodeBlock
+        self.blockId = blockId
         self.startUtf16 = startUtf16
         self.endUtf16 = endUtf16
+        self.mappedSpans = sourceSpans
+    }
+
+    public init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(kind: try data.decode(QuickReadBlockKind.self, forKey: .kind),
+                  text: try data.decode(String.self, forKey: .text),
+                  isCodeBlock: try data.decodeIfPresent(Bool.self, forKey: .isCodeBlock) ?? false,
+                  blockId: try data.decodeIfPresent(String.self, forKey: .blockId) ?? UUID().uuidString,
+                  startUtf16: try data.decodeIfPresent(Int.self, forKey: .startUtf16),
+                  endUtf16: try data.decodeIfPresent(Int.self, forKey: .endUtf16),
+                  sourceSpans: try data.decodeIfPresent([QuickReadSourceSpan].self, forKey: .sourceSpans) ?? [])
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.kind == rhs.kind && lhs.text == rhs.text && lhs.isCodeBlock == rhs.isCodeBlock && lhs.blockId == rhs.blockId &&
+            lhs.startUtf16 == rhs.startUtf16 && lhs.endUtf16 == rhs.endUtf16 && lhs.sourceSpans == rhs.sourceSpans
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var data = encoder.container(keyedBy: CodingKeys.self)
+        try data.encode(kind, forKey: .kind)
+        try data.encode(text, forKey: .text)
+        try data.encode(isCodeBlock, forKey: .isCodeBlock)
+        try data.encode(blockId, forKey: .blockId)
+        try data.encode(startUtf16, forKey: .startUtf16)
+        try data.encode(endUtf16, forKey: .endUtf16)
+        try data.encode(sourceSpans, forKey: .sourceSpans)
     }
 }
 
@@ -95,7 +151,15 @@ public struct QuickReadTriggerPayload: Codable {
     public let sourceAppName: String
     public let extractorName: String
     public let text: String
-    public let blocks: [ExtractedBlock]
+    public var blocks: [ExtractedBlock]
+    public var sourceMap: QuickReadSourceMap?
+    var followSource: QuickReadHighlightSource? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case requestId, mode, sourceKind, sourceOrigin, originChain, allowDiskCache, sourceBundleId, sourceAppName
+        case extractorName, text, blocks, sourceMap, charCount, clipboardAgeSec, selectionTruncatedToReplyEnd
+        case partialContentWarning, hasNextReply, nextReplyKey, confidence, errorCode, errorMessage, candidates
+    }
     public let charCount: Int
     public let clipboardAgeSec: Double?
     public let selectionTruncatedToReplyEnd: Bool
@@ -117,6 +181,7 @@ public struct QuickReadTriggerPayload: Codable {
         privacy: QuickReadSourcePrivacy = QuickReadSourcePrivacy(.unknown),
         text: String = "",
         blocks: [ExtractedBlock] = [],
+        sourceMap: QuickReadSourceMap? = nil,
         charCount: Int? = nil,
         clipboardAgeSec: Double? = nil,
         selectionTruncatedToReplyEnd: Bool = false,
@@ -140,6 +205,7 @@ public struct QuickReadTriggerPayload: Codable {
         self.extractorName = extractorName
         self.text = text
         self.blocks = blocks
+        self.sourceMap = sourceMap
         self.charCount = charCount ?? text.utf16.count
         self.clipboardAgeSec = clipboardAgeSec
         self.selectionTruncatedToReplyEnd = selectionTruncatedToReplyEnd
@@ -437,6 +503,8 @@ struct QuickReadSettings: Codable {
 
     var selectionBubbleMode: String = "all_apps"
     var selectionBubbleActions: [String] = QuickReadSettings.defaultSelectionBubbleActions
+    var diskCacheEnabled: Bool = true
+    var quickReadHighlightColor: QuickReadHighlightColor = .amber
     var skipCodeBlocks: Bool = true
     var earconEnabled: Bool = true
     var cloudConfirmThreshold: Int = 2000
@@ -456,6 +524,8 @@ struct QuickReadSettings: Codable {
         selectionBubbleActions = Self.normalizeSelectionBubbleActions(
             try? data.decodeIfPresent([String].self, forKey: .selectionBubbleActions)
         )
+        diskCacheEnabled = (try? data.decode(Bool.self, forKey: .diskCacheEnabled)) ?? true
+        quickReadHighlightColor = (try? data.decode(QuickReadHighlightColor.self, forKey: .quickReadHighlightColor)) ?? .amber
         skipCodeBlocks = try data.decodeIfPresent(Bool.self, forKey: .skipCodeBlocks) ?? skipCodeBlocks
         earconEnabled = try data.decodeIfPresent(Bool.self, forKey: .earconEnabled) ?? earconEnabled
         cloudConfirmThreshold = try data.decodeIfPresent(Int.self, forKey: .cloudConfirmThreshold) ?? cloudConfirmThreshold

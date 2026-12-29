@@ -1,0 +1,105 @@
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+@main
+struct QuickReadHighlightGeometryTest {
+    static func main() {
+        let source = "abcdEFGHijkl" as NSString
+        let range = NSRange(location: 1, length: 10)
+        let bounds: (NSRange) -> CGRect? = { range in
+            (range.location..<NSMaxRange(range)).map { offset in
+                CGRect(x: (offset % 4) * 8, y: (offset / 4) * 14, width: 8, height: 12)
+            }.reduce(nil) { result, rect in result?.union(rect) ?? rect }
+        }
+        let expected = [CGRect(x: 8, y: 0, width: 24, height: 12), CGRect(x: 0, y: 14, width: 32, height: 12),
+                        CGRect(x: 0, y: 28, width: 24, height: 12)]
+        let realLines = { (index: Int) -> NSRange? in NSRange(location: index / 4 * 4, length: 4) }
+        precondition(QuickReadHighlightGeometry.split(text: source, range: range, line: realLines, bounds: bounds) == expected)
+        precondition(QuickReadHighlightGeometry.split(text: source, range: range, line: { _ in nil }, bounds: bounds) == expected)
+        precondition(QuickReadHighlightGeometry.split(text: source, range: range, line: { _ in NSRange(location: 0, length: source.length) }, bounds: bounds) == expected)
+        precondition(QuickReadHighlightGeometry.hasVariance(text: source, range: range, bounds: bounds))
+        precondition(!QuickReadHighlightGeometry.hasVariance(text: source, range: range, bounds: { _ in CGRect(x: 0, y: 0, width: 50, height: 50) }))
+        let merged = QuickReadHighlightGeometry.merge([CGRect(x: 0, y: 0, width: 5, height: 12), CGRect(x: 6, y: 0, width: 5, height: 12),
+                                                       CGRect(x: 0, y: 14, width: 10, height: 12), CGRect(x: 19, y: 14, width: 10, height: 12)])
+        precondition(merged.count == 3 && merged[0] == CGRect(x: 0, y: 0, width: 11, height: 12))
+        precondition(QuickReadHighlightGeometry.maxRects == 14 && QuickReadHighlightGeometry.maxQueries == 64)
+        provenance()
+        visibility()
+        palette()
+        print("QuickReadHighlightGeometryTest passed")
+    }
+
+    private static func provenance() {
+        let element = AXUIElementCreateApplication(123)
+        let frame = CGRect(x: 50, y: 30, width: 200, height: 50)
+        var left = AXNodeSnapshot(id: "left", role: "AXStaticText", value: " 🙂", frame: frame)
+        var right = AXNodeSnapshot(id: "right", role: "AXStaticText", value: " e\u{0301}。  ", frame: frame)
+        left.element = element
+        right.element = element
+        let group = AXNodeSnapshot(id: "group", role: "AXGroup", frame: frame, children: [left, right])
+        var blocks: [ExtractedBlock] = []
+        var cursor = 0
+        AXExtractionRules.collectBlocks(from: group, into: &blocks, utf16Cursor: &cursor)
+        precondition(blocks.count == 1 && blocks[0].text == "🙂 e\u{0301}。" && blocks[0].startUtf16 == nil)
+        let spans = blocks[0].sourceSpans
+        precondition(spans == [
+            QuickReadSourceSpan(blockId: "left", startUtf16: 1, endUtf16: 3, blockOffsetUtf16: 0),
+            QuickReadSourceSpan(blockId: "right", startUtf16: 0, endUtf16: 4, blockOffsetUtf16: 2),
+        ])
+        let sliced = AXExtractionRules.sliceBlocks(blocks, fromBlock: 0, localUtf16Offset: 3)
+        precondition(sliced.first?.blockId == "group")
+        precondition(sliced.first?.sourceSpans == [QuickReadSourceSpan(blockId: "right", startUtf16: 1, endUtf16: 4, blockOffsetUtf16: 0)])
+    }
+
+    private static func visibility() {
+        let rect = CGRect(x: 80, y: 80, width: 45, height: 18)
+        let frame = CGRect(x: 0, y: 0, width: 300, height: 200)
+        let source = QuickReadHighlightWindow(id: 9, pid: 4, frame: frame, layer: 0)
+        let occluder = QuickReadHighlightWindow(id: 7, pid: 3, frame: CGRect(x: 250, y: 10, width: 95, height: 80), layer: 0)
+        let overlay = QuickReadHighlightWindow(id: 6, pid: 8, frame: rect, layer: 0)
+        let visible = { (windows: [QuickReadHighlightWindow], front: pid_t, overlays: Set<CGWindowID>) in
+            QuickReadHighlightWindow.visibleFrame(windows: windows, source: 9, pid: 4, frontmost: front, ownPid: 8, excluding: overlays, rects: [rect])
+        }
+        precondition(visible([source], 4, []) == frame)
+        precondition(visible([occluder, source], 4, []) == nil)
+        precondition(visible([overlay, source], 4, []) == nil)
+        precondition(visible([overlay, source], 4, [6]) == frame)
+        precondition(visible([source], 3, []) == nil)
+        precondition(visible([], 4, []) == nil)
+        let coordinator = QuickReadHighlightCoordinator()
+        coordinator.setRequest("qr-1", active: true)
+        let before = coordinator.highlightRevision
+        let now = ProcessInfo.processInfo.systemUptime
+        coordinator.invalidate(settle: true)
+        precondition(coordinator.highlightRevision == before + 1 && coordinator.settleUntil >= now + 0.119)
+        coordinator.setRequest("qr-2", active: true)
+        let revision = coordinator.highlightRevision
+        coordinator.receive(QuickReadHighlightUpdate(requestId: "qr-1", playbackGeneration: 8, highlightRevision: 8, sourceMap: nil, sourceSpans: []))
+        precondition(coordinator.highlightRevision == revision)
+        coordinator.receive(QuickReadHighlightUpdate(requestId: "qr-2", playbackGeneration: 8, highlightRevision: 8, sourceMap: nil, sourceSpans: []))
+        coordinator.receive(QuickReadHighlightUpdate(requestId: "qr-2", playbackGeneration: 7, highlightRevision: 9, sourceMap: nil, sourceSpans: []))
+        precondition(coordinator.highlightRevision == revision + 1)
+        coordinator.setRequest("qr-2", active: false)
+        coordinator.stop()
+        precondition(coordinator.highlightRevision == revision + 3)
+    }
+
+    private static func palette() {
+        let values: [[Double]] = [
+            [253,224,71,0.24,217,119,6,0.55,250,204,21,0.20,251,191,36,0.50],
+            [147,197,253,0.26,37,99,235,0.52,96,165,250,0.22,147,197,253,0.50],
+            [134,239,172,0.24,22,163,74,0.50,74,222,128,0.20,134,239,172,0.48],
+            [249,168,212,0.24,219,39,119,0.48,244,114,182,0.20,249,168,212,0.48],
+            [196,181,253,0.26,124,58,237,0.50,167,139,250,0.22,196,181,253,0.50],
+        ]
+        for (index, color) in QuickReadHighlightColor.allCases.enumerated() {
+            let light = color.palette(dark: false)
+            let dark = color.palette(dark: true)
+            let unwrapped = [light.fill, light.border, dark.fill, dark.border].flatMap { value in
+                [Double(value.red), Double(value.green), Double(value.blue), Double(value.alpha)]
+            }
+            precondition(unwrapped == values[index])
+        }
+    }
+}

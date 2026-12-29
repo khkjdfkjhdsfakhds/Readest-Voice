@@ -1,10 +1,11 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import {
   openQuickReadVoiceManagement,
   quickReadVoiceCatalog,
   refreshQuickReadLocalVoices,
   selectQuickReadVoice,
 } from '@/components/QuickReadBridge';
+import { quickReadAudioCache } from '@/services/tts/quickRead/QuickReadAudioCache';
 import {
   QuickReadVoiceError,
   type QuickReadVoiceSelection,
@@ -105,5 +106,43 @@ export default function QuickReadVoiceSettings() {
         </p>
       )}
     </>
+  );
+}
+
+export function QuickReadCacheUsage() {
+  const status = useSyncExternalStore(
+    quickReadAudioCache.subscribe,
+    quickReadAudioCache.getSnapshot,
+  );
+  const [clearing, setClearing] = useState(false);
+  useEffect(() => {
+    void quickReadAudioCache.sweep();
+  }, []);
+  const usage =
+    status.bytes == null || (status.issue === 'delete_failed' && status.bytes === 0)
+      ? '暂时无法读取占用'
+      : status.bytes > 0 && status.bytes < 10_000
+        ? status.bytes + ' 字节'
+        : (status.bytes / 1_000_000).toFixed(2) + ' MB';
+  const feedback = {
+    protection_failed: '无法验证本机加密或备份保护，当前仅在内存中播放。',
+    delete_failed: '清空未完成，请再试一次。',
+    storage_failed: '磁盘缓存暂不可用，朗读可继续。',
+    cache_unavailable: '暂时无法访问磁盘缓存，朗读可继续。',
+  };
+  return (
+    <SettingsRow label={'缓存占用 · ' + usage} description={status.issue && feedback[status.issue]}>
+      <button
+        type='button'
+        className='btn btn-sm'
+        disabled={clearing}
+        onClick={() => {
+          setClearing(true);
+          void quickReadAudioCache.clear().finally(() => setClearing(false));
+        }}
+      >
+        {clearing ? '正在清空…' : '立即清空'}
+      </button>
+    </SettingsRow>
   );
 }

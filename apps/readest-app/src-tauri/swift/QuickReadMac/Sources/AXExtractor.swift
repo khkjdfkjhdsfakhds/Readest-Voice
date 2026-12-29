@@ -19,6 +19,8 @@ public struct AXNodeSnapshot {
     public var isSecure: Bool
     public var isSelectedTextContainer: Bool
     public var children: [AXNodeSnapshot]
+    var element: AXUIElement?
+    var clipElements: [AXUIElement] = []
 
     public init(
         id: String = UUID().uuidString,
@@ -65,6 +67,7 @@ public struct AXExtractionOutput {
     public var partialWarning: Bool
     public var confidence: String // "high" | "medium" | "low" | "selection_only"
     public var candidates: [QuickReadCandidate]?
+    var followSource: QuickReadHighlightSource? = nil
 }
 
 // MARK: - Shared Pure Rules (tested directly via Swift unit tests)
@@ -281,7 +284,7 @@ public enum AXExtractionRules {
         if root.role == "AXHeading" {
             let txt = collectInlineText(root).trimmingCharacters(in: .whitespacesAndNewlines)
             if !txt.isEmpty {
-                appendBlock(kind: .heading, text: txt, isCodeBlock: false, into: &blocks, utf16Cursor: &utf16Cursor)
+                appendBlock(kind: .heading, text: txt, node: root, isCodeBlock: false, into: &blocks, utf16Cursor: &utf16Cursor)
             }
             return
         }
@@ -292,6 +295,7 @@ public enum AXExtractionRules {
                 appendBlock(
                     kind: isBlock ? .codeBlock : .inlineCode,
                     text: txt,
+                    node: root,
                     isCodeBlock: isBlock,
                     into: &blocks,
                     utf16Cursor: &utf16Cursor
@@ -302,7 +306,7 @@ public enum AXExtractionRules {
         if root.role == "AXGroup" && root.subrole == "AXCodeBlock" {
             let txt = collectInlineText(root).trimmingCharacters(in: .whitespacesAndNewlines)
             if !txt.isEmpty {
-                appendBlock(kind: .codeBlock, text: txt, isCodeBlock: true, into: &blocks, utf16Cursor: &utf16Cursor)
+                appendBlock(kind: .codeBlock, text: txt, node: root, isCodeBlock: true, into: &blocks, utf16Cursor: &utf16Cursor)
             }
             return
         }
@@ -310,7 +314,7 @@ public enum AXExtractionRules {
             for item in root.children {
                 let txt = collectListItemText(item).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !txt.isEmpty {
-                    appendBlock(kind: .listItem, text: txt, isCodeBlock: false, into: &blocks, utf16Cursor: &utf16Cursor)
+                    appendBlock(kind: .listItem, text: txt, node: item, isCodeBlock: false, into: &blocks, utf16Cursor: &utf16Cursor)
                 }
             }
             return
@@ -329,6 +333,7 @@ public enum AXExtractionRules {
                     appendBlock(
                         kind: isBlock ? .codeBlock : .paragraph,
                         text: txt,
+                    node: root,
                         isCodeBlock: isBlock,
                         into: &blocks,
                         utf16Cursor: &utf16Cursor
@@ -345,6 +350,7 @@ public enum AXExtractionRules {
                 appendBlock(
                     kind: isBlock ? .codeBlock : .paragraph,
                     text: txt,
+                    node: root,
                     isCodeBlock: isBlock,
                     into: &blocks,
                     utf16Cursor: &utf16Cursor
@@ -374,19 +380,59 @@ public enum AXExtractionRules {
         }.joined()
     }
 
+    static func exactTrimmedRange(raw: String, text: String) -> NSRange? {
+        let original = raw as NSString
+        let leading = original.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted)
+        guard leading.location != NSNotFound else { return nil }
+        let trailing = original.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted, options: .backwards)
+        let range = NSRange(location: leading.location, length: NSMaxRange(trailing) - leading.location)
+        guard original.substring(with: range).utf16.elementsEqual(text.utf16) else { return nil }
+        return range
+    }
+
+    private static func inlineSourceSpans(_ node: AXNodeSnapshot, text: String) -> [QuickReadSourceSpan] {
+        var fragments: [(node: AXNodeSnapshot, text: String)] = []
+        func visit(_ element: AXNodeSnapshot) {
+            guard !isHiddenNode(element), !isExcludedRole(element), !isActionToolbarFieldset(element), !isFooterOrComposer(element) else { return }
+            if element.children.isEmpty {
+                let value = collectInlineText(element)
+                if !value.isEmpty { fragments.append((element, value)) }
+            } else {
+                for child in element.children { visit(child) }
+            }
+        }
+        visit(node)
+        guard let trimmed = exactTrimmedRange(raw: fragments.map(\.text).joined(), text: text) else { return [] }
+        var cursor = 0
+        var spans: [QuickReadSourceSpan] = []
+        for fragment in fragments {
+            let origin = NSRange(location: cursor, length: fragment.text.utf16.count)
+            cursor = NSMaxRange(origin)
+            let intersection = NSIntersectionRange(trimmed, origin)
+            guard intersection.length > 0, fragment.node.element != nil,
+                  fragment.node.value.utf16.elementsEqual(fragment.text.utf16) else { continue }
+            let start = intersection.location - origin.location
+            spans.append(QuickReadSourceSpan(blockId: fragment.node.id, startUtf16: start, endUtf16: start + intersection.length,
+                                             blockOffsetUtf16: intersection.location - trimmed.location))
+        }
+        return spans
+    }
+
     private static func appendBlock(
-        kind: QuickReadBlockKind,
-        text: String,
-        isCodeBlock: Bool,
-        into blocks: inout [ExtractedBlock],
-        utf16Cursor: inout Int
+        kind: QuickReadBlockKind, text: String, node: AXNodeSnapshot, isCodeBlock: Bool,
+        into blocks: inout [ExtractedBlock], utf16Cursor: inout Int
     ) {
-        let len = (text as NSString).length
-        guard len > 0 else { return }
-        let start = utf16Cursor
-        let end = start + len
-        blocks.append(ExtractedBlock(kind: kind, text: text, isCodeBlock: isCodeBlock, startUtf16: start, endUtf16: end))
-        utf16Cursor = end + 1 // virtual newline separator
+        guard !text.isEmpty else { return }
+        // A wrapper can expose a single textual leaf. Prefer that leaf only
+        // when its structure identifies it unambiguously.
+        var source = node
+        while source.value.isEmpty, source.children.count == 1 { source = source.children[0] }
+        let range = source.element == nil ? nil : exactTrimmedRange(raw: source.value, text: text)
+        blocks.append(ExtractedBlock(kind: kind, text: text, isCodeBlock: isCodeBlock,
+                                     blockId: range == nil ? node.id : source.id,
+                                     startUtf16: range?.location, endUtf16: range.map(NSMaxRange),
+                                     sourceSpans: range == nil ? inlineSourceSpans(node, text: text) : []))
+        utf16Cursor += text.utf16.count + 1
     }
 
     /// Slices a turn's blocks strictly from the anchor position forward (BEFORE cleaning!).
@@ -404,22 +450,25 @@ public enum AXExtractionRules {
             return (blocks, nil)
         }
 
-        // Build full raw text using exact UTF-16 offsets from ExtractedBlock
+        // Joined-snapshot offsets are independent of source-element offsets.
         let joined = blocks.map(\.text).joined(separator: "\n")
         let nsJoined = joined as NSString
-        let nsNeedle = needle as NSString
 
+        var cursor = 0
+        let joinedRanges = blocks.map { block -> NSRange in
+            let range = NSRange(location: cursor, length: block.text.utf16.count)
+            cursor = NSMaxRange(range) + 1
+            return range
+        }
         var matches: [(range: NSRange, blockIdx: Int, localOffsetUtf16: Int)] = []
         var searchRange = NSRange(location: 0, length: nsJoined.length)
         while searchRange.location < nsJoined.length {
             let found = nsJoined.range(of: needle, options: [], range: searchRange)
             if found.location == NSNotFound { break }
-            let blockIdx = blocks.firstIndex(where: { found.location >= $0.startUtf16 && found.location < $0.endUtf16 })
-                ?? blocks.firstIndex(where: { found.location <= $0.endUtf16 })
-                ?? 0
-            let localOffset = max(0, found.location - blocks[blockIdx].startUtf16)
+            let blockIdx = joinedRanges.firstIndex { found.location <= NSMaxRange($0) } ?? 0
+            let localOffset = max(0, found.location - joinedRanges[blockIdx].location)
             matches.append((found, blockIdx, localOffset))
-            let nextLoc = found.location + max(1, nsNeedle.length == 0 ? 1 : 1)
+            let nextLoc = found.location + 1
             searchRange = NSRange(location: nextLoc, length: max(0, nsJoined.length - nextLoc))
         }
 
@@ -492,14 +541,29 @@ public enum AXExtractionRules {
         let first = blocks[idx]
         let nsFirst = first.text as NSString
         let safeOffset = min(max(0, localUtf16Offset), nsFirst.length)
-        let tail = nsFirst.substring(from: safeOffset).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !tail.isEmpty {
+        let suffix = safeSubstringUtf16(first.text, location: safeOffset, length: nsFirst.length - safeOffset)
+        let tail = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = exactTrimmedRange(raw: suffix, text: tail) {
+            let actualOffset = nsFirst.length - suffix.utf16.count + range.location
+            let start = first.startUtf16.map { $0 + actualOffset }
+            let slicedRange = NSRange(location: actualOffset, length: range.length)
+            let spans = first.sourceSpans.compactMap { source -> QuickReadSourceSpan? in
+                guard let blockOffset = source.blockOffsetUtf16, let sourceStart = source.startUtf16,
+                      let sourceEnd = source.endUtf16 else { return nil }
+                let overlap = NSIntersectionRange(slicedRange, NSRange(location: blockOffset, length: sourceEnd - sourceStart))
+                guard overlap.length > 0 else { return nil }
+                let offset = sourceStart + overlap.location - blockOffset
+                return QuickReadSourceSpan(blockId: source.blockId, startUtf16: offset, endUtf16: offset + overlap.length,
+                                           blockOffsetUtf16: overlap.location - slicedRange.location)
+            }
             result.append(ExtractedBlock(
                 kind: first.kind,
                 text: tail,
                 isCodeBlock: first.isCodeBlock,
-                startUtf16: first.startUtf16 + safeOffset,
-                endUtf16: first.endUtf16
+                blockId: first.blockId,
+                startUtf16: start,
+                endUtf16: start.map { $0 + range.length },
+                sourceSpans: spans
             ))
         }
         if idx + 1 < blocks.count {
@@ -512,16 +576,20 @@ public enum AXExtractionRules {
         // Build compact needle (collapse whitespace runs to single space)
         let compactNeedle = compactWhitespaceWithOffsets(needle).compact
         guard compactNeedle.count >= 4 else { return nil }
+        var match: (blockIdx: Int, offsetUtf16: Int)?
         for (idx, block) in blocks.enumerated() {
             let mapped = compactWhitespaceWithOffsets(block.text)
             let nsCompact = mapped.compact as NSString
             let found = nsCompact.range(of: compactNeedle)
             if found.location != NSNotFound && found.location < mapped.origUtf16Indices.count {
                 // Exact original UTF-16 offset — NEVER blindly fall back to 0!
-                return (idx, mapped.origUtf16Indices[found.location])
+                let nextStart = found.location + 1
+                let rest = NSRange(location: nextStart, length: nsCompact.length - nextStart)
+                guard match == nil, nsCompact.range(of: compactNeedle, options: [], range: rest).location == NSNotFound else { return nil }
+                match = (idx, mapped.origUtf16Indices[found.location])
             }
         }
-        return nil
+        return match
     }
 
     /// Collapses whitespace runs while recording the original UTF-16 index of each UTF-16 code unit.
@@ -731,6 +799,7 @@ public final class AXExtractor {
     private var lastBundleId: String = ""
     private var lastTurns: [AXCollectedTurn] = []
     private var lastSourcePrivacy = QuickReadSourcePrivacy(.unknown)
+    private var lastFollowSources: [String: QuickReadHighlightSource] = [:]
 
     public init() {}
 
@@ -1048,6 +1117,7 @@ public final class AXExtractor {
         lastSnapshotId = ""
         lastBundleId = ""
         lastTurns.removeAll()
+        lastFollowSources.removeAll()
         lastSourcePrivacy = QuickReadSourcePrivacy(.unknown)
         lastTranscriptLock.unlock()
     }
@@ -1121,6 +1191,7 @@ public final class AXExtractor {
         let bundleId = lastBundleId
         let turns = lastTurns
         let privacy = lastSourcePrivacy
+        let follow = lastFollowSources[turnKey]
         lastTranscriptLock.unlock()
 
         guard !snapId.isEmpty, snapId == expectedSnapshot,
@@ -1140,7 +1211,7 @@ public final class AXExtractor {
 
         let turn = turns[idx]
         let nextAssistant = turns[(idx + 1)...].first(where: { $0.role == "assistant" })
-        return QuickReadTriggerPayload(
+        var payload = QuickReadTriggerPayload(
             requestId: requestId,
             mode: .nextReply,
             sourceKind: .mainContent,
@@ -1156,6 +1227,9 @@ public final class AXExtractor {
             nextReplyKey: nextAssistant.map { "\(snapId)|\($0.key)" },
             confidence: "high"
         )
+        payload.followSource = follow
+        payload.sourceMap = follow?.map
+        return payload
     }
 
     /// Performs extraction off the main thread with strict timeout & source-stability checks.
@@ -1169,15 +1243,89 @@ public final class AXExtractor {
     ) {
         queue.async { [weak self] in
             guard let self = self else { return }
-            let result = self.performExtraction(
+            var result = self.performExtraction(
                 snapshot: snapshot,
                 mode: mode,
                 clipboardTracker: clipboardTracker,
                 explicitServiceText: explicitServiceText,
                 verifyFrontmost: verifyFrontmost
             )
+            result.sourceMap = result.followSource?.map
             completion(result)
         }
+    }
+
+    func prepareToolbarSelection(_ payload: QuickReadTriggerPayload, selection: SelectionActionSnapshot,
+                                 completion: @escaping (QuickReadTriggerPayload) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            var payload = payload
+            let result = self.selectionSource(text: selection.text, element: selection.anchor, window: selection.window,
+                                              pid: selection.pid, range: selection.selectedRange)
+            payload.blocks = [result.block]
+            payload.followSource = result.follow
+            payload.sourceMap = result.follow?.map
+            completion(payload)
+        }
+    }
+
+    private func selectionSource(text: String, element: AXUIElement?, window: AXUIElement?, pid: pid_t,
+                                 range: CFRange?) -> (block: ExtractedBlock, follow: QuickReadHighlightSource?) {
+        let block = ExtractedBlock(kind: .paragraph, text: text)
+        guard let element, AXIsProcessTrusted() else { return (block, nil) }
+        AXUIElementSetMessagingTimeout(element, 0.04)
+        let unverified = { QuickReadHighlightSource.capture(window: window, document: element, pid: pid,
+                                                            targets: [:], originalRange: block.sourceSpans[0]) }
+        guard let range, range.location >= 0, range.length > 0,
+              let full = axString(element, kAXValueAttribute), range.location <= full.utf16.count,
+              range.length <= full.utf16.count - range.location else { return (block, unverified()) }
+        let selected = (full as NSString).substring(with: NSRange(location: range.location, length: range.length))
+        // Snapshot selection can include leading/trailing whitespace. Confirm
+        // the exact UTF-16 range on the captured AX element before using it.
+        let trimmed = selected.utf16.elementsEqual(text.utf16)
+            ? NSRange(location: 0, length: selected.utf16.count)
+            : AXExtractionRules.exactTrimmedRange(raw: selected, text: text)
+        guard let trimmed else { return (block, unverified()) }
+        let original = NSRange(location: range.location + trimmed.location, length: trimmed.length)
+        let mapped = ExtractedBlock(kind: .paragraph, text: text, blockId: block.blockId,
+                                    startUtf16: original.location, endUtf16: NSMaxRange(original))
+        let target = QuickReadHighlightTarget(element: element, value: full, range: original)
+        return (mapped, QuickReadHighlightSource.capture(window: window, document: element, pid: pid,
+                                                         targets: [block.blockId: target], originalRange: mapped.sourceSpans[0]))
+    }
+
+    private func sourceRanges(_ blocks: [ExtractedBlock]) -> [String: NSRange] {
+        var ranges: [String: NSRange] = [:]
+        for block in blocks {
+            for span in block.sourceSpans {
+                guard let start = span.startUtf16, let end = span.endUtf16 else { continue }
+                let range = NSRange(location: start, length: end - start)
+                ranges[span.blockId] = ranges[span.blockId].map { NSUnionRange($0, range) } ?? range
+            }
+        }
+        return ranges
+    }
+
+    private func structuredTargets(_ root: AXNodeSnapshot, blocks: [ExtractedBlock]) -> [String: QuickReadHighlightTarget] {
+        let ranges = sourceRanges(blocks)
+        var result: [String: QuickReadHighlightTarget] = [:]
+        func visit(_ node: AXNodeSnapshot) {
+            if let range = ranges[node.id], let element = node.element {
+                result[node.id] = QuickReadHighlightTarget(element: element, value: node.value, range: range, clipElements: node.clipElements)
+            }
+            for child in node.children { visit(child) }
+        }
+        visit(root)
+        return result
+    }
+
+    private func structuredSource(_ document: AXNodeSnapshot, win: AXUIElement, blocks: [ExtractedBlock],
+                                  targets: [String: QuickReadHighlightTarget]) -> QuickReadHighlightSource? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(win, &pid) == .success else { return nil }
+        let range = blocks.count == 1 && blocks[0].sourceSpans.count == 1 ? blocks[0].sourceSpans.first : nil
+        return QuickReadHighlightSource.capture(window: win, document: document.element, pid: pid, targets: targets,
+            originalRange: range ?? QuickReadSourceSpan(blockId: document.id, startUtf16: nil, endUtf16: nil))
     }
 
     private func performExtraction(
@@ -1277,8 +1425,11 @@ public final class AXExtractor {
         // Mode: Read Selection — NEVER silently fall back to clipboard!
         if mode == .selection {
             if !selectionText.isEmpty {
-                let block = ExtractedBlock(kind: .paragraph, text: selectionText, isCodeBlock: false, startUtf16: 0, endUtf16: (selectionText as NSString).length)
-                return QuickReadTriggerPayload(
+                let source = privacy.sourceOrigin == .axSelection
+                    ? selectionSource(text: selectionText, element: anchorElement, window: windowEl, pid: snapshot.pid,
+                                      range: snapshot.capturedSelectionRange ?? anchorElement.flatMap(selectedRange))
+                    : (block: ExtractedBlock(kind: .paragraph, text: selectionText), follow: nil)
+                var payload = QuickReadTriggerPayload(
                     requestId: snapshot.requestId,
                     mode: .selection,
                     sourceKind: .selection,
@@ -1287,9 +1438,11 @@ public final class AXExtractor {
                     extractorName: "selection_exact",
                     privacy: privacy,
                     text: selectionText,
-                    blocks: [block],
+                    blocks: [source.block],
                     confidence: "high"
                 )
+                payload.followSource = source.follow
+                return payload
             }
             return QuickReadTriggerPayload(
                 requestId: snapshot.requestId,
@@ -1393,8 +1546,11 @@ public final class AXExtractor {
 
         if res.output.blocks.isEmpty {
             if !selectionText.isEmpty {
-                let block = ExtractedBlock(kind: .paragraph, text: selectionText)
-                return QuickReadTriggerPayload(
+                let source = privacy.sourceOrigin == .axSelection
+                    ? selectionSource(text: selectionText, element: anchorElement, window: win, pid: snapshot.pid,
+                                      range: snapshot.capturedSelectionRange ?? anchorElement.flatMap(selectedRange))
+                    : (block: ExtractedBlock(kind: .paragraph, text: selectionText), follow: nil)
+                var payload = QuickReadTriggerPayload(
                     requestId: snapshot.requestId,
                     mode: .fromHere,
                     sourceKind: .selection,
@@ -1403,10 +1559,12 @@ public final class AXExtractor {
                     extractorName: res.extractorName + "_fallback_selection",
                     privacy: privacy,
                     text: selectionText,
-                    blocks: [block],
+                    blocks: [source.block],
                     confidence: "selection_only",
                     errorMessage: "未能确认后续正文边界，已只朗读你选中的这段文字。"
                 )
+                payload.followSource = source.follow
+                return payload
             }
             return QuickReadTriggerPayload(
                 requestId: snapshot.requestId,
@@ -1421,7 +1579,7 @@ public final class AXExtractor {
             )
         }
 
-        return QuickReadTriggerPayload(
+        var payload = QuickReadTriggerPayload(
             requestId: snapshot.requestId,
             mode: .fromHere,
             sourceKind: .mainContent,
@@ -1437,6 +1595,16 @@ public final class AXExtractor {
             nextReplyKey: res.output.nextReplyKey,
             confidence: res.output.confidence
         )
+        if explicitServiceText == nil, let follow = res.output.followSource {
+            if selectionText.isEmpty || res.output.blocks.first?.sourceSpans.first.flatMap({ follow.targets[$0.blockId] }).map({ target in
+                anchorElement.map { CFEqual($0, target.element) } ?? false
+            }) == true {
+                payload.followSource = follow
+            } else {
+                payload.followSource = follow.withoutHighlighting()
+            }
+        }
+        return payload
     }
 
     private func fallbackOrError(snapshot: SourceSnapshot, selectionText: String, privacy: QuickReadSourcePrivacy, errorCode: String, message: String) -> QuickReadTriggerPayload {
@@ -1630,6 +1798,30 @@ public final class AXExtractor {
             return AXExtractionOutput(blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil, partialWarning: didTruncate || budget <= 0, confidence: "low", candidates: nil)
         }
 
+        let allTargets = structuredTargets(transcriptContainer, blocks: turns.flatMap(\.blocks))
+        let sourceFor = { (blocks: [ExtractedBlock]) -> QuickReadHighlightSource? in
+            var targets: [String: QuickReadHighlightTarget] = [:]
+            for (id, range) in self.sourceRanges(blocks) {
+                if let target = allTargets[id] {
+                    targets[id] = QuickReadHighlightTarget(element: target.element, value: target.value,
+                        range: range, clipElements: target.clipElements)
+                }
+            }
+            return self.structuredSource(transcriptContainer, win: win, blocks: blocks, targets: targets)
+        }
+        let selectedSource = sourceFor(slicedBlocks)
+        let followingSources = turns.dropFirst(tIdx + 1).filter { $0.role == "assistant" }.reduce(into: [String: QuickReadHighlightSource]()) { result, turn in
+            if let captured = selectedSource {
+                var targets: [String: QuickReadHighlightTarget] = [:]
+                for id in sourceRanges(turn.blocks).keys { targets[id] = allTargets[id] }
+                let range = turn.blocks.count == 1 && turn.blocks[0].sourceSpans.count == 1 ? turn.blocks[0].sourceSpans.first : nil
+                let map = QuickReadSourceMap(pid: captured.map.pid, windowIdentity: captured.map.windowIdentity,
+                    elementIdentity: captured.map.elementIdentity, contentRevision: captured.map.contentRevision,
+                    originalRange: range ?? QuickReadSourceSpan(blockId: transcriptContainer.id, startUtf16: nil, endUtf16: nil),
+                    allowFollowHighlight: !targets.isEmpty)
+                result[turn.key] = QuickReadHighlightSource(map: map, window: win, document: captured.document, targets: targets)
+            }
+        }
         // Bind saved turns to a unique snapshot UUID so stale next-reply buttons can never cross chats!
         let snapshotId = UUID().uuidString
         lastTranscriptLock.lock()
@@ -1637,6 +1829,7 @@ public final class AXExtractor {
         lastBundleId = bundleId
         lastTurns = turns
         lastSourcePrivacy = privacy
+        lastFollowSources = followingSources
         lastTranscriptLock.unlock()
 
         let nextAssistant = turns[(tIdx + 1)...].first(where: { $0.role == "assistant" })
@@ -1648,7 +1841,8 @@ public final class AXExtractor {
             nextReplyKey: nextAssistant.map { "\(snapshotId)|\($0.key)" },
             partialWarning: didTruncate || budget <= 0,
             confidence: "high",
-            candidates: nil
+            candidates: nil,
+            followSource: selectedSource
         )
     }
 
@@ -1661,14 +1855,16 @@ public final class AXExtractor {
         deadline: Date
     ) -> AXExtractionOutput {
         // Fast path for native text views (Notes / TextEdit): AXSelectedTextRange directly!
-        if let el = anchor, let role = axString(el, kAXRoleAttribute), role == "AXTextArea" || role == "AXStaticText" {
+        if let el = anchor, let role = axString(el, kAXRoleAttribute), ["AXTextArea", "AXTextField", "AXStaticText"].contains(role) {
             if let full = axString(el, kAXValueAttribute), !full.isEmpty {
                 var location = 0
+                var verified = false
                 if let rangeVal = axRawAttr(el, kAXSelectedTextRangeAttribute),
                    CFGetTypeID(rangeVal as CFTypeRef) == AXValueGetTypeID() {
                     var cfRange = CFRange(location: 0, length: 0)
                     if AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 {
                         location = min(cfRange.location, (full as NSString).length)
+                        verified = cfRange.location == location
                     }
                 } else if !selectionText.isEmpty {
                     let r = (full as NSString).range(of: selectionText)
@@ -1676,8 +1872,17 @@ public final class AXExtractor {
                 }
                 let sliced = AXExtractionRules.safeSubstringUtf16(full, location: location, length: (full as NSString).length - location)
                 if !sliced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let blocks = [ExtractedBlock(kind: .paragraph, text: sliced)]
-                    return AXExtractionOutput(blocks: blocks, slicedText: sliced, hasNextReply: false, nextReplyKey: nil, partialWarning: false, confidence: "medium", candidates: nil)
+                    let length = sliced.utf16.count
+                    let range = NSRange(location: full.utf16.count - length, length: length)
+                    let block = ExtractedBlock(kind: .paragraph, text: sliced,
+                        startUtf16: verified ? range.location : nil, endUtf16: verified ? NSMaxRange(range) : nil)
+                    var pid: pid_t = 0
+                    AXUIElementGetPid(win, &pid)
+                    let targets = verified ? [block.blockId: QuickReadHighlightTarget(element: el, value: full, range: range)] : [:]
+                    let source = QuickReadHighlightSource.capture(window: win, document: el, pid: pid,
+                        targets: targets, originalRange: block.sourceSpans[0])
+                    return AXExtractionOutput(blocks: [block], slicedText: sliced, hasNextReply: false, nextReplyKey: nil,
+                                              partialWarning: false, confidence: "medium", candidates: nil, followSource: source)
                 }
             }
         }
@@ -1705,7 +1910,8 @@ public final class AXExtractor {
             nextReplyKey: nil,
             partialWarning: budget <= 0,
             confidence: res.0.isEmpty ? "low" : "medium",
-            candidates: res.1
+            candidates: res.1,
+            followSource: structuredSource(target, win: win, blocks: res.0, targets: structuredTargets(target, blocks: res.0))
         )
     }
 
@@ -1776,7 +1982,7 @@ public final class AXExtractor {
 
     // MARK: - Live AXUIElement Helpers
 
-    private func snapshotTree(_ el: AXUIElement, depth: Int, maxDepth: Int, budget: inout Int, deadline: Date, didTruncate: inout Bool) -> AXNodeSnapshot {
+    private func snapshotTree(_ el: AXUIElement, depth: Int, maxDepth: Int, budget: inout Int, deadline: Date, didTruncate: inout Bool, clips: [AXUIElement] = []) -> AXNodeSnapshot {
         if budget <= 0 || depth > maxDepth || Date() >= deadline {
             didTruncate = true
             return AXNodeSnapshot(role: "AXGroup")
@@ -1820,6 +2026,7 @@ public final class AXExtractor {
         let isEditable = role == "AXTextField" || role == "AXComboBox" || role == "AXSearchField"
             || (role == "AXTextArea" && isElementEditable(el))
 
+        let childClips = role == kAXScrollAreaRole || role == "AXWebArea" ? clips + [el] : clips
         var children: [AXNodeSnapshot] = []
         let skipRecurse = isSecure
             || role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton"
@@ -1833,11 +2040,11 @@ public final class AXExtractor {
                     didTruncate = true
                     break
                 }
-                children.append(snapshotTree(childEl, depth: depth + 1, maxDepth: maxDepth, budget: &budget, deadline: deadline, didTruncate: &didTruncate))
+                children.append(snapshotTree(childEl, depth: depth + 1, maxDepth: maxDepth, budget: &budget, deadline: deadline, didTruncate: &didTruncate, clips: childClips))
             }
         }
 
-        return AXNodeSnapshot(
+        var snapshot = AXNodeSnapshot(
             role: role,
             subrole: subrole,
             title: title,
@@ -1849,6 +2056,9 @@ public final class AXExtractor {
             isSecure: isSecure,
             children: children
         )
+        snapshot.element = el
+        snapshot.clipElements = clips
+        return snapshot
     }
 
     private func findShallowWebArea(_ root: AXUIElement, maxDepth: Int, budget: Int,

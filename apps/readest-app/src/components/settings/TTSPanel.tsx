@@ -12,6 +12,11 @@ import { saveViewSettings } from '@/helpers/settings';
 import { getLocale, getOSPlatform } from '@/utils/misc';
 import { isVoiceAppLocal } from '@/utils/voiceApp';
 import { isTauriAppPlatform } from '@/services/environment';
+import {
+  QUICK_READ_HIGHLIGHT_COLORS,
+  isQuickReadHighlightColor,
+} from '@/services/tts/quickRead/highlightColors';
+import { quickReadAudioCache } from '@/services/tts/quickRead/QuickReadAudioCache';
 import { useQuickReadSettings } from '@/services/tts/quickRead/useQuickReadSettings';
 import { updateQuickReadSettings as updateQuickRead } from '@/services/tts/quickRead/settings';
 import {
@@ -41,7 +46,7 @@ import {
   SettingsSwitchRow,
 } from './primitives';
 import CustomTTSServices from './CustomTTSServices';
-import QuickReadVoiceSettings from './QuickReadVoiceSettings';
+import QuickReadVoiceSettings, { QuickReadCacheUsage } from './QuickReadVoiceSettings';
 import TTSVoicesPage from './TTSVoicesPage';
 import TTSHighlightStyleEditor, { TTSHighlightStyle } from './theme/TTSHighlightStyleEditor';
 
@@ -426,6 +431,31 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
       {showMacQuickRead && (
         <BoxedList title='随手朗读（macOS）' data-setting-id='settings.tts.quickRead'>
           <QuickReadVoiceSettings />
+          <SettingsSwitchRow
+            label='随手朗读音频缓存'
+            description='可缓存的音频会加密保存在本机，最多保留 24 小时、占用 100 MB。剪贴板等受限来源只在内存中播放。关闭会尝试清空缓存。'
+            checked={quickReadSettings.diskCacheEnabled}
+            onChange={() => {
+              const enabled = !quickReadSettings.diskCacheEnabled;
+              updateQuickRead({ diskCacheEnabled: enabled });
+              void quickReadAudioCache.configure(enabled);
+            }}
+          />
+          <QuickReadCacheUsage />
+          <SettingsRow label='外部跟读高亮颜色'>
+            <SettingsSelect
+              value={quickReadSettings.quickReadHighlightColor}
+              onChange={({ target }) => {
+                if (isQuickReadHighlightColor(target.value))
+                  updateQuickRead({ quickReadHighlightColor: target.value });
+              }}
+              ariaLabel='外部跟读高亮颜色'
+              options={Object.entries(QUICK_READ_HIGHLIGHT_COLORS).map(([value, { label }]) => ({
+                value,
+                label,
+              }))}
+            />
+          </SettingsRow>
           <SettingsRow label='划词工具条'>
             <SettingsSelect
               value={quickReadSettings.selectionBubbleMode}

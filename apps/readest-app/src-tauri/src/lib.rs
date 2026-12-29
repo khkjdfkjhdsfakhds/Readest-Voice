@@ -780,6 +780,14 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             macos::quick_read::quick_read_sync_voices,
             #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_cache_control,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_cache_read,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_cache_write,
+            #[cfg(target_os = "macos")]
+            macos::quick_read::quick_read_sync_highlight,
+            #[cfg(target_os = "macos")]
             macos::quick_read::quick_read_trigger,
             #[cfg(target_os = "macos")]
             macos::quick_read::quick_read_extract_next_reply,

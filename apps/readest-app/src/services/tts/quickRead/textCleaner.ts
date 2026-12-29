@@ -1,4 +1,4 @@
-import type { QuickReadBlock, QuickReadClause } from './types';
+import type { QuickReadBlock, QuickReadClause, QuickReadSourceSpan } from './types';
 
 export const DEFAULT_MAX_CLAUSE_LENGTH = 45;
 
@@ -13,7 +13,7 @@ const MARKDOWN_QUOTE_RE = /^\s*>\s?/gm;
 const INLINE_CODE_RE = /`([^`\n]{1,60})`/g;
 const BOLD_ITALIC_RE = /(\*\*|__|\*|~~)([\s\S]*?)\1/g;
 
-const SENTENCE_SPLIT_RE = /(?<=[。！？!?；;\n])\s*/u;
+const SENTENCE_SPLIT_RE = /(?<=[。！？!?；;\n])\s*/gu;
 const CLAUSE_PUNCT_RE = /[，,、：:；;——]|……/gu;
 
 export const escapeXmlText = (text: string): string =>
@@ -24,143 +24,212 @@ export const escapeXmlText = (text: string): string =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
 
-const shortenFilePath = (rawPath: string): string => {
-  const cleaned = rawPath.replace(/[.,;:!?。，；：！？)]+$/u, '');
-  const trailing = rawPath.slice(cleaned.length);
-  const parts = cleaned.split(/[\\/]/).filter(Boolean);
-  const last = parts[parts.length - 1];
-  if (last && last.length <= 28 && /\.[a-z0-9]{1,8}$/i.test(last)) {
-    return `${last}${trailing}`;
-  }
-  return `一个文件路径${trailing}`;
+type Origin = {
+  blockId: string;
+  sourceBlockId: string;
+  offset: number;
+  sourceStart: number | null;
+  sourceEnd: number | null;
+  collapsed?: Origin[];
 };
+type MappedText = { text: string; origins: Array<Origin | undefined> };
 
-/**
- * Cleans one prose segment (Markdown artifacts, long URLs, long file paths)
- * while preserving short inline code and natural punctuation.
- */
-export const cleanProseSegment = (raw: string): string => {
-  let text = raw.replace(/\r\n?/g, '\n');
+const synthetic = (text: string): MappedText => ({
+  text,
+  origins: Array.from({ length: text.length }),
+});
+const slice = (value: MappedText, start: number, end?: number): MappedText => ({
+  text: value.text.slice(start, end),
+  origins: value.origins.slice(start, end),
+});
+const join = (pieces: MappedText[]): MappedText => ({
+  text: pieces.map(({ text }) => text).join(''),
+  origins: pieces.flatMap(({ origins }) => origins),
+});
+const trim = (value: MappedText) =>
+  slice(value, value.text.length - value.text.trimStart().length, value.text.trimEnd().length);
 
-  // Markdown links -> display text only (drop verbose URL)
-  text = text.replace(MARKDOWN_LINK_RE, '$1');
+function replace(
+  value: MappedText,
+  pattern: RegExp,
+  replacement: (match: RegExpMatchArray, part: MappedText) => MappedText,
+): MappedText {
+  const pieces: MappedText[] = [];
+  let cursor = 0;
+  for (const match of value.text.matchAll(pattern)) {
+    const start = match.index!;
+    const end = start + match[0].length;
+    pieces.push(slice(value, cursor, start), replacement(match, slice(value, start, end)));
+    cursor = end;
+  }
+  if (!pieces.length) return value;
+  pieces.push(slice(value, cursor));
+  return join(pieces);
+}
 
-  // Bare URLs -> short spoken placeholder
-  text = text.replace(BARE_URL_RE, '一个链接');
+function collapse(value: MappedText, text: string): MappedText {
+  const pieces = value.origins.flatMap((origin) => (origin ? (origin.collapsed ?? [origin]) : []));
+  const result = synthetic(text);
+  const first = pieces[0];
+  if (first) result.origins[0] = { ...first, collapsed: pieces };
+  return result;
+}
 
-  // Long absolute paths -> basename or placeholder
-  text = text.replace(LONG_PATH_RE, (m) => shortenFilePath(m));
+const normalizeLines = (value: MappedText) =>
+  replace(value, /\r\n?/g, (_, part) => collapse(part, '\n'));
 
-  // Strip Markdown block prefixes
-  text = text.replace(MARKDOWN_HEADING_RE, '');
-  text = text.replace(MARKDOWN_LIST_RE, '');
-  text = text.replace(MARKDOWN_QUOTE_RE, '');
-
-  // Keep inline code text without backticks
-  text = text.replace(INLINE_CODE_RE, '$1');
-
-  // Unwrap bold/italic/strikethrough (twice for nested emphasis like ***foo***)
+function clean(value: MappedText): MappedText {
+  value = normalizeLines(value);
+  value = replace(value, MARKDOWN_LINK_RE, (m, part) => slice(part, 1, 1 + m[1]!.length));
+  value = replace(value, BARE_URL_RE, () => synthetic('一个链接'));
+  value = replace(value, LONG_PATH_RE, ([path], part) => {
+    const cleaned = path.replace(/[.,;:!?。，；：！？)]+$/u, '');
+    const trailing = slice(part, cleaned.length);
+    const last = cleaned.split(/[\\/]/).filter(Boolean).at(-1);
+    return last && last.length <= 28 && /\.[a-z0-9]{1,8}$/i.test(last)
+      ? join([slice(part, cleaned.length - last.length, cleaned.length), trailing])
+      : join([synthetic('一个文件路径'), trailing]);
+  });
+  const drop = () => synthetic('');
+  value = replace(value, MARKDOWN_HEADING_RE, drop);
+  value = replace(value, MARKDOWN_LIST_RE, drop);
+  value = replace(value, MARKDOWN_QUOTE_RE, drop);
+  value = replace(value, INLINE_CODE_RE, (m, part) => slice(part, 1, 1 + m[1]!.length));
   for (let i = 0; i < 2; i++) {
-    text = text.replace(BOLD_ITALIC_RE, '$2');
+    value = replace(value, BOLD_ITALIC_RE, (m, part) => slice(part, m[1]!.length, -m[1]!.length));
   }
+  value = replace(value, /^\s*[-*_]{3,}\s*$/gm, drop);
+  value = replace(value, /[ \t]+/g, (_, part) => collapse(part, ' '));
+  value = replace(value, /\n{3,}/g, (_, part) => collapse(part, '\n\n'));
+  return trim(value);
+}
 
-  // Drop decorative horizontal rules
-  text = text.replace(/^\s*[-*_]{3,}\s*$/gm, '');
+export const cleanProseSegment = (raw: string): string => clean(synthetic(raw)).text;
 
-  // Normalize excessive whitespace
-  text = text
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-  return text;
-};
+function split(value: MappedText, pattern: RegExp, afterMatch = false): MappedText[] {
+  const parts: MappedText[] = [];
+  let cursor = 0;
+  for (const match of value.text.matchAll(pattern)) {
+    const end = match.index! + match[0].length;
+    parts.push(trim(slice(value, cursor, afterMatch ? end : match.index)));
+    cursor = end;
+  }
+  parts.push(trim(slice(value, cursor)));
+  return parts.filter(({ text }) => text.length > 0);
+}
 
-/**
- * Grapheme-safe split of long CJK/mixed sentences into <= `maxClauseLength`
- * clauses along natural punctuation so local & cloud TTS stay responsive and
- * stop immediately with minimal wasted synthesis.
- */
-export const splitIntoClauses = (
-  text: string,
-  maxClauseLength = DEFAULT_MAX_CLAUSE_LENGTH,
-): string[] => {
-  const normalized = text.trim();
-  if (!normalized) return [];
+const segmenter =
+  typeof Intl !== 'undefined' && 'Segmenter' in Intl
+    ? new Intl.Segmenter('zh-CN', { granularity: 'grapheme' })
+    : null;
+const graphemes = (text: string) =>
+  segmenter ? Array.from(segmenter.segment(text), ({ segment }) => segment) : Array.from(text);
 
-  const segmenter =
-    typeof Intl !== 'undefined' && 'Segmenter' in Intl
-      ? new Intl.Segmenter('zh-CN', { granularity: 'grapheme' })
-      : null;
-
-  const graphemesOf = (s: string): string[] =>
-    segmenter ? Array.from(segmenter.segment(s), (seg) => seg.segment) : Array.from(s);
-
-  const rawSentences = normalized
-    .split(SENTENCE_SPLIT_RE)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  const clauses: string[] = [];
-
-  for (const sentence of rawSentences) {
-    const gs = graphemesOf(sentence);
-    if (gs.length <= maxClauseLength) {
+function mappedClauses(value: MappedText, maxLength: number): MappedText[] {
+  const clauses: MappedText[] = [];
+  for (const sentence of split(trim(value), SENTENCE_SPLIT_RE)) {
+    if (graphemes(sentence.text).length <= maxLength) {
       clauses.push(sentence);
       continue;
     }
-
-    // Try splitting cleanly along CJK/minor punctuation first
-    const pieces: string[] = [];
-    let lastEnd = 0;
-    CLAUSE_PUNCT_RE.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = CLAUSE_PUNCT_RE.exec(sentence)) !== null) {
-      const end = match.index + match[0].length;
-      const chunk = sentence.slice(lastEnd, end).trim();
-      if (chunk) pieces.push(chunk);
-      lastEnd = end;
-    }
-    const tail = sentence.slice(lastEnd).trim();
-    if (tail) pieces.push(tail);
-
-    let buffer = '';
-    for (const piece of pieces) {
-      const pieceLen = graphemesOf(piece).length;
-      if (pieceLen > maxClauseLength) {
-        if (buffer) {
-          clauses.push(buffer);
-          buffer = '';
-        }
-        // Hard grapheme-safe split (never breaks surrogate pairs / emoji)
-        const pGs = graphemesOf(piece);
-        for (let i = 0; i < pGs.length; i += maxClauseLength) {
-          const slice = pGs
-            .slice(i, i + maxClauseLength)
-            .join('')
-            .trim();
-          if (slice) clauses.push(slice);
-        }
+    let buffer: MappedText[] = [];
+    let length = 0;
+    const flush = () => {
+      if (buffer.length) clauses.push(join(buffer));
+      buffer = [];
+      length = 0;
+    };
+    for (const piece of split(sentence, CLAUSE_PUNCT_RE, true)) {
+      const segments = graphemes(piece.text);
+      if (length + segments.length > maxLength) flush();
+      if (segments.length <= maxLength) {
+        buffer.push(piece);
+        length += segments.length;
         continue;
       }
-      if (!buffer) {
-        buffer = piece;
-      } else if (graphemesOf(buffer).length + pieceLen <= maxClauseLength) {
-        buffer += piece;
-      } else {
-        clauses.push(buffer);
-        buffer = piece;
+      let cursor = 0;
+      for (let i = 0; i < segments.length; i += maxLength) {
+        const end = cursor + segments.slice(i, i + maxLength).join('').length;
+        const subclause = trim(slice(piece, cursor, end));
+        if (subclause.text) clauses.push(subclause);
+        cursor = end;
       }
     }
-    if (buffer) clauses.push(buffer);
+    flush();
   }
-
   return clauses;
-};
+}
 
-/**
- * Turns structured AX blocks OR plain clipboard/service text into clean spoken
- * clauses ready for streaming TTS playback.
- */
+export const splitIntoClauses = (
+  text: string,
+  maxClauseLength = DEFAULT_MAX_CLAUSE_LENGTH,
+): string[] => mappedClauses(synthetic(text), Math.max(1, maxClauseLength)).map(({ text }) => text);
+
+function sourceSpans(origins: MappedText['origins']): QuickReadSourceSpan[] {
+  const spans: QuickReadSourceSpan[] = [];
+  let previousOffset = -2;
+  for (const origin of origins.flatMap((item) => (item ? (item.collapsed ?? [item]) : []))) {
+    const last = spans.at(-1);
+    const adjacent =
+      last &&
+      last.blockId === origin.sourceBlockId &&
+      (last.endUtf16 === null
+        ? origin.sourceStart === null && origin.offset === previousOffset + 1
+        : origin.sourceStart !== null && origin.sourceStart <= last.endUtf16);
+    if (adjacent && origin.sourceEnd !== null && last.endUtf16 !== null) {
+      last.endUtf16 = Math.max(last.endUtf16, origin.sourceEnd);
+    } else if (!adjacent) {
+      spans.push({
+        blockId: origin.sourceBlockId,
+        startUtf16: origin.sourceStart,
+        endUtf16: origin.sourceEnd,
+      });
+    }
+    previousOffset = origin.offset;
+  }
+  return spans;
+}
+
+function mapBlock(block: QuickReadBlock, blockId: string): MappedText {
+  const start = block.startUtf16 ?? null;
+  const mapped =
+    start !== null && start >= 0 && block.endUtf16 === start + block.text.length ? start : null;
+  const origins: Origin[] = Array.from({ length: block.text.length }, (_, offset) => ({
+    blockId,
+    sourceBlockId: blockId,
+    offset,
+    sourceStart: mapped === null ? null : mapped + offset,
+    sourceEnd: mapped === null ? null : mapped + offset + 1,
+  }));
+  for (const span of block.sourceSpans ?? []) {
+    const offset = span.blockOffsetUtf16 ?? 0;
+    const { startUtf16, endUtf16 } = span;
+    if (
+      startUtf16 === null ||
+      endUtf16 === null ||
+      !Number.isSafeInteger(startUtf16) ||
+      !Number.isSafeInteger(endUtf16) ||
+      startUtf16 < 0 ||
+      endUtf16 <= startUtf16 ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      offset + endUtf16 - startUtf16 > origins.length
+    )
+      continue;
+    for (let source = startUtf16; source < endUtf16; source++) {
+      const at = offset + source - startUtf16;
+      origins[at] = {
+        blockId,
+        sourceBlockId: span.blockId,
+        offset: at,
+        sourceStart: source,
+        sourceEnd: source + 1,
+      };
+    }
+  }
+  return normalizeLines({ text: block.text, origins });
+}
+
 export const buildQuickReadClauses = (input: {
   text: string;
   blocks?: QuickReadBlock[];
@@ -168,80 +237,125 @@ export const buildQuickReadClauses = (input: {
   explicitSelection?: boolean;
   maxClauseLength?: number;
 }): QuickReadClause[] => {
-  const maxLen = input.maxClauseLength ?? DEFAULT_MAX_CLAUSE_LENGTH;
-  const blocks =
-    input.blocks && input.blocks.length > 0
-      ? input.blocks
-      : [{ kind: 'paragraph' as const, text: input.text, isCodeBlock: false }];
+  const maxLength = Math.max(1, input.maxClauseLength ?? DEFAULT_MAX_CLAUSE_LENGTH);
+  const blocks: QuickReadBlock[] = input.blocks?.length
+    ? input.blocks
+    : [{ kind: 'paragraph', text: input.text }];
+  const isCode = (block: QuickReadBlock) => block.isCodeBlock || block.kind === 'code_block';
+  const shouldSkipCode = input.skipCodeBlocks && !(input.explicitSelection && blocks.every(isCode));
+  const clauses: QuickReadClause[] = [];
+  let prose: MappedText[] = [];
+  let proseKind: QuickReadClause['kind'] = 'paragraph';
+  let proseAnchor: QuickReadClause['anchor'] | undefined;
 
-  // Respect explicit user intent: if user deliberately selected ONLY code, read it.
-  const allCode = blocks.every((b) => b.isCodeBlock || b.kind === 'code_block');
-  const shouldSkipCode = input.skipCodeBlocks && !(input.explicitSelection && allCode);
-
-  const result: QuickReadClause[] = [];
-  let index = 0;
-
-  const pushClause = (text: string, kind: QuickReadClause['kind'], isCodePlaceholder = false) => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    result.push({ index: index++, text: trimmed, kind, isCodePlaceholder });
+  const push = (
+    value: MappedText,
+    kind: QuickReadClause['kind'],
+    fallback: QuickReadClause['anchor'],
+    placeholder = false,
+  ) => {
+    const origin = value.origins.find((entry) => entry);
+    clauses.push({
+      index: clauses.length,
+      text: value.text,
+      kind,
+      isCodePlaceholder: placeholder,
+      sourceSpans: sourceSpans(value.origins),
+      anchor: origin ? { blockId: origin.blockId, offsetUtf16: origin.offset } : fallback,
+    });
   };
-
-  for (const block of blocks) {
-    if (block.isCodeBlock || block.kind === 'code_block') {
-      if (shouldSkipCode) {
-        // Avoid repeating consecutive code placeholders
-        if (result[result.length - 1]?.isCodePlaceholder) continue;
-        pushClause('这里有一段代码。', 'code_block', true);
-      } else {
-        for (const c of splitIntoClauses(block.text, maxLen)) {
-          pushClause(c, 'code_block', false);
-        }
-      }
+  const flush = () => {
+    if (proseAnchor) {
+      for (const clause of mappedClauses(join(prose), maxLength))
+        push(clause, proseKind, proseAnchor);
+    }
+    prose = [];
+    proseAnchor = undefined;
+  };
+  const append = (
+    part: MappedText,
+    kind: QuickReadClause['kind'],
+    anchor: QuickReadClause['anchor'],
+  ) => {
+    const cleaned = clean(part);
+    if (!cleaned.text) return;
+    if (prose.length) prose.push(synthetic(' '));
+    else {
+      proseKind = kind;
+      proseAnchor = anchor;
+    }
+    prose.push(cleaned);
+  };
+  const code = (part: MappedText, anchor: QuickReadClause['anchor']) => {
+    flush();
+    if (shouldSkipCode) {
+      if (!clauses.at(-1)?.isCodePlaceholder)
+        push(synthetic('这里有一段代码。'), 'code_block', anchor, true);
+    } else {
+      for (const clause of mappedClauses(part, maxLength)) push(clause, 'code_block', anchor);
+    }
+  };
+  for (const [index, block] of blocks.entries()) {
+    const blockId = block.blockId ?? 'block-' + index;
+    const raw = mapBlock(block, blockId);
+    const anchor = { blockId, offsetUtf16: 0 };
+    if (isCode(block)) {
+      code(raw, anchor);
       continue;
     }
-
-    // Handle fenced ``` code blocks embedded inside raw clipboard / NSService text
-    const raw = block.text;
-    if (raw.includes('```')) {
-      let lastIdx = 0;
-      FENCED_CODE_RE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = FENCED_CODE_RE.exec(raw)) !== null) {
-        const before = cleanProseSegment(raw.slice(lastIdx, match.index));
-        for (const c of splitIntoClauses(before, maxLen)) {
-          pushClause(c, block.kind);
-        }
-        if (shouldSkipCode) {
-          if (!result[result.length - 1]?.isCodePlaceholder) {
-            pushClause('这里有一段代码。', 'code_block', true);
-          }
-        } else {
-          const codeBody = match[0]
-            .replace(/^```[^\n]*\n?/, '')
-            .replace(/```$/, '')
-            .trim();
-          for (const c of splitIntoClauses(codeBody, maxLen)) {
-            pushClause(c, 'code_block', false);
-          }
-        }
-        lastIdx = match.index + match[0].length;
-      }
-      const after = cleanProseSegment(raw.slice(lastIdx));
-      for (const c of splitIntoClauses(after, maxLen)) {
-        pushClause(c, block.kind);
-      }
-      continue;
+    // Headings, quotes and list items keep their structural pause. Adjacent
+    // paragraph/inline fragments may be part of the same spoken sentence.
+    const structural =
+      block.kind !== 'paragraph' && block.kind !== 'inline_code' && block.kind !== 'link';
+    if (structural) flush();
+    let cursor = 0;
+    for (const match of raw.text.matchAll(FENCED_CODE_RE)) {
+      const start = match.index!;
+      append(slice(raw, cursor, start), block.kind, anchor);
+      cursor = start + match[0].length;
+      code(slice(raw, start + match[0].indexOf('\n') + 1, cursor - 3), {
+        blockId,
+        offsetUtf16: raw.origins[start]?.offset ?? start,
+      });
     }
-
-    const cleaned = cleanProseSegment(raw);
-    for (const c of splitIntoClauses(cleaned, maxLen)) {
-      pushClause(c, block.kind);
-    }
+    append(slice(raw, cursor), block.kind, anchor);
+    if (structural) flush();
   }
-
-  return result;
+  flush();
+  return clauses;
 };
+
+/** Relocate by the captured block and offset, even when two clauses read identically. */
+export function relocateQuickReadClause(
+  previous: QuickReadClause | undefined,
+  clauses: QuickReadClause[],
+): number {
+  if (!previous) return 0;
+  for (const span of previous.sourceSpans) {
+    if (span.startUtf16 === null) continue;
+    const containing = clauses.findIndex(({ sourceSpans }) =>
+      sourceSpans.some(
+        (next) =>
+          next.blockId === span.blockId &&
+          next.startUtf16 !== null &&
+          next.endUtf16 !== null &&
+          span.startUtf16! >= next.startUtf16 &&
+          span.startUtf16! < next.endUtf16,
+      ),
+    );
+    if (containing >= 0) return containing;
+  }
+  const { blockId, offsetUtf16 } = previous.anchor;
+  const first = clauses.findIndex(({ anchor }) => anchor.blockId === blockId);
+  if (first < 0) return Math.min(previous.index, Math.max(0, clauses.length - 1));
+  let nearest = first;
+  for (let i = first; i < clauses.length; i++) {
+    const anchor = clauses[i]!.anchor;
+    if (anchor.blockId !== blockId || anchor.offsetUtf16 > offsetUtf16) break;
+    nearest = i;
+  }
+  return nearest;
+}
 
 // String length counts UTF-16 code units, including two units for astral characters.
 export const estimateSpokenChars = (

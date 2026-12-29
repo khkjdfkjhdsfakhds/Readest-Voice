@@ -10,6 +10,7 @@ private final class QuickReadMacRuntime: NSObject {
 
     private let clipboardTracker = ClipboardChangeTracker()
     private let axExtractor = AXExtractor()
+    private let highlight = QuickReadHighlightCoordinator()
     private lazy var panelController = QuickReadFloatingPanelController()
     private var hotkeyManager: GlobalHotkeyManager?
     private var servicesProvider: QuickReadServicesProvider?
@@ -66,6 +67,16 @@ private final class QuickReadMacRuntime: NSObject {
         requestSeq = seq
         requestLifecycle = lifecycle
         requestLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.requestLock.lock()
+            let current = self.requestId == id && self.requestSeq == seq
+            self.requestLock.unlock()
+            if current {
+                if lifecycle == "cancelled" { self.highlight.stop() }
+                else { self.highlight.setRequest(id, active: lifecycle == "active") }
+            }
+        }
         if lifecycle == "cancelled" {
             axExtractor.clearCachedTurns()
             DispatchQueue.main.async { [weak self] in
@@ -113,6 +124,7 @@ private final class QuickReadMacRuntime: NSObject {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.settings = decoded
+            self.highlight.setColor(decoded.quickReadHighlightColor)
             self.panelController.loadSettings()
             self.panelController.setSelectionBubbleActions(decoded.selectionBubbleActions)
             self.selectionBubbleMonitor?.configure(decoded)
@@ -155,7 +167,7 @@ private final class QuickReadMacRuntime: NSObject {
 
         if let serviceText = explicitServiceText, !serviceText.isEmpty,
            mode == .selection || (mode == .fromHere && !AXExtractor.isAccessibilityTrusted()) {
-            let block = ExtractedBlock(kind: .paragraph, text: serviceText, isCodeBlock: false, startUtf16: 0, endUtf16: (serviceText as NSString).length)
+            let block = ExtractedBlock(kind: .paragraph, text: serviceText)
             let payload = QuickReadTriggerPayload(
                 requestId: requestId,
                 mode: mode,
@@ -179,14 +191,14 @@ private final class QuickReadMacRuntime: NSObject {
             clipboardTracker: clipboardTracker,
             explicitServiceText: explicitServiceText
         ) { [weak self] payload in
-            self?.emit(QuickReadNativeEvent(event: "extracted", payload: payload))
+            self?.deliverExtracted(payload)
         }
     }
 
     func extractNextReply(requestId: String, nextReplyKey: String) {
         guard acceptsRequest(requestId) else { return }
         let payload = axExtractor.readNextReply(requestId: requestId, nextReplyKey: nextReplyKey)
-        emit(QuickReadNativeEvent(event: "extracted", payload: payload))
+        deliverExtracted(payload)
     }
 
     func playEarcon(kind: String, requestId: String) {
@@ -211,6 +223,7 @@ private final class QuickReadMacRuntime: NSObject {
         if let applicationObserver { NSWorkspace.shared.notificationCenter.removeObserver(applicationObserver) }
         applicationObserver = nil
         recentExternalApp = nil
+        highlight.stop()
         panelController.shutdown()
         if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)
@@ -408,7 +421,7 @@ private final class QuickReadMacRuntime: NSObject {
             )))
             return
         }
-        let block = ExtractedBlock(kind: .paragraph, text: text, startUtf16: 0, endUtf16: text.utf16.count)
+        let block = ExtractedBlock(kind: .paragraph, text: text)
         let payload = QuickReadTriggerPayload(requestId: requestId, mode: .selection, sourceKind: .selection,
                                               sourceBundleId: "com.readest.voice.local", sourceAppName: "翻译结果",
                                               extractorName: "quick_result", privacy: QuickReadSourcePrivacy(.quickResult, parent: parent),
@@ -433,10 +446,10 @@ private final class QuickReadMacRuntime: NSObject {
                 requestId: requestId, mode: mode, sourceKind: .selection,
                 sourceBundleId: selection.bundleId, sourceAppName: selection.appName,
                 extractorName: "selection_snapshot", privacy: selection.sourcePrivacy, text: selection.text,
-                blocks: [ExtractedBlock(kind: .paragraph, text: selection.text, endUtf16: selection.text.utf16.count)],
+                blocks: [ExtractedBlock(kind: .paragraph, text: selection.text)],
                 partialContentWarning: partial, confidence: partial ? "selection_only" : "high"
             )
-            emit(QuickReadNativeEvent(event: "extracted", payload: payload))
+            axExtractor.prepareToolbarSelection(payload, selection: selection) { [weak self] in self?.deliverExtracted($0) }
             return
         }
         var source = SourceSnapshot(requestId: requestId, pid: selection.pid, bundleId: selection.bundleId,
@@ -447,7 +460,7 @@ private final class QuickReadMacRuntime: NSObject {
         source.capturedSelectionRange = selection.selectedRange
         source.sourcePrivacy = selection.sourcePrivacy
         axExtractor.extractAsync(snapshot: source, mode: mode, clipboardTracker: clipboardTracker, verifyFrontmost: false) { [weak self] payload in
-            self?.emit(QuickReadNativeEvent(event: "extracted", payload: payload))
+            self?.deliverExtracted(payload)
         }
     }
 
@@ -542,6 +555,22 @@ private final class QuickReadMacRuntime: NSObject {
     @objc private func menuOpenMain() { emit(QuickReadNativeEvent(event: "control", action: "open_main_window")) }
     @objc private func menuQuit() { NSApp.terminate(nil) }
 
+    private func deliverExtracted(_ payload: QuickReadTriggerPayload) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.acceptsRequest(payload.requestId) else { return }
+            self.highlight.install(payload.followSource, for: payload.requestId)
+            self.emit(QuickReadNativeEvent(event: "extracted", payload: payload))
+        }
+    }
+
+    func updateHighlightJSON(_ json: String) {
+        guard let update = try? JSONDecoder().decode(QuickReadHighlightUpdate.self, from: Data(json.utf8)) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.acceptsRequest(update.requestId, activeOnly: true) else { return }
+            self.highlight.receive(update)
+        }
+    }
+
     private func emit(_ evt: QuickReadNativeEvent) {
         guard let data = try? encoder.encode(evt), let json = String(data: data, encoding: .utf8) else { return }
         callbackLock.lock()
@@ -610,6 +639,12 @@ public func qr_mac_extract_next_reply(
 public func qr_mac_update_state(_ jsonPtr: UnsafePointer<CChar>?) {
     guard let jsonPtr = jsonPtr else { return }
     QuickReadMacRuntime.shared.updateStateJSON(String(cString: jsonPtr))
+}
+
+@_cdecl("qr_mac_update_highlight")
+public func qr_mac_update_highlight(_ json: UnsafePointer<CChar>?) {
+    guard let json else { return }
+    QuickReadMacRuntime.shared.updateHighlightJSON(String(cString: json))
 }
 
 @_cdecl("qr_mac_update_settings")

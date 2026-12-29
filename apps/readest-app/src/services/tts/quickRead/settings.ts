@@ -1,3 +1,4 @@
+import { isQuickReadHighlightColor } from './highlightColors';
 import {
   DEFAULT_QUICK_READ_SETTINGS as defaults,
   DEFAULT_SELECTION_BUBBLE_ACTIONS,
@@ -31,8 +32,9 @@ export function normalizeQuickReadSettings(raw: unknown): QuickReadSettings {
       ? text
       : defaults.geminiPromptTemplates[name];
   };
-  const bool = (name: 'skipCodeBlocks' | 'earconEnabled' | 'geminiAutoSubmit') =>
-    typeof value[name] === 'boolean' ? value[name] : defaults[name];
+  const bool = (
+    name: 'skipCodeBlocks' | 'earconEnabled' | 'geminiAutoSubmit' | 'diskCacheEnabled',
+  ) => (typeof value[name] === 'boolean' ? value[name] : defaults[name]);
   const mode = value['selectionBubbleMode'];
   const rawActions = value['selectionBubbleActions'];
   const validActionKeys = new Set<unknown>(SELECTION_BUBBLE_ACTION_KEYS);
@@ -40,7 +42,12 @@ export function normalizeQuickReadSettings(raw: unknown): QuickReadSettings {
     Array.isArray(rawActions) ? rawActions.filter((key: unknown) => validActionKeys.has(key)) : [],
   );
   const selectionBubbleActions = SELECTION_BUBBLE_ACTION_KEYS.filter((key) => actionKeys.has(key));
+  const color = value['quickReadHighlightColor'];
   return {
+    diskCacheEnabled: bool('diskCacheEnabled'),
+    quickReadHighlightColor: isQuickReadHighlightColor(color)
+      ? color
+      : defaults.quickReadHighlightColor,
     cloudPrefetchMode: isCloudPrefetchMode(value['cloudPrefetchMode'])
       ? value['cloudPrefetchMode']
       : defaults.cloudPrefetchMode,

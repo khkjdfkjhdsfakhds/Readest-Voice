@@ -4,8 +4,12 @@ import {
   QuickReadController,
   type QuickReadAudioDriver,
 } from '@/services/tts/quickRead/QuickReadController';
+import { QuickReadAudioCache } from '@/services/tts/quickRead/QuickReadAudioCache';
 import { QuickReadVoiceCatalog } from '@/services/tts/quickRead/QuickReadVoiceCatalog';
-import type { QuickReadTriggerPayload } from '@/services/tts/quickRead/types';
+import type {
+  QuickReadHighlightUpdate,
+  QuickReadTriggerPayload,
+} from '@/services/tts/quickRead/types';
 import { TTSUtils } from '@/services/tts/TTSUtils';
 import {
   quickReadBillingLedger,
@@ -1041,5 +1045,183 @@ describe('QuickReadController', () => {
     await ctrl.handleTrigger(makePayload());
     expect(ctrl.getSnapshot().status).toBe('error');
     expect(synthesize).not.toHaveBeenCalled();
+  });
+});
+
+describe('Quick Read disk playback and external highlighting', () => {
+  const status = { clearEpoch: 0, enabled: true, bytes: 0 };
+  const allowed = { sourceOrigin: 'ax_selection' as const, allowDiskCache: true };
+  const packet = () => {
+    const buffer = new ArrayBuffer(24);
+    new DataView(buffer).setBigInt64(0, BigInt(Date.now() + 30_000));
+    return buffer;
+  };
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('decodes a persistent hit without calling synthesis and bypasses all disk IO for clipboard', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN');
+    const transport = {
+      control: vi.fn(async () => status),
+      read: vi.fn(async () => packet()),
+      write: vi.fn(async () => status),
+    };
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => [LOCAL_SERVICE],
+      audioDriver: makeFakeAudio().driver,
+      synthesize,
+      diskCache: new QuickReadAudioCache(transport),
+    });
+    ctrl.updateSettings({});
+    await ctrl.handleTrigger(makePayload({ ...allowed, text: '缓存句。' }));
+    expect(ctrl.getSnapshot()).toMatchObject({
+      status: 'playing',
+      cacheReusedChars: 4,
+      actualDispatchedChars: 0,
+    });
+    expect(synthesize).not.toHaveBeenCalled();
+    expect(transport.read).toHaveBeenCalledExactlyOnceWith(
+      'qr-1',
+      expect.stringMatching(/^[a-f0-9]{64}$/),
+      0,
+      false,
+    );
+    await ctrl.handleTrigger(
+      makePayload({
+        ...allowed,
+        requestId: 'qr-2',
+        text: '缓存句。',
+        sourceKind: 'clipboard',
+        mode: 'clipboard',
+      }),
+    );
+    expect(synthesize).toHaveBeenCalledOnce();
+    expect(transport.read).toHaveBeenCalledTimes(1);
+    expect(transport.write).not.toHaveBeenCalled();
+    ctrl.dispose();
+  });
+
+  it('removes a decoded-corrupt cache hit and still blocks an uncertain billed retry', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:cached-billing', 'zh-CN');
+    const read = vi.fn(async () => packet());
+    const disk = new QuickReadAudioCache({
+      control: async () => status,
+      read,
+      write: async () => status,
+    });
+    const { driver } = makeFakeAudio();
+    vi.mocked(driver.decode).mockRejectedValueOnce(new Error('bad audio'));
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const nativeSpeech: QuickReadNativeSpeech = {
+      getBillingState: async () => 'uncertain_billing',
+      confirmCloud: vi.fn(),
+      dispatch: vi.fn(),
+      setBillingState: vi.fn(),
+      clearBillingState: vi.fn(),
+      cancel: vi.fn(),
+    };
+    const ctrl = new QuickReadController({
+      getServices: () => [CLOUD_MINIMAX],
+      audioDriver: driver,
+      synthesize,
+      diskCache: disk,
+      nativeSpeech,
+    });
+    ctrl.updateSettings({});
+    await ctrl.handleTrigger(makePayload({ ...allowed, text: '计费未知。' }));
+    expect(ctrl.getSnapshot()).toMatchObject({
+      status: 'error',
+      errorCode: 'uncertain_billing',
+      actualDispatchedChars: 0,
+    });
+    expect(read).toHaveBeenLastCalledWith('qr-1', expect.stringMatching(/^[a-f0-9]{64}$/), 0, true);
+    expect(synthesize).not.toHaveBeenCalled();
+    expect(nativeSpeech.dispatch).not.toHaveBeenCalled();
+    ctrl.dispose();
+  });
+
+  it('blocks the actual synthesis already in flight when cache is cleared', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN');
+    let epoch = 0;
+    const write = vi.fn(async () => status);
+    const disk = new QuickReadAudioCache({
+      control: async (action) => ({ ...status, clearEpoch: action === 'clear' ? ++epoch : epoch }),
+      read: async () => new ArrayBuffer(0),
+      write,
+    });
+    let finish!: (data: ArrayBuffer) => void;
+    const synthesize = vi.fn(
+      () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const ctrl = new QuickReadController({
+      getServices: () => [LOCAL_SERVICE],
+      audioDriver: makeFakeAudio().driver,
+      synthesize,
+      diskCache: disk,
+    });
+    ctrl.updateSettings({});
+    const playing = ctrl.handleTrigger(makePayload({ ...allowed, text: '迟到的音频。' }));
+    await vi.waitFor(() => expect(synthesize).toHaveBeenCalledOnce());
+    await disk.clear();
+    finish(new ArrayBuffer(16));
+    await playing;
+    expect(ctrl.getSnapshot().status).toBe('playing');
+    expect(write).not.toHaveBeenCalled();
+    ctrl.dispose();
+  });
+
+  it('emits provenance only when the matching clause is audible and hides on pause and new queries', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN');
+    const updates: QuickReadHighlightUpdate[] = [];
+    const fake = makeFakeAudio();
+    const ctrl = new QuickReadController({
+      getServices: () => [LOCAL_SERVICE],
+      audioDriver: fake.driver,
+      synthesize: async () => new ArrayBuffer(16),
+      onHighlight: (update) => updates.push(update),
+    });
+    const text = '测试。';
+    const originalRange = { blockId: 'block-one', startUtf16: 4, endUtf16: 7 };
+    const sourceMap = {
+      pid: 100,
+      windowIdentity: 90,
+      elementIdentity: 'element',
+      contentRevision: 'captured',
+      originalRange,
+      allowFollowHighlight: true,
+    };
+    const payload = makePayload({
+      text,
+      sourceMap,
+      blocks: [{ kind: 'paragraph', text, ...originalRange }],
+    });
+    await ctrl.handleTrigger(payload);
+    const playing = updates.at(-1)!;
+    expect(playing).toMatchObject({
+      requestId: payload.requestId,
+      sourceMap,
+      sourceSpans: [originalRange],
+    });
+    await ctrl.pause();
+    expect(updates.at(-1)).toMatchObject({ sourceMap: null, sourceSpans: [] });
+    expect(updates.at(-1)!.highlightRevision).toBeGreaterThan(playing.highlightRevision);
+    await ctrl.resume();
+    expect(updates.at(-1)!.playbackGeneration).toBeGreaterThan(playing.playbackGeneration);
+    ctrl.beginExtracting({
+      requestId: 'qr-next',
+      stateSeq: payload.stateSeq + 1,
+      lifecycle: 'active',
+    });
+    expect(updates.at(-1)).toMatchObject({
+      requestId: payload.requestId,
+      sourceMap: null,
+      sourceSpans: [],
+    });
+    ctrl.dispose();
   });
 });

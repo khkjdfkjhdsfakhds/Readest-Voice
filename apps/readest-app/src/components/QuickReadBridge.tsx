@@ -16,6 +16,7 @@ import {
   QuickReadVoiceError,
   type QuickReadVoiceSelection,
 } from '@/services/tts/quickRead/QuickReadVoiceCatalog';
+import { quickReadAudioCache } from '@/services/tts/quickRead/QuickReadAudioCache';
 import { QuickReadController } from '@/services/tts/quickRead/QuickReadController';
 import {
   type QuickReadRequestState,
@@ -102,6 +103,13 @@ const QuickReadBridge: React.FC = () => {
       controller = new QuickReadController({
         getServices: getEnabledCustomTTSServices,
         voiceCatalog: quickReadVoiceCatalog,
+        diskCache: quickReadAudioCache,
+        onHighlight: (update) => {
+          if (!cancelled)
+            void invoke('quick_read_sync_highlight', { update: JSON.stringify(update) }).catch(
+              () => {},
+            );
+        },
         isCustomAllowed: () => isCustomTTSAllowed(tokenRef.current),
         nativeSpeech: {
           confirmCloud: (requestId, stateSeq, key) =>
@@ -199,6 +207,17 @@ const QuickReadBridge: React.FC = () => {
       }
     })();
 
+    let shownCacheIssue: string | undefined;
+    const unsubscribeCache = quickReadAudioCache.subscribe(() => {
+      const issue = quickReadAudioCache.getSnapshot().issue;
+      if (issue === 'protection_failed' && shownCacheIssue !== issue) {
+        void invoke('quick_read_voice_feedback', { code: 'cache_protection_failed' }).catch(
+          () => {},
+        );
+      }
+      shownCacheIssue = issue;
+    });
+    const cacheSweep = setInterval(() => void quickReadAudioCache.sweep(), 60_000);
     let panelSync = Promise.resolve();
     const pushPanelState = () => {
       // Preserve short-lived confirmations and errors in the order the controller emits them.
@@ -434,6 +453,8 @@ const QuickReadBridge: React.FC = () => {
     return () => {
       cancelled = true;
       unsubSettings();
+      clearInterval(cacheSweep);
+      unsubscribeCache();
       unsubController?.();
       unsubPrefs?.();
       unsubCustomStore?.();

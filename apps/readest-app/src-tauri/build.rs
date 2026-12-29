@@ -76,6 +76,10 @@ fn main() {
             "quick_read_sync_state",
             "quick_read_sync_settings",
             "quick_read_sync_voices",
+            "quick_read_cache_control",
+            "quick_read_cache_read",
+            "quick_read_cache_write",
+            "quick_read_sync_highlight",
             "quick_read_trigger",
             "quick_read_extract_next_reply",
             "quick_read_get_ax_status",
@@ -291,7 +295,10 @@ fn build_quick_read_mac_swift() {
         "AVFoundation",
         "Carbon",
         "CoreAudio",
+        "CryptoKit",
         "Foundation",
+        "LocalAuthentication",
+        "Security",
     ] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }

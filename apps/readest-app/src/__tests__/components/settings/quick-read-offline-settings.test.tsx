@@ -20,34 +20,42 @@ const mock = vi.hoisted(() => {
   const unexpected = vi.fn((..._args: unknown[]) => {
     throw new Error('Unexpected transport');
   });
-  const invoke = vi.fn(async (command: string, args?: { destination?: string }) => {
-    switch (command) {
-      case 'quick_read_sync_settings':
-      case 'quick_read_sync_voices':
-      case 'quick_read_sync_state':
-        return undefined;
-      case 'quick_read_get_ax_status':
-        return false;
-      case 'quick_read_get_hotkey_status':
-        return '[]';
-      case 'quick_read_system_voices':
-        return '[{"id":"test.mac.voice","name":"系统测试音色","lang":"zh-CN","version":"test"}]';
-      case 'quick_read_ready':
-        ready = true;
-        return undefined;
-      case 'quick_read_settings_navigation': {
-        if (args?.destination) {
-          queue(args.destination);
-          return null;
+  const invoke = vi.fn(
+    async (command: string, args?: { destination?: string; action?: string }) => {
+      switch (command) {
+        case 'quick_read_cache_control':
+          return {
+            clearEpoch: args?.action === 'clear' ? 1 : 0,
+            enabled: args?.action !== 'disable',
+            bytes: 0,
+          };
+        case 'quick_read_sync_settings':
+        case 'quick_read_sync_voices':
+        case 'quick_read_sync_state':
+          return undefined;
+        case 'quick_read_get_ax_status':
+          return false;
+        case 'quick_read_get_hotkey_status':
+          return '[]';
+        case 'quick_read_system_voices':
+          return '[{"id":"test.mac.voice","name":"系统测试音色","lang":"zh-CN","version":"test"}]';
+        case 'quick_read_ready':
+          ready = true;
+          return undefined;
+        case 'quick_read_settings_navigation': {
+          if (args?.destination) {
+            queue(args.destination);
+            return null;
+          }
+          const result = pending;
+          pending = null;
+          return result;
         }
-        const result = pending;
-        pending = null;
-        return result;
+        default:
+          return unexpected(command, args);
       }
-      default:
-        return unexpected(command, args);
-    }
-  });
+    },
+  );
   const service = { isMacOSApp: true, loadSettings: vi.fn(), saveSettings: vi.fn() };
   return {
     events,
@@ -195,6 +203,15 @@ it('mounts Auth, Quick Read, Settings and the full TTS/custom service pages with
   act(() => mock.queue('quick_read'));
   const selector = await screen.findByRole('combobox', { name: '随手朗读音色' });
   expect(screen.getByRole('option', { name: /跟随电子书全局默认/ })).toBeTruthy();
+  expect(await screen.findByText('缓存占用 · 0.00 MB')).toBeTruthy();
+  const highlight = screen.getByRole('combobox', { name: '外部跟读高亮颜色' }) as HTMLSelectElement;
+  expect(highlight.value).toBe('amber');
+  fireEvent.change(highlight, { target: { value: 'purple' } });
+  expect(highlight.value).toBe('purple');
+  fireEvent.click(screen.getByRole('button', { name: '立即清空' }));
+  await waitFor(() =>
+    expect(mock.invoke).toHaveBeenCalledWith('quick_read_cache_control', { action: 'clear' }),
+  );
   const systemOption = screen.getByRole('option', { name: '系统测试音色' }) as HTMLOptionElement;
   fireEvent.change(selector, { target: { value: systemOption.value } });
   await waitFor(() => expect((selector as HTMLSelectElement).value).toBe(systemOption.value));
