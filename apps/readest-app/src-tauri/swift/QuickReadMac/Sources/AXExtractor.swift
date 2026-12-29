@@ -630,7 +630,7 @@ public enum AXExtractionRules {
     }
 
     /// Collapses whitespace runs while recording the original UTF-16 index of each UTF-16 code unit.
-    private static func compactWhitespaceWithOffsets(_ input: String) -> (compact: String, origUtf16Indices: [Int]) {
+    static func compactWhitespaceWithOffsets(_ input: String) -> (compact: String, origUtf16Indices: [Int]) {
         let ns = input as NSString
         var out = ""
         var indices: [Int] = []
@@ -816,7 +816,7 @@ public enum AXExtractionRules {
         return ns.substring(with: NSRange(location: 0, length: cut))
     }
 
-    private static func findSharedAnchorOffset(
+    static func findSharedAnchorOffset(
         in value: String,
         sharedLocation: Int,
         selectedRange: CFRange?,
@@ -1090,7 +1090,7 @@ public enum AXExtractionRules {
         return pos
     }
 
-    private static func trimmedBounds(in text: NSString, range: NSRange) -> (start: Int, end: Int)? {
+    static func trimmedBounds(in text: NSString, range: NSRange) -> (start: Int, end: Int)? {
         let ws = CharacterSet.whitespacesAndNewlines
         let start = skipLeadingWhitespace(in: text, from: range.location, end: NSMaxRange(range))
         var end = NSMaxRange(range)
@@ -2481,7 +2481,7 @@ public final class AXExtractor {
         } else if snapshot.bundleId == "com.deepseek.dsh" {
             extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: contentPrivacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "deepseek_harness_ax")
         } else {
-            extracted = (extractGenericApp(win: win, anchor: anchorElement, selectionText: selectionText,
+            extracted = (extractGenericApp(win: win, anchor: anchorElement, bundleId: snapshot.bundleId, selectionText: selectionText,
                                            capturedRange: snapshot.capturedSelectionRange, capturedMarkers: resolvedMarkers,
                                            preceding: preceding, following: following, deadline: deadline), "generic_ax")
         }
@@ -2864,43 +2864,281 @@ public final class AXExtractor {
         return nil
     }
 
-    private func findWordPageAnchor(in page: AXUIElement, selectionText: String) -> (el: AXUIElement, shared: [AXUIElement], priority: Int)? {
-        var queue = [page]
-        var idx = 0
-        var fallbackBody: (AXUIElement, [AXUIElement], Int)?
-        while idx < queue.count && idx < 40 {
-            let cur = queue[idx]
-            idx += 1
-            if axString(cur, kAXRoleAttribute) == "AXTextArea" {
-                let desc = axString(cur, kAXDescriptionAttribute) ?? ""
-                if !desc.contains("页眉") && !desc.contains("页脚"),
-                   let shared = axRawAttr(cur, "AXSharedTextUIElements") as? [AXUIElement], shared.count > 1 {
-                    let sel = (readSelectedText(from: cur) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !sel.isEmpty && (selectionText.isEmpty || sel.contains(selectionText) || selectionText.contains(sel)) {
-                        return (cur, shared, 3)
-                    }
-                    if let sr = selectedRange(from: cur), sr.location >= 0, sr.location < Int.max / 2 {
-                        return (cur, shared, 2)
-                    }
-                    if !selectionText.isEmpty, let val = axString(cur, kAXValueAttribute), val.contains(selectionText) {
-                        fallbackBody = fallbackBody ?? (cur, shared, 1)
-                    } else if selectionText.isEmpty, let val = axString(cur, kAXValueAttribute), !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        fallbackBody = fallbackBody ?? (cur, shared, 0)
-                    }
+    private func isWordHeaderOrFooterElement(_ el: AXUIElement) -> Bool {
+        let desc = axString(el, kAXDescriptionAttribute) ?? ""
+        let title = axString(el, kAXTitleAttribute) ?? ""
+        return AXExtractionRules.isWordHeaderOrFooterDescription(desc, title: title)
+    }
+
+    private func wordTableAncestry(for el: AXUIElement, maxHops: Int = 12) -> (cell: AXUIElement, row: AXUIElement, table: AXUIElement)? {
+        var cell: AXUIElement?
+        var row: AXUIElement?
+        var cur: AXUIElement? = axElement(el, kAXParentAttribute)
+        for _ in 0..<maxHops {
+            guard let node = cur else { break }
+            let role = axString(node, kAXRoleAttribute) ?? ""
+            if role == "AXWindow" || role == "AXLayoutArea" { break }
+            if cell == nil && role == "AXCell" {
+                cell = node
+            } else if cell != nil && row == nil && role == "AXRow" {
+                row = node
+            } else if cell != nil && row != nil && role == "AXTable" {
+                return (cell!, row!, node)
+            }
+            cur = axElement(node, kAXParentAttribute)
+        }
+        return nil
+    }
+
+    private func isInsideWordTable(_ el: AXUIElement, maxHops: Int = 8) -> Bool {
+        var cur: AXUIElement? = axElement(el, kAXParentAttribute)
+        for _ in 0..<maxHops {
+            guard let node = cur else { break }
+            let role = axString(node, kAXRoleAttribute) ?? ""
+            if role == "AXTable" || role == "AXCell" { return true }
+            if role == "AXWindow" || role == "AXLayoutArea" { break }
+            cur = axElement(node, kAXParentAttribute)
+        }
+        return false
+    }
+
+    private func wordPageAndLayoutArea(for el: AXUIElement, maxHops: Int = 24) -> (page: AXUIElement?, layoutArea: AXUIElement?, scrollArea: AXUIElement?) {
+        var cur: AXUIElement? = el
+        var prevChild: AXUIElement?
+        var page: AXUIElement?
+        var layoutArea: AXUIElement?
+        var scrollArea: AXUIElement?
+        for _ in 0..<maxHops {
+            guard let node = cur else { break }
+            let role = axString(node, kAXRoleAttribute) ?? ""
+            if role == "AXLayoutArea" && layoutArea == nil {
+                layoutArea = node
+                if let prev = prevChild, !CFEqual(prev, el) {
+                    page = prev
                 }
             }
-            queue.append(contentsOf: axChildren(cur) ?? [])
+            if role == kAXScrollAreaRole && scrollArea == nil {
+                scrollArea = node
+            }
+            if role == "AXWindow" { break }
+            prevChild = node
+            cur = axElement(node, kAXParentAttribute)
         }
-        return fallbackBody
+        return (page, layoutArea, scrollArea)
+    }
+
+    private func scanWordPageElements(
+        _ page: AXUIElement,
+        deadline: Date
+    ) -> (tables: [AXUIElement], body: AXUIElement?, bodyShared: [AXUIElement]) {
+        var tables: [AXUIElement] = []
+        var body: AXUIElement?
+        var bodyShared: [AXUIElement] = []
+        var queue = [page]
+        var idx = 0
+        let nodeLimit = 500
+        while idx < queue.count && idx < nodeLimit && Date() < deadline {
+            let cur = queue[idx]
+            idx += 1
+            let role = axString(cur, kAXRoleAttribute) ?? ""
+            if role == "AXColumn" { continue }
+            if role == "AXTable" {
+                tables.append(cur)
+                continue
+            }
+            if role == "AXTextArea" {
+                if body == nil && !isWordHeaderOrFooterElement(cur) && !isInsideWordTable(cur),
+                   let shared = axRawAttr(cur, "AXSharedTextUIElements") as? [AXUIElement], shared.count >= 1 {
+                    body = cur
+                    bodyShared = shared
+                }
+                continue
+            }
+            if queue.count < nodeLimit, let children = axChildren(cur) {
+                queue.append(contentsOf: children.prefix(nodeLimit - queue.count))
+            }
+        }
+        return (tables, body, bodyShared)
+    }
+
+    private func matchesWordSelectionText(_ text: String, needle: String) -> Bool {
+        let trimmed = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        if text.contains(trimmed) { return true }
+        let compactNeedle = AXExtractionRules.compactWhitespaceWithOffsets(trimmed).compact
+        guard compactNeedle.count >= 4 else { return false }
+        return AXExtractionRules.compactWhitespaceWithOffsets(text).compact.contains(compactNeedle)
+    }
+
+    private func sortWordTablesInReadingOrder(_ tables: [AXUIElement]) -> [AXUIElement] {
+        guard tables.count > 1 else { return tables }
+        let framed = tables.compactMap { el -> (el: AXUIElement, frame: CGRect)? in
+            guard let f = axFrame(el), f.height > 4 else { return nil }
+            return (el, f)
+        }
+        guard framed.count == tables.count else { return tables }
+        return framed.sorted {
+            if abs($0.frame.minY - $1.frame.minY) > 2 { return $0.frame.minY < $1.frame.minY }
+            return $0.frame.minX < $1.frame.minX
+        }.map(\.el)
+    }
+
+    private func resolveLayoutScrollArea(
+        from startEl: AXUIElement,
+        layoutArea: AXUIElement?,
+        existingScrollEl: AXUIElement? = nil,
+        maxHops: Int = 24
+    ) -> (docEl: AXUIElement, scrollEl: AXUIElement?) {
+        var docEl: AXUIElement = layoutArea ?? startEl
+        var scrollEl = existingScrollEl
+        if scrollEl != nil && layoutArea != nil {
+            return (docEl, scrollEl)
+        }
+        var cur: AXUIElement? = layoutArea ?? startEl
+        for _ in 0..<maxHops {
+            guard let node = cur else { break }
+            let role = axString(node, kAXRoleAttribute) ?? ""
+            if layoutArea == nil && role == "AXLayoutArea" { docEl = node }
+            if role == kAXScrollAreaRole && scrollEl == nil { scrollEl = node }
+            if role == "AXWindow" { break }
+            cur = axElement(node, kAXParentAttribute)
+        }
+        return (docEl, scrollEl)
+    }
+
+    private func buildSharedHighlightSource(
+        win: AXUIElement,
+        docEl: AXUIElement,
+        scrollEl: AXUIElement?,
+        items: [(blockId: String, element: AXUIElement, value: String, range: NSRange, indexOffset: Int)],
+        firstSpan: QuickReadSourceSpan
+    ) -> QuickReadHighlightSource? {
+        let docHasWindow = axElement(docEl, kAXWindowAttribute).map { CFEqual($0, win) } ?? false
+        var targets: [String: QuickReadHighlightTarget] = [:]
+        for item in items {
+            let elemHasWindow = axElement(item.element, kAXWindowAttribute).map { CFEqual($0, win) } ?? false
+            let clips = (docHasWindow && elemHasWindow) ? (scrollEl.map { [$0] } ?? []) : []
+            targets[item.blockId] = QuickReadHighlightTarget(
+                element: item.element,
+                value: item.value,
+                range: item.range,
+                clipElements: clips,
+                indexOffset: item.indexOffset
+            )
+        }
+        var pid: pid_t = 0
+        AXUIElementGetPid(win, &pid)
+        return QuickReadHighlightSource.capture(window: win, document: docEl, pid: pid, targets: targets, originalRange: firstSpan)
+    }
+
+    private func firstMeasurableSampleRange(in text: String) -> NSRange? {
+        let ns = text as NSString
+        let skip = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+        var pos = 0
+        while pos < ns.length {
+            let seq = ns.rangeOfComposedCharacterSequence(at: pos)
+            if !ns.substring(with: seq).trimmingCharacters(in: skip).isEmpty {
+                return seq
+            }
+            pos = NSMaxRange(seq)
+        }
+        return nil
+    }
+
+    private func findWordPageAnchor(
+        in page: AXUIElement,
+        selectionText: String,
+        bundleId: String = "",
+        deadline: Date = .distantFuture
+    ) -> (el: AXUIElement, shared: [AXUIElement], table: AXUIElement?, kind: AXExtractionRules.WordAnchorKind, priority: Int)? {
+        let isWord = bundleId == "com.microsoft.Word"
+        var queue = [page]
+        var idx = 0
+        let nodeLimit = 800
+        var best: (el: AXUIElement, shared: [AXUIElement], table: AXUIElement?, kind: AXExtractionRules.WordAnchorKind, priority: Int)?
+
+        func evaluatePriority(for el: AXUIElement) -> Int? {
+            let sel = (readSelectedText(from: el) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sel.isEmpty && (selectionText.isEmpty || sel.contains(selectionText) || selectionText.contains(sel)) {
+                return 3
+            }
+            if let sr = selectedRange(from: el), sr.location >= 0, sr.location < Int.max / 2 {
+                return 2
+            }
+            if !selectionText.isEmpty, let val = axString(el, kAXValueAttribute), matchesWordSelectionText(val, needle: selectionText) {
+                return 1
+            }
+            if selectionText.isEmpty, let val = axString(el, kAXValueAttribute), !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return 0
+            }
+            return nil
+        }
+
+        while idx < queue.count && idx < nodeLimit && Date() < deadline {
+            let cur = queue[idx]
+            idx += 1
+            let role = axString(cur, kAXRoleAttribute) ?? ""
+            if role == "AXColumn" { continue }
+
+            if role == "AXTextArea" {
+                if isWordHeaderOrFooterElement(cur) { continue }
+                if isWord, let ancestry = wordTableAncestry(for: cur) {
+                    if let pri = evaluatePriority(for: cur) {
+                        let shared = (axRawAttr(cur, "AXSharedTextUIElements") as? [AXUIElement]) ?? [cur]
+                        if best == nil || AXExtractionRules.isPreferredWordAnchor(
+                            candidateKind: .tableCell,
+                            candidatePriority: pri,
+                            over: best!.kind,
+                            currentPriority: best!.priority
+                        ) {
+                            best = (cur, shared, ancestry.table, .tableCell, pri)
+                            if pri == 3 { return best }
+                        }
+                    }
+                    continue
+                }
+                let shared = axRawAttr(cur, "AXSharedTextUIElements") as? [AXUIElement]
+                let minShared = isWord ? 1 : 2
+                if let shared, shared.count >= minShared, (!isWord || !isInsideWordTable(cur)) {
+                    if let pri = evaluatePriority(for: cur) {
+                        if best == nil || AXExtractionRules.isPreferredWordAnchor(
+                            candidateKind: .body,
+                            candidatePriority: pri,
+                            over: best!.kind,
+                            currentPriority: best!.priority
+                        ) {
+                            best = (cur, shared, nil, .body, pri)
+                            if pri == 3 && !isWord { return best }
+                        }
+                    }
+                }
+                continue
+            }
+            if queue.count < nodeLimit, let children = axChildren(cur) {
+                queue.append(contentsOf: children.prefix(nodeLimit - queue.count))
+            }
+        }
+        return best
     }
 
     private func extractSharedTextFlow(
         win: AXUIElement,
         anchor: AXUIElement?,
+        bundleId: String = "",
         selectionText: String,
         capturedRange: CFRange?,
         deadline: Date
     ) -> AXExtractionOutput? {
+        if bundleId == "com.microsoft.Word" {
+            return extractWordSharedAndTableFlow(
+                win: win,
+                anchor: anchor,
+                selectionText: selectionText,
+                capturedRange: capturedRange,
+                deadline: deadline
+            )
+        }
+
         var targetAnchor: AXUIElement?
         var sharedEls: [AXUIElement] = []
         var layoutArea: AXUIElement?
@@ -2923,17 +3161,17 @@ public final class AXExtractor {
             var best: (el: AXUIElement, shared: [AXUIElement], priority: Int)?
             for page in seenPages {
                 if Date() >= deadline { break }
-                if let cand = findWordPageAnchor(in: page, selectionText: selectionText) {
-                    if cand.priority >= 2 { best = cand; break }
-                    if best == nil || cand.priority > best!.priority { best = cand }
+                if let cand = findWordPageAnchor(in: page, selectionText: selectionText, bundleId: bundleId, deadline: deadline) {
+                    if cand.priority >= 2 { best = (cand.el, cand.shared, cand.priority); break }
+                    if best == nil || cand.priority > best!.priority { best = (cand.el, cand.shared, cand.priority) }
                 }
             }
             if best == nil && allPages.count > 25 {
                 for page in allPages.dropFirst(25) {
                     if Date() >= deadline { break }
-                    if let cand = findWordPageAnchor(in: page, selectionText: selectionText) {
-                        if cand.priority >= 2 { best = cand; break }
-                        if best == nil || cand.priority > best!.priority { best = cand }
+                    if let cand = findWordPageAnchor(in: page, selectionText: selectionText, bundleId: bundleId, deadline: deadline) {
+                        if cand.priority >= 2 { best = (cand.el, cand.shared, cand.priority); break }
+                        if best == nil || cand.priority > best!.priority { best = (cand.el, cand.shared, cand.priority) }
                     }
                 }
             }
@@ -3002,37 +3240,14 @@ public final class AXExtractor {
                                       partialWarning: false, confidence: "low", candidates: nil)
         }
 
-        var docEl: AXUIElement = layoutArea ?? anchorEl
-        var scrollEl: AXUIElement?
-        var cur: AXUIElement? = anchorEl
-        for _ in 0..<12 {
-            guard let node = cur else { break }
-            let role = axString(node, kAXRoleAttribute) ?? ""
-            if layoutArea == nil && role == "AXLayoutArea" { docEl = node }
-            if role == kAXScrollAreaRole { scrollEl = node; break }
-            if role == "AXWindow" { break }
-            cur = axElement(node, kAXParentAttribute)
-        }
-
-        let docHasWindow = axElement(docEl, kAXWindowAttribute).map { CFEqual($0, win) } ?? false
-        var targets: [String: QuickReadHighlightTarget] = [:]
-        for block in res.blocks {
+        let (docEl, scrollEl) = resolveLayoutScrollArea(from: anchorEl, layoutArea: layoutArea, maxHops: 12)
+        let targetItems: [(blockId: String, element: AXUIElement, value: String, range: NSRange, indexOffset: Int)] = res.blocks.compactMap { block in
             guard let start = block.startUtf16, let end = block.endUtf16, end > start,
-                  let info = infoMap[block.blockId] else { continue }
-            let elemHasWindow = axElement(info.el, kAXWindowAttribute).map { CFEqual($0, win) } ?? false
-            let clips = (docHasWindow && elemHasWindow) ? (scrollEl.map { [$0] } ?? []) : []
-            targets[block.blockId] = QuickReadHighlightTarget(
-                element: info.el,
-                value: info.value,
-                range: NSRange(location: start, length: end - start),
-                clipElements: clips,
-                indexOffset: info.sharedLocation
-            )
+                  let info = infoMap[block.blockId] else { return nil }
+            return (block.blockId, info.el, info.value, NSRange(location: start, length: end - start), info.sharedLocation)
         }
-        var pid: pid_t = 0
-        AXUIElementGetPid(win, &pid)
         let firstSpan = res.blocks.first?.sourceSpans.first ?? QuickReadSourceSpan(blockId: "shared-\(anchorIndex)", startUtf16: nil, endUtf16: nil)
-        let source = QuickReadHighlightSource.capture(window: win, document: docEl, pid: pid, targets: targets, originalRange: firstSpan)
+        let source = buildSharedHighlightSource(win: win, docEl: docEl, scrollEl: scrollEl, items: targetItems, firstSpan: firstSpan)
         return AXExtractionOutput(
             blocks: res.blocks,
             slicedText: res.blocks.map(\.text).joined(separator: "\n"),
@@ -3043,6 +3258,328 @@ public final class AXExtractor {
             candidates: nil,
             followSource: source,
             resolvedAnchorElement: anchorEl
+        )
+    }
+
+    private func extractWordSharedAndTableFlow(
+        win: AXUIElement,
+        anchor: AXUIElement?,
+        selectionText: String,
+        capturedRange: CFRange?,
+        deadline: Date
+    ) -> AXExtractionOutput? {
+        var anchorEl: AXUIElement?
+        var anchorKind: AXExtractionRules.WordAnchorKind = .body
+        var anchorTable: AXUIElement?
+        var sharedEls: [AXUIElement] = []
+        var startingPage: AXUIElement?
+        var layoutArea: AXUIElement?
+        var scrollEl: AXUIElement?
+
+        if let anchor, !isWordHeaderOrFooterElement(anchor), axString(anchor, kAXRoleAttribute) == "AXTextArea" {
+            let val = axString(anchor, kAXValueAttribute) ?? ""
+            let matchesSel = matchesWordSelectionText(val, needle: selectionText) || (readSelectedText(from: anchor)?.isEmpty == false)
+            if matchesSel {
+                if let ancestry = wordTableAncestry(for: anchor) {
+                    anchorEl = anchor
+                    anchorKind = .tableCell
+                    anchorTable = ancestry.table
+                } else if !isInsideWordTable(anchor),
+                          let shared = axRawAttr(anchor, "AXSharedTextUIElements") as? [AXUIElement],
+                          shared.count >= 1 {
+                    anchorEl = anchor
+                    anchorKind = .body
+                    sharedEls = shared
+                }
+                if let resolved = anchorEl {
+                    let hierarchy = wordPageAndLayoutArea(for: resolved)
+                    startingPage = hierarchy.page
+                    layoutArea = hierarchy.layoutArea
+                    scrollEl = hierarchy.scrollArea
+                }
+            }
+        }
+
+        if anchorEl == nil, let layout = findMainLayoutArea(win, deadline: deadline) {
+            layoutArea = layout
+            let visiblePages = (axRawAttr(layout, kAXVisibleChildrenAttribute) as? [AXUIElement]) ?? []
+            let allPages = axChildren(layout) ?? []
+            var seenPages: [AXUIElement] = []
+            for p in visiblePages + Array(allPages.prefix(25)) {
+                if !seenPages.contains(where: { CFEqual($0, p) }) { seenPages.append(p) }
+            }
+            var best: (page: AXUIElement, cand: (el: AXUIElement, shared: [AXUIElement], table: AXUIElement?, kind: AXExtractionRules.WordAnchorKind, priority: Int))?
+            for page in seenPages {
+                if Date() >= deadline { break }
+                if let cand = findWordPageAnchor(in: page, selectionText: selectionText, bundleId: "com.microsoft.Word", deadline: deadline) {
+                    if best == nil || AXExtractionRules.isPreferredWordAnchor(
+                        candidateKind: cand.kind,
+                        candidatePriority: cand.priority,
+                        over: best!.cand.kind,
+                        currentPriority: best!.cand.priority
+                    ) {
+                        best = (page, cand)
+                        if cand.priority == 3 { break }
+                    }
+                }
+            }
+            if best == nil && allPages.count > 25 {
+                for page in allPages.dropFirst(25) {
+                    if Date() >= deadline { break }
+                    if let cand = findWordPageAnchor(in: page, selectionText: selectionText, bundleId: "com.microsoft.Word", deadline: deadline) {
+                        if best == nil || AXExtractionRules.isPreferredWordAnchor(
+                            candidateKind: cand.kind,
+                            candidatePriority: cand.priority,
+                            over: best!.cand.kind,
+                            currentPriority: best!.cand.priority
+                        ) {
+                            best = (page, cand)
+                            if cand.priority >= 2 { break }
+                        }
+                    }
+                }
+            }
+            if let best {
+                startingPage = best.page
+                anchorEl = best.cand.el
+                anchorKind = best.cand.kind
+                anchorTable = best.cand.table
+                sharedEls = best.cand.shared
+            }
+        }
+
+        guard let resolvedAnchor = anchorEl else { return nil }
+        AXUIElementSetMessagingTimeout(resolvedAnchor, min(0.25, max(0.05, Float(deadline.timeIntervalSinceNow))))
+        let effectiveRange = selectedRange(from: resolvedAnchor) ?? capturedRange
+        let effectiveSelection = selectionText.isEmpty
+            ? (readSelectedText(from: resolvedAnchor) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectionText
+
+        var stoppedEarlyWithMore = false
+        var rawTables: [AXUIElement] = []
+        var pageBodyEl: AXUIElement? = (anchorKind == .body) ? resolvedAnchor : nil
+        if let startingPage {
+            let scanned = scanWordPageElements(startingPage, deadline: deadline)
+            rawTables = scanned.tables
+            if pageBodyEl == nil {
+                pageBodyEl = scanned.body
+            }
+            if sharedEls.isEmpty && !scanned.bodyShared.isEmpty {
+                sharedEls = scanned.bodyShared
+            }
+        }
+        if let startTable = anchorTable, !rawTables.contains(where: { CFEqual($0, startTable) }) {
+            rawTables.insert(startTable, at: 0)
+        }
+        if let body = pageBodyEl, sharedEls.isEmpty {
+            sharedEls = (axRawAttr(body, "AXSharedTextUIElements") as? [AXUIElement]) ?? [body]
+        }
+
+        let bodyValStart = pageBodyEl.flatMap { el -> String? in
+            AXUIElementSetMessagingTimeout(el, min(0.25, max(0.05, Float(deadline.timeIntervalSinceNow))))
+            return axString(el, kAXValueAttribute)
+        } ?? ""
+        let bodyLocStart = pageBodyEl.flatMap { sharedCharacterRange(for: $0)?.location } ?? 0
+        let hasStartBody = !bodyValStart.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        if hasStartBody && !rawTables.isEmpty {
+            let tablesToCheck: [AXUIElement] = {
+                if let st = anchorTable, let idx = rawTables.firstIndex(where: { CFEqual($0, st) }) {
+                    return Array(rawTables[idx...])
+                }
+                return rawTables
+            }()
+            let sampleRange = firstMeasurableSampleRange(in: bodyValStart)
+            _ = AXExtractionRules.retryWordPlaceholderGeometry(delays: [0.04, 0.06], deadline: deadline) {
+                let tablesReady = tablesToCheck.allSatisfy { (self.axFrame($0)?.height ?? 0) > 4 }
+                let bodyReady = pageBodyEl.map { (self.axFrame($0)?.height ?? 0) > 4 } ?? true
+                guard tablesReady && bodyReady else { return (false, false) }
+                if let bodyEl = pageBodyEl, let sr = sampleRange {
+                    let cf = CFRange(location: bodyLocStart + sr.location, length: sr.length)
+                    let sampleOk = (self.boundsForRange(cf, in: bodyEl)?.height ?? 0) > 4
+                    return (sampleOk, sampleOk)
+                }
+                return (true, true)
+            }
+        }
+
+        func collectLiveTable(_ tableEl: AXUIElement, id: String) -> AXExtractionRules.WordTableEntry {
+            let frame = axFrame(tableEl) ?? .zero
+            let cells = AXExtractionRules.collectWordTableCells(
+                fromTable: tableEl,
+                tableId: id,
+                roleOf: { self.axString($0, kAXRoleAttribute) ?? "" },
+                childrenOf: { self.axChildren($0) ?? [] },
+                textAreaInfoOf: { el in
+                    AXUIElementSetMessagingTimeout(el, min(0.2, max(0.05, Float(deadline.timeIntervalSinceNow))))
+                    let val = self.axString(el, kAXValueAttribute) ?? ""
+                    let loc = self.sharedCharacterRange(for: el)?.location ?? 0
+                    let desc = self.axString(el, kAXDescriptionAttribute) ?? ""
+                    let title = self.axString(el, kAXTitleAttribute) ?? ""
+                    return (val, loc, desc, title)
+                },
+                shouldContinue: { Date() < deadline }
+            )
+            if Date() >= deadline { stoppedEarlyWithMore = true }
+            return AXExtractionRules.WordTableEntry(id: id, frame: frame, cells: cells, element: tableEl)
+        }
+
+        func makeBodySegment(_ bodyEl: AXUIElement, id: String, preloadedValue: String? = nil, preloadedLoc: Int? = nil) -> AXExtractionRules.WordSharedBodySegment {
+            AXUIElementSetMessagingTimeout(bodyEl, min(0.25, max(0.05, Float(deadline.timeIntervalSinceNow))))
+            let val = preloadedValue ?? (axString(bodyEl, kAXValueAttribute) ?? "")
+            let loc = preloadedLoc ?? (sharedCharacterRange(for: bodyEl)?.location ?? 0)
+            let frame = axFrame(bodyEl) ?? .zero
+            return AXExtractionRules.WordSharedBodySegment(
+                id: id,
+                value: val,
+                sharedLocation: loc,
+                frame: frame,
+                element: bodyEl,
+                boundsForGlobalRange: { cfRange in
+                    if Date() >= deadline { return nil }
+                    return self.boundsForRange(cfRange, in: bodyEl)
+                }
+            )
+        }
+
+        let orderedTables = sortWordTablesInReadingOrder(rawTables)
+        var pageLayouts: [AXExtractionRules.WordPageLayout] = []
+        var estimatedSubsequentChars = 0
+        var seenBodyEls: [AXUIElement] = []
+        let maxChars = 24_000
+
+        let startBodySegment: AXExtractionRules.WordSharedBodySegment? = pageBodyEl.map { bodyEl in
+            seenBodyEls.append(bodyEl)
+            return makeBodySegment(bodyEl, id: "word-body-0", preloadedValue: bodyValStart, preloadedLoc: bodyLocStart)
+        }
+
+        let flowAnchor: AXExtractionRules.WordFlowAnchor
+        if anchorKind == .tableCell, let startTable = anchorTable {
+            let startIdx = orderedTables.firstIndex(where: { CFEqual($0, startTable) }) ?? 0
+            let keptTableEls = Array(orderedTables[startIdx...])
+            let builtTables = keptTableEls.enumerated().map { idx, tEl in
+                collectLiveTable(tEl, id: "word-p0-t\(idx)")
+            }
+            guard !builtTables.isEmpty,
+                  let cellIdx = builtTables[0].cells.firstIndex(where: { $0.element.map { CFEqual($0, resolvedAnchor) } ?? false }) else {
+                return nil
+            }
+            pageLayouts.append(AXExtractionRules.WordPageLayout(pageId: "word-p0", tables: builtTables, body: startBodySegment))
+            let startCellChars = builtTables[0].cells[cellIdx...].reduce(0) { $0 + $1.value.utf16.count + 1 }
+                + builtTables.dropFirst().reduce(0) { sum, t in sum + t.cells.reduce(0) { $0 + $1.value.utf16.count + 1 } }
+            estimatedSubsequentChars += startCellChars
+            flowAnchor = .tableCell(
+                pageIndex: 0,
+                tableIndex: 0,
+                cellIndex: cellIdx,
+                selectedRange: effectiveRange,
+                selectedText: effectiveSelection
+            )
+        } else {
+            let builtTables = orderedTables.enumerated().map { idx, tEl in
+                collectLiveTable(tEl, id: "word-p0-t\(idx)")
+            }
+            pageLayouts.append(AXExtractionRules.WordPageLayout(pageId: "word-p0", tables: builtTables, body: startBodySegment))
+            flowAnchor = .body(pageIndex: 0, selectedRange: effectiveRange, selectedText: effectiveSelection)
+        }
+
+        var remainingShared: [AXUIElement] = []
+        if let bodyEl = pageBodyEl, let sIdx = sharedEls.firstIndex(where: { CFEqual($0, bodyEl) }) {
+            remainingShared = Array(sharedEls.dropFirst(sIdx + 1))
+        }
+
+        if let layout = layoutArea, let startingPage,
+           let allPages = axChildren(layout),
+           let startPageIdx = allPages.firstIndex(where: { CFEqual($0, startingPage) }) {
+            for pOffset in (startPageIdx + 1)..<allPages.count {
+                if estimatedSubsequentChars > maxChars {
+                    stoppedEarlyWithMore = true
+                    break
+                }
+                if Date() >= deadline {
+                    stoppedEarlyWithMore = true
+                    break
+                }
+                let subPage = allPages[pOffset]
+                let scanned = scanWordPageElements(subPage, deadline: deadline)
+                if remainingShared.isEmpty && !scanned.bodyShared.isEmpty, let subBody = scanned.body {
+                    if let sIdx = scanned.bodyShared.firstIndex(where: { CFEqual($0, subBody) }) {
+                        remainingShared = Array(scanned.bodyShared.dropFirst(sIdx))
+                    }
+                }
+                let subBodySeg: AXExtractionRules.WordSharedBodySegment? = scanned.body.flatMap { el in
+                    if seenBodyEls.contains(where: { CFEqual($0, el) }) { return nil }
+                    seenBodyEls.append(el)
+                    return makeBodySegment(el, id: "word-body-\(pageLayouts.count)")
+                }
+                let subTables = sortWordTablesInReadingOrder(scanned.tables)
+                let builtSubTables = subTables.enumerated().map { idx, tEl in
+                    collectLiveTable(tEl, id: "word-p\(pageLayouts.count)-t\(idx)")
+                }
+                if !builtSubTables.isEmpty || subBodySeg != nil {
+                    pageLayouts.append(AXExtractionRules.WordPageLayout(
+                        pageId: "word-p\(pageLayouts.count)",
+                        tables: builtSubTables,
+                        body: subBodySeg
+                    ))
+                    estimatedSubsequentChars += (subBodySeg?.value.utf16.count ?? 0)
+                        + builtSubTables.reduce(0) { sum, t in sum + t.cells.reduce(0) { $0 + $1.value.utf16.count + 1 } }
+                }
+            }
+        }
+
+        for (idx, sharedEl) in remainingShared.enumerated() {
+            if seenBodyEls.contains(where: { CFEqual($0, sharedEl) }) { continue }
+            if estimatedSubsequentChars > maxChars {
+                stoppedEarlyWithMore = true
+                break
+            }
+            if Date() >= deadline {
+                stoppedEarlyWithMore = true
+                break
+            }
+            seenBodyEls.append(sharedEl)
+            let seg = makeBodySegment(sharedEl, id: "word-shared-\(idx)")
+            estimatedSubsequentChars += seg.value.utf16.count
+            pageLayouts.append(AXExtractionRules.WordPageLayout(pageId: "word-s\(idx)", tables: [], body: seg))
+        }
+
+        let res = AXExtractionRules.extractWordTableAndSharedFlow(
+            pages: pageLayouts,
+            anchor: flowAnchor,
+            maxUtf16Chars: maxChars
+        )
+        guard res.matchedAnchor else { return nil }
+        if res.blocks.isEmpty {
+            return AXExtractionOutput(
+                blocks: [],
+                slicedText: "",
+                hasNextReply: false,
+                nextReplyKey: nil,
+                partialWarning: res.partialWarning || stoppedEarlyWithMore,
+                confidence: "low",
+                candidates: nil
+            )
+        }
+
+        let (docEl, resolvedScrollEl) = resolveLayoutScrollArea(from: resolvedAnchor, layoutArea: layoutArea, existingScrollEl: scrollEl)
+        let targetItems: [(blockId: String, element: AXUIElement, value: String, range: NSRange, indexOffset: Int)] = res.targetSpecs.compactMap { spec in
+            guard let el = spec.element else { return nil }
+            return (spec.blockId, el, spec.originalValue, spec.localRange, spec.indexOffset)
+        }
+        let firstSpan = res.blocks.first?.sourceSpans.first
+            ?? QuickReadSourceSpan(blockId: "word-0", startUtf16: nil, endUtf16: nil)
+        let source = buildSharedHighlightSource(win: win, docEl: docEl, scrollEl: resolvedScrollEl, items: targetItems, firstSpan: firstSpan)
+        return AXExtractionOutput(
+            blocks: res.blocks,
+            slicedText: res.slicedText,
+            hasNextReply: false,
+            nextReplyKey: nil,
+            partialWarning: res.partialWarning || stoppedEarlyWithMore,
+            confidence: "high",
+            candidates: nil,
+            followSource: source,
+            resolvedAnchorElement: resolvedAnchor
         )
     }
 
@@ -3155,6 +3692,7 @@ public final class AXExtractor {
     private func extractGenericApp(
         win: AXUIElement,
         anchor: AXUIElement?,
+        bundleId: String = "",
         selectionText: String,
         capturedRange: CFRange? = nil,
         capturedMarkers: AnyObject? = nil,
@@ -3166,6 +3704,7 @@ public final class AXExtractor {
         if let sharedOutput = extractSharedTextFlow(
             win: win,
             anchor: anchor,
+            bundleId: bundleId,
             selectionText: selectionText,
             capturedRange: capturedRange,
             deadline: deadline
