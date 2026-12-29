@@ -77,6 +77,7 @@ public struct AXExtractionOutput {
     public var confidence: String // "high" | "medium" | "low" | "selection_only"
     public var candidates: [QuickReadCandidate]?
     var followSource: QuickReadHighlightSource? = nil
+    var resolvedAnchorElement: AXUIElement? = nil
 }
 
 // MARK: - Shared Pure Rules (tested directly via Swift unit tests)
@@ -384,7 +385,7 @@ public enum AXExtractionRules {
                 return
             }
         }
-        if root.role == "AXStaticText" && root.children.isEmpty {
+        if (root.role == "AXStaticText" || (root.role == "AXTextArea" && !root.isEditable)) && root.children.isEmpty {
             let txt = root.value.trimmingCharacters(in: .whitespacesAndNewlines)
             if !txt.isEmpty {
                 let isBlock = txt.split(separator: "\n", omittingEmptySubsequences: false).count >= 3
@@ -800,6 +801,267 @@ public enum AXExtractionRules {
     private static func countSubtreeNodes(_ node: AXNodeSnapshot) -> Int {
         1 + node.children.reduce(0) { $0 + countSubtreeNodes($1) }
     }
+    public struct SharedTextSegment {
+        public let id: String
+        public let value: String
+        public let sharedLocation: Int
+
+        public init(id: String = UUID().uuidString, value: String, sharedLocation: Int) {
+            self.id = id
+            self.value = value
+            self.sharedLocation = sharedLocation
+        }
+    }
+
+    static func truncateUtf16Boundary(_ text: String, maxUtf16: Int) -> String {
+        let ns = text as NSString
+        guard maxUtf16 > 0 else { return "" }
+        guard ns.length > maxUtf16 else { return text }
+        let seq = ns.rangeOfComposedCharacterSequence(at: maxUtf16)
+        let cut = seq.location > 0 ? seq.location : NSMaxRange(seq)
+        return ns.substring(with: NSRange(location: 0, length: cut))
+    }
+
+    private static func findSharedAnchorOffset(
+        in value: String,
+        sharedLocation: Int,
+        selectedRange: CFRange?,
+        needle: String
+    ) -> Int? {
+        let ns = value as NSString
+        let len = ns.length
+        var candidate: Int?
+        if let sr = selectedRange, sr.location >= 0, sr.location < Int.max / 2 {
+            let rel = sr.location - sharedLocation
+            if rel >= 0 && rel <= len {
+                candidate = rel
+            } else if sr.location >= 0 && sr.location <= len && (sharedLocation == 0 || needle.isEmpty) {
+                candidate = sr.location
+            }
+        }
+        if needle.isEmpty {
+            return candidate
+        }
+        if let cand = candidate, cand < len {
+            let windowLen = min(len - cand, max(selectedRange?.length ?? 0, needle.utf16.count) + 8)
+            let localStart = max(0, cand - 4)
+            let window = NSRange(location: localStart, length: min(len - localStart, cand - localStart + windowLen))
+            let hit = ns.range(of: needle, options: [], range: window)
+            if hit.location != NSNotFound { return hit.location }
+        }
+        var search = NSRange(location: 0, length: len)
+        var matches: [Int] = []
+        while search.location < len {
+            let hit = ns.range(of: needle, options: [], range: search)
+            if hit.location == NSNotFound { break }
+            matches.append(hit.location)
+            let next = hit.location + 1
+            search = NSRange(location: next, length: max(0, len - next))
+        }
+        if !matches.isEmpty {
+            if let cand = candidate {
+                return matches.min(by: { abs($0 - cand) < abs($1 - cand) })
+            }
+            return matches[0]
+        }
+        let compactNeedle = compactWhitespaceWithOffsets(needle).compact
+        if compactNeedle.count >= 4 {
+            let mapped = compactWhitespaceWithOffsets(value)
+            let hit = (mapped.compact as NSString).range(of: compactNeedle)
+            if hit.location != NSNotFound && hit.location < mapped.origUtf16Indices.count {
+                return mapped.origUtf16Indices[hit.location]
+            }
+        }
+        if let cand = candidate, cand < len {
+            return cand
+        }
+        return nil
+    }
+
+    public static func extractSharedTextSegments(
+        segments: [SharedTextSegment],
+        anchorIndex: Int,
+        selectedRange: CFRange?,
+        selectedText: String,
+        maxUtf16Chars: Int = 24_000
+    ) -> (blocks: [ExtractedBlock], truncated: Bool, matchedAnchor: Bool) {
+        guard anchorIndex >= 0, anchorIndex < segments.count else {
+            return ([], false, false)
+        }
+        let anchor = segments[anchorIndex]
+        let needle = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let anchorOffset = findSharedAnchorOffset(
+            in: anchor.value,
+            sharedLocation: anchor.sharedLocation,
+            selectedRange: selectedRange,
+            needle: needle
+        ) else {
+            return ([], false, false)
+        }
+
+        var blocks: [ExtractedBlock] = []
+        var totalUtf16 = 0
+        var truncated = false
+        for idx in anchorIndex..<segments.count {
+            let seg = segments[idx]
+            let ns = seg.value as NSString
+            let startAt = idx == anchorIndex ? min(max(0, anchorOffset), ns.length) : 0
+            if startAt >= ns.length { continue }
+            let rawTail = safeSubstringUtf16(seg.value, location: startAt, length: ns.length - startAt)
+            let trimmedFull = rawTail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedFull.isEmpty { continue }
+
+            let remaining = maxUtf16Chars - totalUtf16
+            if remaining <= 0 {
+                truncated = true
+                break
+            }
+
+            let sliceRaw: String
+            let didCap = rawTail.utf16.count > remaining
+            if didCap {
+                sliceRaw = truncateUtf16Boundary(rawTail, maxUtf16: remaining)
+                let sliceTrimmed = sliceRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let r = exactTrimmedRange(raw: sliceRaw, text: sliceTrimmed) {
+                    let blockStart = startAt + r.location
+                    blocks.append(ExtractedBlock(
+                        kind: .paragraph,
+                        text: sliceTrimmed,
+                        blockId: seg.id,
+                        startUtf16: blockStart,
+                        endUtf16: blockStart + r.length
+                    ))
+                    totalUtf16 += sliceTrimmed.utf16.count
+                }
+                truncated = true
+                break
+            } else {
+                sliceRaw = rawTail
+                if let r = exactTrimmedRange(raw: sliceRaw, text: trimmedFull) {
+                    let blockStart = startAt + r.location
+                    blocks.append(ExtractedBlock(
+                        kind: .paragraph,
+                        text: trimmedFull,
+                        blockId: seg.id,
+                        startUtf16: blockStart,
+                        endUtf16: blockStart + r.length
+                    ))
+                    totalUtf16 += trimmedFull.utf16.count
+                }
+            }
+        }
+        return (blocks, truncated, true)
+    }
+
+    public static func isScrollableWebContainer(role: String, subrole: String, domClasses: [String], frame: CGRect) -> Bool {
+        let excludedSubroles: Set<String> = [
+            "AXLandmarkNavigation", "AXLandmarkComplementary", "AXLandmarkBanner",
+            "AXLandmarkContentInfo", "AXLandmarkSearch",
+        ]
+        if excludedSubroles.contains(subrole) { return false }
+        if frame != .zero && (frame.width < 300 || frame.height < 180) { return false }
+        if role == "AXScrollArea" { return true }
+        let lower = domClasses.joined(separator: " ").lowercased()
+        return lower.contains("overflow-y-auto")
+            || lower.contains("overflow-auto")
+            || lower.contains("thread-scroll-con")
+            || lower.contains("scrollcontainer")
+            || lower.contains("scrollregion")
+            || lower.contains("scrollbody")
+            || lower.contains("_scroll")
+            || lower.contains("-scroll")
+            || lower.contains("scroll-")
+    }
+
+    public static func selectWebContainerIndex(ancestors: [AXNodeSnapshot]) -> Int? {
+        let excludedSubroles: Set<String> = [
+            "AXLandmarkNavigation", "AXLandmarkComplementary", "AXLandmarkBanner",
+            "AXLandmarkContentInfo", "AXLandmarkSearch",
+        ]
+        let webIndex = ancestors.firstIndex(where: { $0.role == "AXWebArea" })
+        let limit = webIndex ?? (ancestors.count - 1)
+        guard limit >= 0 else { return nil }
+
+        func insideExcludedLandmark(from idx: Int) -> Bool {
+            for i in idx...limit {
+                if excludedSubroles.contains(ancestors[i].subrole) { return true }
+            }
+            return false
+        }
+
+        if let articleIdx = (0...limit).first(where: { i in
+            let n = ancestors[i]
+            return n.subrole == "AXDocumentArticle"
+                && !insideExcludedLandmark(from: i)
+                && (n.frame == .zero || (n.frame.width >= 260 && n.frame.height >= 120))
+        }) {
+            return articleIdx
+        }
+        if let mainIdx = (0...limit).first(where: { i in
+            ancestors[i].subrole == "AXLandmarkMain" && !insideExcludedLandmark(from: i)
+        }) {
+            return mainIdx
+        }
+        if let scrollIdx = (0...limit).first(where: { i in
+            let n = ancestors[i]
+            guard n.role != "AXWebArea", !insideExcludedLandmark(from: i) else { return false }
+            let wideEnough = n.frame == .zero || n.frame.width >= 320
+            return wideEnough && isScrollableWebContainer(role: n.role, subrole: n.subrole, domClasses: n.domClasses, frame: n.frame)
+        }) {
+            return scrollIdx
+        }
+        return webIndex
+    }
+
+    public static func selectBestLandmark(
+        in root: AXNodeSnapshot,
+        subroles: Set<String>,
+        selectionText: String
+    ) -> AXNodeSnapshot? {
+        let needle = selectionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var best: (score: Int, node: AXNodeSnapshot)?
+
+        func containsNeedle(_ node: AXNodeSnapshot) -> Bool {
+            if needle.isEmpty { return false }
+            if node.value.contains(needle) { return true }
+            if node.children.map(\.value).joined().contains(needle) { return true }
+            return node.children.contains { containsNeedle($0) }
+        }
+
+        func approxLen(_ node: AXNodeSnapshot) -> Int {
+            if isHiddenNode(node) || isExcludedRole(node) { return 0 }
+            if node.children.isEmpty { return node.value.count }
+            return node.children.reduce(0) { $0 + approxLen($1) }
+        }
+
+        func visit(_ node: AXNodeSnapshot, inExcluded: Bool) {
+            let excluded = inExcluded
+                || node.subrole == "AXLandmarkNavigation"
+                || node.subrole == "AXLandmarkComplementary"
+                || node.subrole == "AXLandmarkBanner"
+                || node.subrole == "AXLandmarkContentInfo"
+            if excluded { return }
+            if subroles.contains(node.subrole) {
+                let textLen = approxLen(node)
+                if textLen > 0 || containsNeedle(node) {
+                    var score = 0
+                    if node.subrole == "AXDocumentArticle" { score += 30 }
+                    if containsNeedle(node) { score += 500 }
+                    if node.frame.width >= 300 && node.frame.height >= 180 { score += 40 }
+                    score += min(50, textLen / 200)
+                    if best == nil || score > best!.score {
+                        best = (score, node)
+                    }
+                }
+            }
+            for child in node.children {
+                visit(child, inExcluded: false)
+            }
+        }
+        visit(root, inExcluded: false)
+        return best?.node
+    }
+
     /// Slices the exact UTF-16 range inside `text` safely (handling reverse drag ranges).
     public static func safeSubstringUtf16(_ text: String, location: Int, length: Int) -> String {
         let ns = text as NSString
@@ -828,6 +1090,7 @@ public struct SourceSnapshot {
     public let pasteboardChangeCount: Int
     public let capturedAt: Date
     var capturedSelectionRange: CFRange? = nil
+    var capturedSelectionMarkers: AnyObject? = nil
     var sourcePrivacy = QuickReadSourcePrivacy(.unknown)
 }
 
@@ -1394,7 +1657,8 @@ public final class AXExtractor {
             guard let self else { return }
             var payload = payload
             let result = self.selectionSource(text: selection.text, element: selection.anchor, window: selection.window,
-                                              pid: selection.pid, range: selection.selectedRange)
+                                              pid: selection.pid, range: selection.selectedRange,
+                                              markers: selection.fingerprint.markers)
             payload.blocks = [result.block]
             payload.followSource = result.follow
             payload.sourceMap = result.follow?.map
@@ -1402,29 +1666,274 @@ public final class AXExtractor {
         }
     }
 
+    private func normalizeWebTextElement(_ el: AXUIElement) -> AXUIElement {
+        let role = axString(el, kAXRoleAttribute)
+        if role == "AXStaticText" { return el }
+        if role == "AXInlineTextBox", let parent = axElement(el, kAXParentAttribute),
+           axString(parent, kAXRoleAttribute) == "AXStaticText" {
+            return parent
+        }
+        return el
+    }
+
+    private func sharedCharacterRange(for el: AXUIElement) -> CFRange? {
+        guard let raw = axRawAttr(el, "AXSharedCharacterRange"), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        return AXValueGetValue(raw as! AXValue, .cfRange, &range) && range.location >= 0 ? range : nil
+    }
+
+    private func enclosingClipElements(of element: AXUIElement, upTo window: AXUIElement?) -> [AXUIElement] {
+        var reversed: [AXUIElement] = []
+        var cur: AXUIElement? = axElement(element, kAXParentAttribute)
+        for _ in 0..<48 {
+            guard let node = cur else { break }
+            let role = axString(node, kAXRoleAttribute) ?? ""
+            if role == kAXScrollAreaRole || role == "AXWebArea" {
+                reversed.append(node)
+            }
+            if role == "AXWindow" || (window.map { CFEqual(node, $0) } ?? false) { break }
+            cur = axElement(node, kAXParentAttribute)
+        }
+        return reversed.reversed()
+    }
+
+    private func verifiedClipElements(for element: AXUIElement, document: AXUIElement, window: AXUIElement?, clips: [AXUIElement]) -> [AXUIElement] {
+        guard !clips.isEmpty, let window,
+              let elemWin = axElement(element, kAXWindowAttribute), CFEqual(elemWin, window),
+              let docWin = axElement(document, kAXWindowAttribute), CFEqual(docWin, window) else {
+            return []
+        }
+        return clips
+    }
+
+    private func markerOffsetInElement(_ element: AXUIElement, marker: AnyObject, host: AXUIElement) -> Int? {
+        guard let elRange = axParameter(host, "AXTextMarkerRangeForUIElement", element),
+              let elStart = markerEdge(host, markers: elRange, isStart: true),
+              let prefixRange = axParameter(host, "AXTextMarkerRangeForUnorderedTextMarkers", [elStart, marker] as CFArray),
+              let prefixStr = axParameter(host, "AXStringForTextMarkerRange", prefixRange) as? String else {
+            return nil
+        }
+        return prefixStr.utf16.count
+    }
+
+    private func lowestCommonAncestor(_ lhs: AXUIElement, _ rhs: AXUIElement, stopAt limit: AXUIElement) -> AXUIElement? {
+        var lhsChain: [AXUIElement] = []
+        var cur: AXUIElement? = lhs
+        for _ in 0..<48 {
+            guard let node = cur else { break }
+            lhsChain.append(node)
+            if CFEqual(node, limit) || axString(node, kAXRoleAttribute) == "AXWindow" { break }
+            cur = axElement(node, kAXParentAttribute)
+        }
+        cur = rhs
+        for _ in 0..<48 {
+            guard let node = cur else { break }
+            if lhsChain.contains(where: { CFEqual($0, node) }) { return node }
+            if CFEqual(node, limit) || axString(node, kAXRoleAttribute) == "AXWindow" { break }
+            cur = axElement(node, kAXParentAttribute)
+        }
+        return nil
+    }
+
+    private func collectWebLeafElements(
+        from root: AXUIElement,
+        startEl: AXUIElement,
+        endEl: AXUIElement,
+        maxNodes: Int = 250
+    ) -> [AXUIElement] {
+        var leaves: [AXUIElement] = []
+        var visited = 0
+        var started = false
+        var finished = false
+
+        func walk(_ el: AXUIElement) {
+            if finished || visited >= maxNodes { return }
+            visited += 1
+            if CFEqual(el, startEl) { started = true }
+            let role = axString(el, kAXRoleAttribute) ?? ""
+            let subrole = axString(el, kAXSubroleAttribute) ?? ""
+            if subrole == "AXSecureTextField" || role == "AXButton" || role == "AXPopUpButton"
+                || role == "AXMenuButton" || role == "AXListMarker"
+                || subrole == "AXLandmarkNavigation" || subrole == "AXLandmarkBanner" || subrole == "AXLandmarkComplementary" {
+                if CFEqual(el, endEl) { finished = true }
+                return
+            }
+            let children = axChildren(el) ?? []
+            if role == "AXStaticText" || children.isEmpty {
+                if started && role == "AXStaticText" {
+                    leaves.append(el)
+                }
+            } else {
+                for child in children {
+                    walk(child)
+                    if finished { break }
+                }
+            }
+            if CFEqual(el, endEl) { finished = true }
+        }
+        walk(root)
+        return finished ? leaves : []
+    }
+
+    private func webSelectionSource(
+        text: String,
+        webArea: AXUIElement,
+        window: AXUIElement?,
+        pid: pid_t,
+        markers: AnyObject,
+        block: ExtractedBlock,
+        unverified: () -> QuickReadHighlightSource?
+    ) -> (block: ExtractedBlock, follow: QuickReadHighlightSource?) {
+        guard let startMarker = markerEdge(webArea, markers: markers, isStart: true),
+              let endMarker = markerEdge(webArea, markers: markers, isStart: false),
+              let rawStartEl = axParameter(webArea, "AXUIElementForTextMarker", startMarker),
+              CFGetTypeID(rawStartEl) == AXUIElementGetTypeID(),
+              let rawEndEl = axParameter(webArea, "AXUIElementForTextMarker", endMarker),
+              CFGetTypeID(rawEndEl) == AXUIElementGetTypeID() else {
+            return (block, unverified())
+        }
+        let startEl = normalizeWebTextElement(rawStartEl as! AXUIElement)
+        let endEl = normalizeWebTextElement(rawEndEl as! AXUIElement)
+        let rawClips = enclosingClipElements(of: startEl, upTo: window)
+
+        if CFEqual(startEl, endEl) {
+            guard let full = axString(startEl, kAXValueAttribute), !full.isEmpty else {
+                return (block, unverified())
+            }
+            let nsFull = full as NSString
+            var resolvedRange: NSRange?
+            if let sLoc = markerOffsetInElement(startEl, marker: startMarker, host: webArea),
+               let eLoc = markerOffsetInElement(startEl, marker: endMarker, host: webArea),
+               sLoc >= 0, eLoc > sLoc, eLoc <= nsFull.length {
+                let raw = nsFull.substring(with: NSRange(location: sLoc, length: eLoc - sLoc))
+                if let trimmed = raw.utf16.elementsEqual(text.utf16)
+                    ? NSRange(location: 0, length: raw.utf16.count)
+                    : AXExtractionRules.exactTrimmedRange(raw: raw, text: text) {
+                    resolvedRange = NSRange(location: sLoc + trimmed.location, length: trimmed.length)
+                }
+            }
+            if resolvedRange == nil {
+                let firstHit = nsFull.range(of: text)
+                if firstHit.location != NSNotFound {
+                    let restStart = firstHit.location + 1
+                    let secondHit = restStart < nsFull.length
+                        ? nsFull.range(of: text, options: [], range: NSRange(location: restStart, length: nsFull.length - restStart))
+                        : NSRange(location: NSNotFound, length: 0)
+                    if secondHit.location == NSNotFound {
+                        resolvedRange = firstHit
+                    }
+                }
+            }
+            guard let original = resolvedRange else { return (block, unverified()) }
+            let mapped = ExtractedBlock(kind: .paragraph, text: text, blockId: block.blockId,
+                                        startUtf16: original.location, endUtf16: NSMaxRange(original))
+            let clips = verifiedClipElements(for: startEl, document: webArea, window: window, clips: rawClips)
+            let target = QuickReadHighlightTarget(element: startEl, value: full, range: original, clipElements: clips)
+            return (mapped, QuickReadHighlightSource.capture(window: window, document: webArea, pid: pid,
+                                                             targets: [block.blockId: target], originalRange: mapped.sourceSpans[0]))
+        }
+
+        guard let lca = lowestCommonAncestor(startEl, endEl, stopAt: webArea) else {
+            return (block, unverified())
+        }
+        let leaves = collectWebLeafElements(from: lca, startEl: startEl, endEl: endEl)
+        guard !leaves.isEmpty else { return (block, unverified()) }
+
+        let nsText = text as NSString
+        var cursor = 0
+        var spans: [QuickReadSourceSpan] = []
+        var targets: [String: QuickReadHighlightTarget] = [:]
+
+        for leaf in leaves {
+            guard let full = axString(leaf, kAXValueAttribute), !full.isEmpty else { continue }
+            let fullLen = full.utf16.count
+            let isFirst = CFEqual(leaf, startEl)
+            let isLast = CFEqual(leaf, endEl)
+            let rawStart = isFirst ? (markerOffsetInElement(leaf, marker: startMarker, host: webArea) ?? 0) : 0
+            let rawEnd = isLast ? (markerOffsetInElement(leaf, marker: endMarker, host: webArea) ?? fullLen) : fullLen
+            let s = min(max(0, rawStart), fullLen)
+            let e = min(max(s, rawEnd), fullLen)
+            guard e > s else { continue }
+            let frag = AXExtractionRules.safeSubstringUtf16(full, location: s, length: e - s)
+            let fragTrim = frag.trimmingCharacters(in: .whitespacesAndNewlines)
+            if fragTrim.isEmpty { continue }
+
+            while cursor < nsText.length {
+                let seq = nsText.rangeOfComposedCharacterSequence(at: cursor)
+                if !nsText.substring(with: seq).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { break }
+                cursor = NSMaxRange(seq)
+            }
+            let remainingLen = nsText.length - cursor
+            guard remainingLen >= fragTrim.utf16.count,
+                  nsText.substring(with: NSRange(location: cursor, length: fragTrim.utf16.count)) == fragTrim,
+                  let trimInFrag = AXExtractionRules.exactTrimmedRange(raw: frag, text: fragTrim) else {
+                return (block, unverified())
+            }
+            let leafId = UUID().uuidString
+            let leafStart = s + trimInFrag.location
+            let leafRange = NSRange(location: leafStart, length: trimInFrag.length)
+            spans.append(QuickReadSourceSpan(blockId: leafId, startUtf16: leafStart,
+                                             endUtf16: NSMaxRange(leafRange), blockOffsetUtf16: cursor))
+            let leafClips = verifiedClipElements(for: leaf, document: webArea, window: window,
+                                                 clips: enclosingClipElements(of: leaf, upTo: window))
+            targets[leafId] = QuickReadHighlightTarget(element: leaf, value: full, range: leafRange, clipElements: leafClips)
+            cursor += fragTrim.utf16.count
+        }
+        while cursor < nsText.length {
+            let seq = nsText.rangeOfComposedCharacterSequence(at: cursor)
+            if !nsText.substring(with: seq).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return (block, unverified())
+            }
+            cursor = NSMaxRange(seq)
+        }
+        guard !spans.isEmpty else { return (block, unverified()) }
+        let mapped = ExtractedBlock(kind: .paragraph, text: text, blockId: block.blockId, sourceSpans: spans)
+        return (mapped, QuickReadHighlightSource.capture(window: window, document: webArea, pid: pid,
+                                                         targets: targets, originalRange: QuickReadSourceSpan(blockId: block.blockId, startUtf16: nil, endUtf16: nil)))
+    }
+
     private func selectionSource(text: String, element: AXUIElement?, window: AXUIElement?, pid: pid_t,
-                                 range: CFRange?) -> (block: ExtractedBlock, follow: QuickReadHighlightSource?) {
+                                 range: CFRange?, markers: AnyObject? = nil) -> (block: ExtractedBlock, follow: QuickReadHighlightSource?) {
         let block = ExtractedBlock(kind: .paragraph, text: text)
         guard let element, AXIsProcessTrusted() else { return (block, nil) }
         AXUIElementSetMessagingTimeout(element, 0.04)
         let unverified = { QuickReadHighlightSource.capture(window: window, document: element, pid: pid,
                                                             targets: [:], originalRange: block.sourceSpans[0]) }
-        guard let range, range.location >= 0, range.length > 0,
-              let full = axString(element, kAXValueAttribute), range.location <= full.utf16.count,
-              range.length <= full.utf16.count - range.location else { return (block, unverified()) }
-        let selected = (full as NSString).substring(with: NSRange(location: range.location, length: range.length))
-        // Snapshot selection can include leading/trailing whitespace. Confirm
-        // the exact UTF-16 range on the captured AX element before using it.
-        let trimmed = selected.utf16.elementsEqual(text.utf16)
-            ? NSRange(location: 0, length: selected.utf16.count)
-            : AXExtractionRules.exactTrimmedRange(raw: selected, text: text)
-        guard let trimmed else { return (block, unverified()) }
-        let original = NSRange(location: range.location + trimmed.location, length: trimmed.length)
-        let mapped = ExtractedBlock(kind: .paragraph, text: text, blockId: block.blockId,
-                                    startUtf16: original.location, endUtf16: NSMaxRange(original))
-        let target = QuickReadHighlightTarget(element: element, value: full, range: original)
-        return (mapped, QuickReadHighlightSource.capture(window: window, document: element, pid: pid,
-                                                         targets: [block.blockId: target], originalRange: mapped.sourceSpans[0]))
+        if let range, range.location >= 0, range.length > 0,
+           let full = axString(element, kAXValueAttribute), !full.isEmpty {
+            let sharedOffset = sharedCharacterRange(for: element)?.location ?? 0
+            let localLocation = (sharedOffset > 0 && range.location >= sharedOffset) ? (range.location - sharedOffset) : range.location
+            let fullUtf16 = full.utf16.count
+            if localLocation >= 0 && localLocation <= fullUtf16 && range.length <= fullUtf16 - localLocation {
+                let selected = (full as NSString).substring(with: NSRange(location: localLocation, length: range.length))
+                // Snapshot selection can include leading/trailing whitespace. Confirm
+                // the exact UTF-16 range on the captured AX element before using it.
+                let trimmed = selected.utf16.elementsEqual(text.utf16)
+                    ? NSRange(location: 0, length: selected.utf16.count)
+                    : AXExtractionRules.exactTrimmedRange(raw: selected, text: text)
+                if let trimmed {
+                    let original = NSRange(location: localLocation + trimmed.location, length: trimmed.length)
+                    let mapped = ExtractedBlock(kind: .paragraph, text: text, blockId: block.blockId,
+                                                startUtf16: original.location, endUtf16: NSMaxRange(original))
+                    let clips = sharedOffset > 0
+                        ? verifiedClipElements(for: element, document: element, window: window,
+                                               clips: enclosingClipElements(of: element, upTo: window))
+                        : []
+                    let target = QuickReadHighlightTarget(element: element, value: full, range: original,
+                                                          clipElements: clips, indexOffset: sharedOffset)
+                    return (mapped, QuickReadHighlightSource.capture(window: window, document: element, pid: pid,
+                                                                     targets: [block.blockId: target], originalRange: mapped.sourceSpans[0]))
+                }
+            }
+        }
+        if let m = markers ?? axRawAttr(element, "AXSelectedTextMarkerRange") {
+            let host = (axString(element, kAXRoleAttribute) == "AXWebArea")
+                ? element
+                : (window.flatMap { findShallowWebArea($0, maxDepth: 12, budget: 200) } ?? element)
+            return webSelectionSource(text: text, webArea: host, window: window, pid: pid, markers: m,
+                                      block: block, unverified: unverified)
+        }
+        return (block, unverified())
     }
 
     private func sourceRanges(_ blocks: [ExtractedBlock]) -> [String: NSRange] {
@@ -1544,7 +2053,7 @@ public final class AXExtractor {
 
         // Re-check selection on AXWebArea after waking Electron AX
         if selectionText.isEmpty, let win = windowEl {
-            if let webArea = findShallowWebArea(win, maxDepth: 10, budget: 200) {
+            if let webArea = findShallowWebArea(win, maxDepth: 12, budget: 200) {
                 let lateSelection = (readSelectedText(from: webArea) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !lateSelection.isEmpty {
                     selectionText = lateSelection
@@ -1553,6 +2062,8 @@ public final class AXExtractor {
             }
         }
 
+        let resolvedMarkers = snapshot.capturedSelectionMarkers ?? anchorElement.flatMap { axRawAttr($0, "AXSelectedTextMarkerRange") }
+
         if !selectionText.isEmpty && privacy.sourceOrigin == .unknown { privacy = QuickReadSourcePrivacy(.axSelection) }
 
         // Mode: Read Selection — NEVER silently fall back to clipboard!
@@ -1560,7 +2071,8 @@ public final class AXExtractor {
             if !selectionText.isEmpty {
                 let source = privacy.sourceOrigin == .axSelection
                     ? selectionSource(text: selectionText, element: anchorElement, window: windowEl, pid: snapshot.pid,
-                                      range: snapshot.capturedSelectionRange ?? anchorElement.flatMap(selectedRange))
+                                      range: snapshot.capturedSelectionRange ?? anchorElement.flatMap(selectedRange),
+                                      markers: resolvedMarkers)
                     : (block: ExtractedBlock(kind: .paragraph, text: selectionText), follow: nil)
                 var payload = QuickReadTriggerPayload(
                     requestId: snapshot.requestId,
@@ -1645,7 +2157,9 @@ public final class AXExtractor {
 
         // Try extracting structured main content by app-specific strategy
         let contentPrivacy = QuickReadSourcePrivacy(.axMainContent, parent: privacy.sourceOrigin == .unknown ? nil : privacy)
-        let (preceding, following) = readSelectionContext(from: anchorElement, capturedRange: snapshot.capturedSelectionRange)
+        let (preceding, following) = readSelectionContext(from: anchorElement,
+                                                          capturedRange: snapshot.capturedSelectionRange,
+                                                          capturedMarkers: resolvedMarkers)
         let extracted: (output: AXExtractionOutput, extractorName: String)?
 
         if snapshot.bundleId == "com.google.antigravity" {
@@ -1655,7 +2169,9 @@ public final class AXExtractor {
         } else if snapshot.bundleId == "com.deepseek.dsh" {
             extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: contentPrivacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "deepseek_harness_ax")
         } else {
-            extracted = (extractGenericApp(win: win, anchor: anchorElement, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "generic_ax")
+            extracted = (extractGenericApp(win: win, anchor: anchorElement, selectionText: selectionText,
+                                           capturedRange: snapshot.capturedSelectionRange, capturedMarkers: resolvedMarkers,
+                                           preceding: preceding, following: following, deadline: deadline), "generic_ax")
         }
 
         guard let res = extracted else {
@@ -1681,7 +2197,8 @@ public final class AXExtractor {
             if !selectionText.isEmpty {
                 let source = privacy.sourceOrigin == .axSelection
                     ? selectionSource(text: selectionText, element: anchorElement, window: win, pid: snapshot.pid,
-                                      range: snapshot.capturedSelectionRange ?? anchorElement.flatMap(selectedRange))
+                                      range: snapshot.capturedSelectionRange ?? anchorElement.flatMap(selectedRange),
+                                      markers: resolvedMarkers)
                     : (block: ExtractedBlock(kind: .paragraph, text: selectionText), follow: nil)
                 var payload = QuickReadTriggerPayload(
                     requestId: snapshot.requestId,
@@ -1729,13 +2246,19 @@ public final class AXExtractor {
             confidence: res.output.confidence
         )
         if explicitServiceText == nil, let follow = res.output.followSource {
-            if selectionText.isEmpty || res.output.blocks.first?.sourceSpans.first.flatMap({ follow.targets[$0.blockId] }).map({ target in
-                anchorElement.map { CFEqual($0, target.element) } ?? false
-            }) == true {
-                payload.followSource = follow
-            } else {
-                payload.followSource = follow.withoutHighlighting()
-            }
+            let firstTarget = res.output.blocks.first?.sourceSpans.first.flatMap { follow.targets[$0.blockId] }
+            let matchesAnchor: Bool = {
+                if selectionText.isEmpty { return true }
+                guard let target = firstTarget else { return false }
+                if let anchor = anchorElement {
+                    if CFEqual(anchor, target.element) || CFEqual(anchor, follow.document) { return true }
+                    if target.clipElements.contains(where: { CFEqual(anchor, $0) }) { return true }
+                    if isAncestor(anchor, of: target.element, maxHops: 48) { return true }
+                }
+                if let resolved = res.output.resolvedAnchorElement, CFEqual(resolved, target.element) { return true }
+                return false
+            }()
+            payload.followSource = matchesAnchor ? follow : follow.withoutHighlighting()
         }
         return payload
     }
@@ -1996,25 +2519,309 @@ public final class AXExtractor {
         )
     }
 
+    private func isAncestor(_ ancestor: AXUIElement, of descendant: AXUIElement, maxHops: Int = 48) -> Bool {
+        var cur: AXUIElement? = descendant
+        for _ in 0..<maxHops {
+            guard let node = cur else { return false }
+            if CFEqual(node, ancestor) { return true }
+            cur = axElement(node, kAXParentAttribute)
+        }
+        return false
+    }
+
+    private func findMainLayoutArea(_ win: AXUIElement, maxDepth: Int = 10, budget: Int = 150, deadline: Date) -> AXUIElement? {
+        var queue: [(AXUIElement, Int)] = [(win, 0)]
+        var index = 0
+        while index < queue.count && Date() < deadline {
+            let (el, depth) = queue[index]
+            index += 1
+            let role = axString(el, kAXRoleAttribute) ?? ""
+            if role == "AXTabGroup" { continue }
+            if role == "AXLayoutArea", let frame = axFrame(el), frame.width >= 400 {
+                return el
+            }
+            if depth < maxDepth, queue.count < budget, let children = axChildren(el) {
+                queue.append(contentsOf: children.prefix(budget - queue.count).map { ($0, depth + 1) })
+            }
+        }
+        return nil
+    }
+
+    private func findWordPageAnchor(in page: AXUIElement, selectionText: String) -> (el: AXUIElement, shared: [AXUIElement], priority: Int)? {
+        var queue = [page]
+        var idx = 0
+        var fallbackBody: (AXUIElement, [AXUIElement], Int)?
+        while idx < queue.count && idx < 40 {
+            let cur = queue[idx]
+            idx += 1
+            if axString(cur, kAXRoleAttribute) == "AXTextArea" {
+                let desc = axString(cur, kAXDescriptionAttribute) ?? ""
+                if !desc.contains("页眉") && !desc.contains("页脚"),
+                   let shared = axRawAttr(cur, "AXSharedTextUIElements") as? [AXUIElement], shared.count > 1 {
+                    let sel = (readSelectedText(from: cur) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !sel.isEmpty && (selectionText.isEmpty || sel.contains(selectionText) || selectionText.contains(sel)) {
+                        return (cur, shared, 3)
+                    }
+                    if let sr = selectedRange(from: cur), sr.location >= 0, sr.location < Int.max / 2 {
+                        return (cur, shared, 2)
+                    }
+                    if !selectionText.isEmpty, let val = axString(cur, kAXValueAttribute), val.contains(selectionText) {
+                        fallbackBody = fallbackBody ?? (cur, shared, 1)
+                    } else if selectionText.isEmpty, let val = axString(cur, kAXValueAttribute), !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fallbackBody = fallbackBody ?? (cur, shared, 0)
+                    }
+                }
+            }
+            queue.append(contentsOf: axChildren(cur) ?? [])
+        }
+        return fallbackBody
+    }
+
+    private func extractSharedTextFlow(
+        win: AXUIElement,
+        anchor: AXUIElement?,
+        selectionText: String,
+        capturedRange: CFRange?,
+        deadline: Date
+    ) -> AXExtractionOutput? {
+        var targetAnchor: AXUIElement?
+        var sharedEls: [AXUIElement] = []
+        var layoutArea: AXUIElement?
+
+        if let anchor, let shared = axRawAttr(anchor, "AXSharedTextUIElements") as? [AXUIElement], shared.count > 1 {
+            let val = axString(anchor, kAXValueAttribute) ?? ""
+            if selectionText.isEmpty || val.contains(selectionText) || (readSelectedText(from: anchor)?.isEmpty == false) {
+                targetAnchor = anchor
+                sharedEls = shared
+            }
+        }
+        if targetAnchor == nil, let layout = findMainLayoutArea(win, deadline: deadline) {
+            layoutArea = layout
+            let visiblePages = (axRawAttr(layout, kAXVisibleChildrenAttribute) as? [AXUIElement]) ?? []
+            let allPages = axChildren(layout) ?? []
+            var seenPages: [AXUIElement] = []
+            for p in visiblePages + Array(allPages.prefix(25)) {
+                if !seenPages.contains(where: { CFEqual($0, p) }) { seenPages.append(p) }
+            }
+            var best: (el: AXUIElement, shared: [AXUIElement], priority: Int)?
+            for page in seenPages {
+                if Date() >= deadline { break }
+                if let cand = findWordPageAnchor(in: page, selectionText: selectionText) {
+                    if cand.priority >= 2 { best = cand; break }
+                    if best == nil || cand.priority > best!.priority { best = cand }
+                }
+            }
+            if best == nil && allPages.count > 25 {
+                for page in allPages.dropFirst(25) {
+                    if Date() >= deadline { break }
+                    if let cand = findWordPageAnchor(in: page, selectionText: selectionText) {
+                        if cand.priority >= 2 { best = cand; break }
+                        if best == nil || cand.priority > best!.priority { best = cand }
+                    }
+                }
+            }
+            if let best {
+                targetAnchor = best.el
+                sharedEls = best.shared
+            }
+        }
+        guard let anchorEl = targetAnchor,
+              let anchorIndex = sharedEls.firstIndex(where: { CFEqual($0, anchorEl) }) else {
+            return nil
+        }
+
+        let effectiveRange = selectedRange(from: anchorEl) ?? capturedRange
+        let effectiveSelection = selectionText.isEmpty
+            ? (readSelectedText(from: anchorEl) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectionText
+
+        let maxChars = 24_000
+        var segments: [AXExtractionRules.SharedTextSegment] = []
+        var infoMap: [String: (el: AXUIElement, value: String, sharedLocation: Int)] = [:]
+        var fromAnchorChars = 0
+        var stoppedEarlyWithMore = false
+
+        for idx in anchorIndex..<sharedEls.count {
+            if Date() >= deadline && !segments.isEmpty {
+                stoppedEarlyWithMore = true
+                break
+            }
+            let el = sharedEls[idx]
+            AXUIElementSetMessagingTimeout(el, 0.25)
+            let val = axString(el, kAXValueAttribute) ?? ""
+            let sharedLoc = sharedCharacterRange(for: el)?.location ?? 0
+            let id = "shared-\(idx)"
+            segments.append(AXExtractionRules.SharedTextSegment(id: id, value: val, sharedLocation: sharedLoc))
+            infoMap[id] = (el, val, sharedLoc)
+
+            if idx == anchorIndex {
+                let estOffset: Int
+                if let sr = effectiveRange, sr.location >= 0, sr.location < Int.max / 2 {
+                    estOffset = min(max(0, sr.location - sharedLoc), val.utf16.count)
+                } else {
+                    estOffset = 0
+                }
+                fromAnchorChars += max(0, val.utf16.count - estOffset)
+            } else {
+                fromAnchorChars += val.utf16.count
+            }
+
+            if fromAnchorChars > maxChars && idx + 1 < sharedEls.count {
+                stoppedEarlyWithMore = true
+                break
+            }
+        }
+
+        let res = AXExtractionRules.extractSharedTextSegments(
+            segments: segments,
+            anchorIndex: 0,
+            selectedRange: effectiveRange,
+            selectedText: effectiveSelection,
+            maxUtf16Chars: maxChars
+        )
+        guard res.matchedAnchor else { return nil }
+        if res.blocks.isEmpty {
+            return AXExtractionOutput(blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil,
+                                      partialWarning: false, confidence: "low", candidates: nil)
+        }
+
+        var docEl: AXUIElement = layoutArea ?? anchorEl
+        var scrollEl: AXUIElement?
+        var cur: AXUIElement? = anchorEl
+        for _ in 0..<12 {
+            guard let node = cur else { break }
+            let role = axString(node, kAXRoleAttribute) ?? ""
+            if layoutArea == nil && role == "AXLayoutArea" { docEl = node }
+            if role == kAXScrollAreaRole { scrollEl = node; break }
+            if role == "AXWindow" { break }
+            cur = axElement(node, kAXParentAttribute)
+        }
+
+        let docHasWindow = axElement(docEl, kAXWindowAttribute).map { CFEqual($0, win) } ?? false
+        var targets: [String: QuickReadHighlightTarget] = [:]
+        for block in res.blocks {
+            guard let start = block.startUtf16, let end = block.endUtf16, end > start,
+                  let info = infoMap[block.blockId] else { continue }
+            let elemHasWindow = axElement(info.el, kAXWindowAttribute).map { CFEqual($0, win) } ?? false
+            let clips = (docHasWindow && elemHasWindow) ? (scrollEl.map { [$0] } ?? []) : []
+            targets[block.blockId] = QuickReadHighlightTarget(
+                element: info.el,
+                value: info.value,
+                range: NSRange(location: start, length: end - start),
+                clipElements: clips,
+                indexOffset: info.sharedLocation
+            )
+        }
+        var pid: pid_t = 0
+        AXUIElementGetPid(win, &pid)
+        let firstSpan = res.blocks.first?.sourceSpans.first ?? QuickReadSourceSpan(blockId: "shared-\(anchorIndex)", startUtf16: nil, endUtf16: nil)
+        let source = QuickReadHighlightSource.capture(window: win, document: docEl, pid: pid, targets: targets, originalRange: firstSpan)
+        return AXExtractionOutput(
+            blocks: res.blocks,
+            slicedText: res.blocks.map(\.text).joined(separator: "\n"),
+            hasNextReply: false,
+            nextReplyKey: nil,
+            partialWarning: res.truncated || stoppedEarlyWithMore,
+            confidence: "high",
+            candidates: nil,
+            followSource: source,
+            resolvedAnchorElement: anchorEl
+        )
+    }
+
+    private func webMarkerTailFallback(
+        webArea: AXUIElement,
+        container: AXUIElement?,
+        startMarker: AnyObject,
+        selectionText: String
+    ) -> (blocks: [ExtractedBlock], truncated: Bool)? {
+        let containerEnd = container.flatMap { cont -> AnyObject? in
+            if CFEqual(cont, webArea) { return nil }
+            return axParameter(webArea, "AXTextMarkerRangeForUIElement", cont)
+                .flatMap { markerEdge(webArea, markers: $0, isStart: false) }
+        }
+        guard let endMarker = containerEnd ?? axRawAttr(webArea, "AXEndTextMarker"),
+              let tailRange = axParameter(webArea, "AXTextMarkerRangeForUnorderedTextMarkers", [startMarker, endMarker] as CFArray),
+              let raw = axParameter(webArea, "AXStringForTextMarkerRange", tailRange) as? String else {
+            return nil
+        }
+        var body = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return nil }
+        let needle = selectionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !needle.isEmpty && !body.hasPrefix(needle) {
+            let ns = body as NSString
+            let searchLim = min(ns.length, needle.utf16.count + 256)
+            let hit = ns.range(of: needle, options: [], range: NSRange(location: 0, length: searchLim))
+            if hit.location != NSNotFound {
+                body = AXExtractionRules.safeSubstringUtf16(body, location: hit.location, length: ns.length - hit.location)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let maxChars = 24_000
+        let truncated = body.utf16.count > maxChars
+        if truncated {
+            body = AXExtractionRules.truncateUtf16Boundary(body, maxUtf16: maxChars)
+        }
+        let lines = body.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+        let blocks = lines.map { ExtractedBlock(kind: .paragraph, text: $0) }
+        return (blocks, truncated)
+    }
+
     private func extractGenericApp(
         win: AXUIElement,
         anchor: AXUIElement?,
         selectionText: String,
+        capturedRange: CFRange? = nil,
+        capturedMarkers: AnyObject? = nil,
         preceding: String?,
         following: String?,
         deadline: Date
     ) -> AXExtractionOutput {
-        // Fast path for native text views (Notes / TextEdit): AXSelectedTextRange directly!
-        if let el = anchor, let role = axString(el, kAXRoleAttribute), ["AXTextArea", "AXTextField", "AXStaticText"].contains(role) {
-            if let full = axString(el, kAXValueAttribute), !full.isEmpty {
+        // 1. Word / shared-text multi-page layout extraction
+        if let sharedOutput = extractSharedTextFlow(
+            win: win,
+            anchor: anchor,
+            selectionText: selectionText,
+            capturedRange: capturedRange,
+            deadline: deadline
+        ) {
+            return sharedOutput
+        }
+
+        // Resolve web start marker & leaf element when anchor is AXWebArea or holds marker range
+        let markers = capturedMarkers ?? anchor.flatMap { axRawAttr($0, "AXSelectedTextMarkerRange") }
+        let shallowWeb = (anchor.flatMap { axString($0, kAXRoleAttribute) == "AXWebArea" ? $0 : nil })
+            ?? findShallowWebArea(win, maxDepth: 12, budget: 200, deadline: deadline)
+        var leafAnchor = anchor
+        var webStartMarker: AnyObject?
+        if let m = markers, let host = shallowWeb ?? anchor {
+            if let sm = markerEdge(host, markers: m, isStart: true) {
+                webStartMarker = sm
+                if let rawEl = axParameter(host, "AXUIElementForTextMarker", sm),
+                   CFGetTypeID(rawEl) == AXUIElementGetTypeID() {
+                    let resolved = normalizeWebTextElement(rawEl as! AXUIElement)
+                    if axString(resolved, kAXRoleAttribute) != "AXWebArea" {
+                        leafAnchor = resolved
+                    }
+                }
+            }
+        }
+
+        // 2. Fast path for native text areas / text fields (Notes / TextEdit / single-page editors)
+        if let el = leafAnchor, let role = axString(el, kAXRoleAttribute), ["AXTextArea", "AXTextField"].contains(role) {
+            if let full = axString(el, kAXValueAttribute), !full.isEmpty,
+               selectionText.isEmpty || full.contains(selectionText) {
+                let sharedOffset = sharedCharacterRange(for: el)?.location ?? 0
                 var location = 0
                 var verified = false
-                if let rangeVal = axRawAttr(el, kAXSelectedTextRangeAttribute),
-                   CFGetTypeID(rangeVal as CFTypeRef) == AXValueGetTypeID() {
-                    var cfRange = CFRange(location: 0, length: 0)
-                    if AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 {
-                        location = min(cfRange.location, (full as NSString).length)
-                        verified = cfRange.location == location
+                if let cfRange = selectedRange(from: el) ?? capturedRange, cfRange.location >= 0 {
+                    let rel = (sharedOffset > 0 && cfRange.location >= sharedOffset) ? (cfRange.location - sharedOffset) : cfRange.location
+                    if rel >= 0 && rel <= (full as NSString).length {
+                        location = rel
+                        verified = true
                     }
                 } else if !selectionText.isEmpty {
                     let r = (full as NSString).range(of: selectionText)
@@ -2028,49 +2835,178 @@ public final class AXExtractor {
                         startUtf16: verified ? range.location : nil, endUtf16: verified ? NSMaxRange(range) : nil)
                     var pid: pid_t = 0
                     AXUIElementGetPid(win, &pid)
-                    let targets = verified ? [block.blockId: QuickReadHighlightTarget(element: el, value: full, range: range)] : [:]
+                    let clips = sharedOffset > 0
+                        ? verifiedClipElements(for: el, document: el, window: win, clips: enclosingClipElements(of: el, upTo: win))
+                        : []
+                    let targets = verified ? [block.blockId: QuickReadHighlightTarget(element: el, value: full, range: range, clipElements: clips, indexOffset: sharedOffset)] : [:]
                     let source = QuickReadHighlightSource.capture(window: win, document: el, pid: pid,
                         targets: targets, originalRange: block.sourceSpans[0])
                     return AXExtractionOutput(blocks: [block], slicedText: sliced, hasNextReply: false, nextReplyKey: nil,
-                                              partialWarning: false, confidence: "medium", candidates: nil, followSource: source)
+                                              partialWarning: false, confidence: "medium", candidates: nil,
+                                              followSource: source, resolvedAnchorElement: el)
                 }
             }
         }
 
-        // Structured web / document fallback (`AXLandmarkMain` / `AXDocumentArticle`)
+        // 3. Anchor-scoped web / document extraction (skips preceding sidebars and earlier paragraphs!)
+        if let leaf = leafAnchor, axString(leaf, kAXRoleAttribute) != "AXWindow" {
+            var chain: [(element: AXUIElement, snapshot: AXNodeSnapshot)] = []
+            var cur: AXUIElement? = leaf
+            for _ in 0..<48 {
+                if Date() >= deadline { break }
+                guard let node = cur else { break }
+                let snap = readAXSnapshotNode(node, clips: [], includeChildren: false).snapshot
+                chain.append((node, snap))
+                if snap.role == "AXWindow" || snap.role == "AXApplication" { break }
+                cur = axElement(node, kAXParentAttribute)
+            }
+            let webIdx = chain.firstIndex(where: { $0.snapshot.role == "AXWebArea" })
+            let containerIdx: Int? = {
+                if let webIdx {
+                    return AXExtractionRules.selectWebContainerIndex(ancestors: Array(chain[0...webIdx].map(\.snapshot)))
+                }
+                if let docIdx = chain.firstIndex(where: { ["AXDocumentArticle", "AXLandmarkMain"].contains($0.snapshot.subrole) }) {
+                    return docIdx
+                }
+                return chain.firstIndex(where: {
+                    $0.snapshot.role == "AXScrollArea" && ($0.snapshot.frame == .zero || ($0.snapshot.frame.width >= 300 && $0.snapshot.frame.height >= 180))
+                })
+            }()
+            if let cIdx = containerIdx {
+                let containerEl = chain[cIdx].element
+                let initialClips: [AXUIElement] = chain[cIdx...].dropFirst().reversed().compactMap { entry in
+                    (entry.snapshot.role == kAXScrollAreaRole || entry.snapshot.role == "AXWebArea") ? entry.element : nil
+                }
+                let anchorChain = Array(chain[0...cIdx].reversed().map(\.element))
+                var budget = 4500
+                var didTruncate = false
+                var leafSnapshotId: String?
+                let target = snapshotTreeFromAnchor(
+                    containerEl,
+                    anchorChain: anchorChain,
+                    chainIndex: 0,
+                    leafAnchor: leaf,
+                    leafSnapshotId: &leafSnapshotId,
+                    depth: 0,
+                    maxDepth: 56,
+                    budget: &budget,
+                    deadline: deadline,
+                    didTruncate: &didTruncate,
+                    clips: initialClips
+                )
+                var blocks: [ExtractedBlock] = []
+                var cursor = 0
+                AXExtractionRules.collectBlocks(from: target, into: &blocks, utf16Cursor: &cursor)
+                let preferredIdx = leafSnapshotId.flatMap { aid in
+                    blocks.firstIndex { $0.blockId == aid || $0.sourceSpans.contains { $0.blockId == aid } }
+                }
+                let res = selectionText.isEmpty
+                    ? (blocks, nil as [QuickReadCandidate]?)
+                    : AXExtractionRules.sliceFromAnchor(blocks: blocks, selectedText: selectionText,
+                                                        precedingContext: preceding, followingContext: following,
+                                                        preferredBlockIndex: preferredIdx)
+                let joinedRes = res.0.map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                let onlySelectionReturned = !selectionText.isEmpty && joinedRes == selectionText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if res.1 == nil && (res.0.isEmpty || onlySelectionReturned),
+                   let web = webIdx.map({ chain[$0].element }) ?? shallowWeb,
+                   let sm = webStartMarker ?? axParameter(web, "AXTextMarkerRangeForUIElement", leaf).flatMap({ markerEdge(web, markers: $0, isStart: true) }),
+                   let tail = webMarkerTailFallback(webArea: web, container: containerEl, startMarker: sm, selectionText: selectionText) {
+                    let tailJoined = tail.blocks.map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if res.0.isEmpty || tailJoined.count > joinedRes.count + 2 {
+                        return AXExtractionOutput(
+                            blocks: tail.blocks,
+                            slicedText: tail.blocks.map(\.text).joined(separator: "\n"),
+                            hasNextReply: false,
+                            nextReplyKey: nil,
+                            partialWarning: tail.truncated || didTruncate || budget <= 0,
+                            confidence: "medium",
+                            candidates: nil,
+                            followSource: nil,
+                            resolvedAnchorElement: leaf
+                        )
+                    }
+                }
+                if !res.0.isEmpty || res.1 != nil {
+                    return AXExtractionOutput(
+                        blocks: res.0,
+                        slicedText: res.0.map(\.text).joined(separator: "\n"),
+                        hasNextReply: false,
+                        nextReplyKey: nil,
+                        partialWarning: didTruncate || budget <= 0,
+                        confidence: res.0.isEmpty ? "low" : "medium",
+                        candidates: res.1,
+                        followSource: structuredSource(target, win: win, blocks: res.0, targets: structuredTargets(target, blocks: res.0)),
+                        resolvedAnchorElement: leaf
+                    )
+                }
+            }
+        }
+
+        // 4. Structured web / document fallback across whole web area or window
         var budget = 3500
         var didTruncate = false
-        let root = snapshotTree(win, depth: 0, maxDepth: 56, budget: &budget, deadline: deadline, didTruncate: &didTruncate)
-        let article = findLandmarkContainer(in: root, subroles: ["AXLandmarkMain", "AXDocumentArticle"])
+        let scanRootEl = shallowWeb ?? win
+        let root = snapshotTree(scanRootEl, depth: 0, maxDepth: 56, budget: &budget, deadline: deadline, didTruncate: &didTruncate)
+        let article = AXExtractionRules.selectBestLandmark(in: root, subroles: ["AXLandmarkMain", "AXDocumentArticle"], selectionText: selectionText)
             ?? findMainTranscriptContainer(in: root, bundleId: "", selectionText: selectionText)
+            ?? (shallowWeb != nil ? root : nil)
 
-        guard let target = article else {
-            return AXExtractionOutput(blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil, partialWarning: budget <= 0, confidence: "low", candidates: nil)
+        if let target = article {
+            var blocks: [ExtractedBlock] = []
+            var cursor = 0
+            AXExtractionRules.collectBlocks(from: target, into: &blocks, utf16Cursor: &cursor)
+            let res = selectionText.isEmpty
+                ? (blocks, nil as [QuickReadCandidate]?)
+                : AXExtractionRules.sliceFromAnchor(blocks: blocks, selectedText: selectionText, precedingContext: preceding, followingContext: following)
+            if !res.0.isEmpty || res.1 != nil {
+                return AXExtractionOutput(
+                    blocks: res.0,
+                    slicedText: res.0.map(\.text).joined(separator: "\n"),
+                    hasNextReply: false,
+                    nextReplyKey: nil,
+                    partialWarning: didTruncate || budget <= 0,
+                    confidence: res.0.isEmpty ? "low" : "medium",
+                    candidates: res.1,
+                    followSource: structuredSource(target, win: win, blocks: res.0, targets: structuredTargets(target, blocks: res.0)),
+                    resolvedAnchorElement: leafAnchor
+                )
+            }
         }
-        var blocks: [ExtractedBlock] = []
-        var cursor = 0
-        AXExtractionRules.collectBlocks(from: target, into: &blocks, utf16Cursor: &cursor)
-        let res = selectionText.isEmpty
-            ? (blocks, nil as [QuickReadCandidate]?)
-            : AXExtractionRules.sliceFromAnchor(blocks: blocks, selectedText: selectionText, precedingContext: preceding, followingContext: following)
-        return AXExtractionOutput(
-            blocks: res.0,
-            slicedText: res.0.map(\.text).joined(separator: "\n"),
-            hasNextReply: false,
-            nextReplyKey: nil,
-            partialWarning: budget <= 0,
-            confidence: res.0.isEmpty ? "low" : "medium",
-            candidates: res.1,
-            followSource: structuredSource(target, win: win, blocks: res.0, targets: structuredTargets(target, blocks: res.0))
-        )
-    }
 
-    private func findLandmarkContainer(in node: AXNodeSnapshot, subroles: Set<String>) -> AXNodeSnapshot? {
-        if subroles.contains(node.subrole) { return node }
-        for c in node.children {
-            if let hit = findLandmarkContainer(in: c, subroles: subroles) { return hit }
+        if let web = shallowWeb, let sm = webStartMarker,
+           let tail = webMarkerTailFallback(webArea: web, container: nil, startMarker: sm, selectionText: selectionText) {
+            return AXExtractionOutput(
+                blocks: tail.blocks,
+                slicedText: tail.blocks.map(\.text).joined(separator: "\n"),
+                hasNextReply: false,
+                nextReplyKey: nil,
+                partialWarning: tail.truncated,
+                confidence: "medium",
+                candidates: nil,
+                followSource: nil,
+                resolvedAnchorElement: leafAnchor
+            )
         }
-        return nil
+
+        // Last resort: single AXStaticText anchor ONLY if it contains text beyond selectionText
+        if let el = leafAnchor, axString(el, kAXRoleAttribute) == "AXStaticText",
+           let full = axString(el, kAXValueAttribute), !full.isEmpty {
+            let trimmedFull = full.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedFull.count > selectionText.count {
+                let block = ExtractedBlock(kind: .paragraph, text: trimmedFull)
+                let res = selectionText.isEmpty
+                    ? ([block], nil as [QuickReadCandidate]?)
+                    : AXExtractionRules.sliceFromAnchor(blocks: [block], selectedText: selectionText, precedingContext: preceding, followingContext: following)
+                if !res.0.isEmpty {
+                    return AXExtractionOutput(blocks: res.0, slicedText: res.0.map(\.text).joined(separator: "\n"),
+                                              hasNextReply: false, nextReplyKey: nil, partialWarning: true,
+                                              confidence: "low", candidates: res.1, resolvedAnchorElement: el)
+                }
+            }
+        }
+
+        return AXExtractionOutput(blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil,
+                                  partialWarning: budget <= 0, confidence: "low", candidates: nil)
     }
 
     /// Scores candidate containers structurally (landmarks, scroll classes, text volume,
@@ -2090,6 +3026,7 @@ public final class AXExtractor {
 
             let cls = node.domClasses.joined(separator: " ")
             let isScrollable = cls.contains("overflow-y-auto") || cls.contains("thread-scroll-con") || cls.contains("scrollContainer") || node.role == "AXScrollArea"
+                || AXExtractionRules.isScrollableWebContainer(role: node.role, subrole: node.subrole, domClasses: node.domClasses, frame: node.frame)
             let isMainLandmark = node.subrole == "AXLandmarkMain" || node.subrole == "AXDocumentArticle"
 
             if isScrollable || isMainLandmark {
@@ -2132,28 +3069,23 @@ public final class AXExtractor {
 
     // MARK: - Live AXUIElement Helpers
 
-    private func snapshotTree(_ el: AXUIElement, depth: Int, maxDepth: Int, budget: inout Int, deadline: Date, didTruncate: inout Bool, clips: [AXUIElement] = []) -> AXNodeSnapshot {
-        if budget <= 0 || depth > maxDepth || Date() >= deadline {
-            didTruncate = true
-            return AXNodeSnapshot(role: "AXGroup")
-        }
-        budget -= 1
-
-        let attrs: [String] = [
-            kAXRoleAttribute,
-            kAXSubroleAttribute,
-            kAXTitleAttribute,
-            kAXDescriptionAttribute,
-            kAXValueAttribute,
-            "AXDOMClassList",
-            kAXPositionAttribute,
-            kAXSizeAttribute,
-            kAXChildrenAttribute,
-        ]
+    private func readAXSnapshotNode(
+        _ el: AXUIElement,
+        clips: [AXUIElement],
+        includeChildren: Bool = true
+    ) -> (snapshot: AXNodeSnapshot, rawChildren: [AXUIElement], skipRecurse: Bool) {
+        let attrs: [String] = includeChildren
+            ? [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+               kAXValueAttribute, "AXDOMClassList", kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute]
+            : [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+               kAXValueAttribute, "AXDOMClassList", kAXPositionAttribute, kAXSizeAttribute]
         var valuesRef: CFArray?
         let err = AXUIElementCopyMultipleAttributeValues(el, attrs as CFArray, [], &valuesRef)
         guard err == .success, let arr = valuesRef as? [Any] else {
-            return AXNodeSnapshot(role: axString(el, kAXRoleAttribute) ?? "AXGroup")
+            var snap = AXNodeSnapshot(role: axString(el, kAXRoleAttribute) ?? "AXGroup")
+            snap.element = el
+            snap.clipElements = clips
+            return (snap, [], true)
         }
 
         let role = (arr.count > 0 ? arr[0] as? String : nil) ?? ""
@@ -2175,25 +3107,12 @@ public final class AXExtractor {
         let isSecure = subrole == "AXSecureTextField"
         let isEditable = role == "AXTextField" || role == "AXComboBox" || role == "AXSearchField"
             || (role == "AXTextArea" && isElementEditable(el))
-
-        let childClips = role == kAXScrollAreaRole || role == "AXWebArea" ? clips + [el] : clips
-        var children: [AXNodeSnapshot] = []
         let skipRecurse = isSecure
             || role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton"
             || role == "AXCheckBox" || role == "AXRadioButton" || role == "AXListMarker"
             || subrole == "AXLandmarkNavigation" || subrole == "AXLandmarkBanner" || subrole == "AXLandmarkComplementary"
 
-        if !skipRecurse && arr.count > 8, let rawChildren = arr[8] as? [AXUIElement] {
-            children.reserveCapacity(rawChildren.count)
-            for childEl in rawChildren {
-                if budget <= 0 || Date() >= deadline {
-                    didTruncate = true
-                    break
-                }
-                children.append(snapshotTree(childEl, depth: depth + 1, maxDepth: maxDepth, budget: &budget, deadline: deadline, didTruncate: &didTruncate, clips: childClips))
-            }
-        }
-
+        let rawChildren = (includeChildren && !skipRecurse && arr.count > 8) ? ((arr[8] as? [AXUIElement]) ?? []) : []
         var snapshot = AXNodeSnapshot(
             role: role,
             subrole: subrole,
@@ -2204,10 +3123,92 @@ public final class AXExtractor {
             frame: CGRect(origin: pt, size: sz),
             isEditable: isEditable,
             isSecure: isSecure,
-            children: children
+            children: []
         )
         snapshot.element = el
         snapshot.clipElements = clips
+        return (snapshot, rawChildren, skipRecurse)
+    }
+
+    private func snapshotTreeFromAnchor(
+        _ el: AXUIElement,
+        anchorChain: [AXUIElement],
+        chainIndex: Int?,
+        leafAnchor: AXUIElement,
+        leafSnapshotId: inout String?,
+        depth: Int,
+        maxDepth: Int,
+        budget: inout Int,
+        deadline: Date,
+        didTruncate: inout Bool,
+        clips: [AXUIElement] = []
+    ) -> AXNodeSnapshot {
+        if budget <= 0 || depth > maxDepth || Date() >= deadline {
+            didTruncate = true
+            return AXNodeSnapshot(role: "AXGroup")
+        }
+        budget -= 1
+        let parsed = readAXSnapshotNode(el, clips: clips)
+        var snapshot = parsed.snapshot
+        if CFEqual(el, leafAnchor) {
+            leafSnapshotId = snapshot.id
+        }
+        guard !parsed.skipRecurse, !parsed.rawChildren.isEmpty else { return snapshot }
+
+        let childClips = (snapshot.role == kAXScrollAreaRole || snapshot.role == "AXWebArea") ? clips + [el] : clips
+        var startIdx = 0
+        var activeChainIdx: Int?
+        if let ci = chainIndex, ci + 1 < anchorChain.count {
+            let nextTarget = anchorChain[ci + 1]
+            if let found = parsed.rawChildren.firstIndex(where: { CFEqual($0, nextTarget) }) {
+                startIdx = found
+                activeChainIdx = ci + 1
+            }
+        }
+        snapshot.children.reserveCapacity(max(0, parsed.rawChildren.count - startIdx))
+        for idx in startIdx..<parsed.rawChildren.count {
+            if budget <= 0 || Date() >= deadline {
+                didTruncate = true
+                break
+            }
+            let childChainIdx = (activeChainIdx != nil && idx == startIdx) ? activeChainIdx : nil
+            snapshot.children.append(snapshotTreeFromAnchor(
+                parsed.rawChildren[idx],
+                anchorChain: anchorChain,
+                chainIndex: childChainIdx,
+                leafAnchor: leafAnchor,
+                leafSnapshotId: &leafSnapshotId,
+                depth: depth + 1,
+                maxDepth: maxDepth,
+                budget: &budget,
+                deadline: deadline,
+                didTruncate: &didTruncate,
+                clips: childClips
+            ))
+        }
+        return snapshot
+    }
+
+    private func snapshotTree(_ el: AXUIElement, depth: Int, maxDepth: Int, budget: inout Int, deadline: Date, didTruncate: inout Bool, clips: [AXUIElement] = []) -> AXNodeSnapshot {
+        if budget <= 0 || depth > maxDepth || Date() >= deadline {
+            didTruncate = true
+            return AXNodeSnapshot(role: "AXGroup")
+        }
+        budget -= 1
+
+        let parsed = readAXSnapshotNode(el, clips: clips)
+        var snapshot = parsed.snapshot
+        if !parsed.skipRecurse && !parsed.rawChildren.isEmpty {
+            let childClips = snapshot.role == kAXScrollAreaRole || snapshot.role == "AXWebArea" ? clips + [el] : clips
+            snapshot.children.reserveCapacity(parsed.rawChildren.count)
+            for childEl in parsed.rawChildren {
+                if budget <= 0 || Date() >= deadline {
+                    didTruncate = true
+                    break
+                }
+                snapshot.children.append(snapshotTree(childEl, depth: depth + 1, maxDepth: maxDepth, budget: &budget, deadline: deadline, didTruncate: &didTruncate, clips: childClips))
+            }
+        }
         return snapshot
     }
 
@@ -2249,18 +3250,47 @@ public final class AXExtractor {
         return AXValueGetValue(raw as! AXValue, .cfRange, &range) ? range : nil
     }
 
-    private func readSelectionContext(from el: AXUIElement?, capturedRange: CFRange? = nil) -> (String?, String?) {
+    private func readWebSelectionContext(host: AXUIElement, markers: AnyObject) -> (String?, String?) {
+        guard let startM = markerEdge(host, markers: markers, isStart: true),
+              let endM = markerEdge(host, markers: markers, isStart: false) else { return (nil, nil) }
+        var pre: String?
+        if let prevStart = axParameter(host, "AXPreviousSentenceStartTextMarkerForTextMarker", startM)
+            ?? axParameter(host, "AXPreviousLineStartTextMarkerForTextMarker", startM),
+           let preRange = axParameter(host, "AXTextMarkerRangeForUnorderedTextMarkers", [prevStart, startM] as CFArray),
+           let s = axParameter(host, "AXStringForTextMarkerRange", preRange) as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { pre = String(trimmed.suffix(24)) }
+        }
+        var post: String?
+        if let nextEnd = axParameter(host, "AXNextSentenceEndTextMarkerForTextMarker", endM)
+            ?? axParameter(host, "AXNextLineEndTextMarkerForTextMarker", endM),
+           let postRange = axParameter(host, "AXTextMarkerRangeForUnorderedTextMarkers", [endM, nextEnd] as CFArray),
+           let s = axParameter(host, "AXStringForTextMarkerRange", postRange) as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { post = String(trimmed.prefix(24)) }
+        }
+        return (pre, post)
+    }
+
+    private func readSelectionContext(from el: AXUIElement?, capturedRange: CFRange? = nil, capturedMarkers: AnyObject? = nil) -> (String?, String?) {
         guard let el = el else { return (nil, nil) }
-        guard let full = axString(el, kAXValueAttribute), !full.isEmpty else { return (nil, nil) }
+        guard let full = axString(el, kAXValueAttribute), !full.isEmpty else {
+            if let m = capturedMarkers ?? axRawAttr(el, "AXSelectedTextMarkerRange") {
+                return readWebSelectionContext(host: el, markers: m)
+            }
+            return (nil, nil)
+        }
         guard let cfRange = capturedRange ?? selectedRange(from: el),
               cfRange.location >= 0, cfRange.length >= 0 else { return (nil, nil) }
+        let sharedOffset = sharedCharacterRange(for: el)?.location ?? 0
+        let localStart = (sharedOffset > 0 && cfRange.location >= sharedOffset) ? (cfRange.location - sharedOffset) : cfRange.location
         let ns = full as NSString
-        guard cfRange.location <= ns.length else { return (nil, nil) }
-        let clampedLen = min(cfRange.length, ns.length - cfRange.location)
-        let preRange = ns.rangeOfComposedCharacterSequences(for: NSRange(location: max(0, cfRange.location - 24), length: min(24, cfRange.location)))
-        let preEnd = min(cfRange.location, preRange.location + preRange.length)
+        guard localStart <= ns.length else { return (nil, nil) }
+        let clampedLen = min(cfRange.length, ns.length - localStart)
+        let preRange = ns.rangeOfComposedCharacterSequences(for: NSRange(location: max(0, localStart - 24), length: min(24, localStart)))
+        let preEnd = min(localStart, preRange.location + preRange.length)
         let pre = preEnd > preRange.location ? ns.substring(with: NSRange(location: preRange.location, length: preEnd - preRange.location)) : ""
-        let postStart = cfRange.location + clampedLen
+        let postStart = localStart + clampedLen
         let rawPostLen = min(24, max(0, ns.length - postStart))
         let post: String
         if rawPostLen > 0 {

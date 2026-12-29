@@ -74,9 +74,9 @@ struct QuickReadHighlightWindow {
         guard frontmost == pid, let index = windows.firstIndex(where: { $0.id == source && $0.pid == pid }) else { return nil }
         let target = windows[index].frame
         for window in windows[..<index] where !overlays.contains(window.id) {
-            if window.pid == ownPid || window.layer > 0 {
+            if !rects.isEmpty {
                 if rects.contains(where: { $0.intersects(window.frame) }) { return nil }
-            } else if target.intersects(window.frame) {
+            } else if window.layer == 0 && window.pid != ownPid && window.frame.contains(target) {
                 return nil
             }
         }
@@ -170,6 +170,17 @@ struct QuickReadHighlightGeometry {
         return rects
     }
 
+    static func translateLineRange(_ globalLine: NSRange, offset: Int, textLength: Int) -> NSRange? {
+        guard offset >= 0, textLength > 0, globalLine.location != NSNotFound, globalLine.length > 0,
+              globalLine.location <= Int.max - globalLine.length else { return nil }
+        let lineStart = globalLine.location
+        let lineEnd = globalLine.location + globalLine.length
+        let start = max(lineStart, offset)
+        let end = min(lineEnd, offset + textLength)
+        guard end > start else { return nil }
+        return NSRange(location: start - offset, length: end - start)
+    }
+
     private static func searchLineEnd(text: NSString, first: NSRange, end: Int, box: CGRect,
                                       bounds: (NSRange) -> CGRect?) -> Int? {
         var low = NSMaxRange(first)
@@ -194,6 +205,7 @@ struct QuickReadHighlightTarget {
     let value: String
     let range: NSRange
     var clipElements: [AXUIElement] = []
+    var indexOffset: Int = 0
 }
 
 struct QuickReadHighlightSource {
@@ -268,6 +280,14 @@ private final class HighlightAXQuery {
         count += 1
         AXUIElementSetMessagingTimeout(element, 0.012)
         return HighlightAX.value(element, attribute)
+    }
+
+    func multiple(_ element: AXUIElement, _ attributes: CFArray) -> [Any]? {
+        guard withinBudget else { return nil }
+        count += 1
+        AXUIElementSetMessagingTimeout(element, 0.012)
+        var values: CFArray?
+        return AXUIElementCopyMultipleAttributeValues(element, attributes, [], &values) == .success ? (values as? [Any]) : nil
     }
 
     func parameter(_ element: AXUIElement, _ attribute: String, _ parameter: CFTypeRef) -> CFTypeRef? {
@@ -550,13 +570,23 @@ final class QuickReadHighlightCoordinator {
             }
             let range = NSRange(location: start, length: end - start)
             guard NSMaxRange(range) <= entry.text.length else { return .sourceChanged }
-            let bounds = { query.bounds(target.element, $0) }
+            let bounds = { (localRange: NSRange) -> CGRect? in
+                query.bounds(target.element, NSRange(location: localRange.location + target.indexOffset, length: localRange.length))
+            }
             guard QuickReadHighlightGeometry.hasVariance(text: entry.text, range: range, bounds: bounds) else {
+                // Offscreen Word pages (1px placeholder) and scrolled-off Chromium nodes may report
+                // dummy uniform bounds temporarily; treat as unavailable without killing monitoring.
+                let offscreenFrame = (HighlightAX.frame(target.element, query.value)?.height ?? 99) <= 2
+                if target.indexOffset > 0 || offscreenFrame { return .unavailable }
                 // Whole-block bounds cannot be used as a clause highlight.
                 return query.withinBudget ? .sourceChanged : .unavailable
             }
             guard let pieces = QuickReadHighlightGeometry.split(text: entry.text, range: range,
-                      line: { query.line(target.element, $0) }, bounds: bounds) else { return .unavailable }
+                      line: { localIdx in
+                          query.line(target.element, localIdx + target.indexOffset).flatMap {
+                              QuickReadHighlightGeometry.translateLineRange($0, offset: target.indexOffset, textLength: entry.text.length)
+                          }
+                      }, bounds: bounds) else { return .unavailable }
             rects += pieces.map { $0.intersection(entry.viewport) }.filter(QuickReadHighlightGeometry.usable)
             guard rects.count <= QuickReadHighlightGeometry.maxRects else { return .unavailable }
         }
@@ -581,16 +611,24 @@ final class QuickReadHighlightCoordinator {
         // Deep Chromium DOMs often expose an AXWindow on the leaf. For a native
         // full-size text area the visible range can be inside a parent scroll area.
         if let targetFrame = HighlightAX.frame(target.element, query.value) { viewport = viewport.intersection(targetFrame) }
-        for _ in 0..<22 {
+        let stepAttrs = [kAXParentAttribute, kAXRoleAttribute] as CFArray
+        for _ in 0..<56 {
             guard QuickReadHighlightGeometry.usable(viewport) else { return nil }
             if CFEqual(cursor, source.window) { return matchedDocument ? viewport : nil }
-            guard let parent = HighlightAX.element(query.value(cursor, kAXParentAttribute)), !CFEqual(cursor, parent) else { return nil }
-            if CFEqual(parent, source.document) { matchedDocument = true }
-            let role = query.value(parent, kAXRoleAttribute) as? String
-            if role == kAXScrollAreaRole || role == "AXWebArea" {
-                guard let clip = HighlightAX.frame(parent, query.value) else { return nil }
-                viewport = viewport.intersection(clip)
+            let step = query.multiple(cursor, stepAttrs)
+            if !CFEqual(cursor, target.element) {
+                let role = (step != nil && step!.count > 1 ? step![1] as? String : nil)
+                    ?? (step == nil ? (query.value(cursor, kAXRoleAttribute) as? String) : nil)
+                if role == kAXScrollAreaRole || role == "AXWebArea" {
+                    guard let clip = HighlightAX.frame(cursor, query.value) else { return nil }
+                    viewport = viewport.intersection(clip)
+                    guard QuickReadHighlightGeometry.usable(viewport) else { return nil }
+                }
             }
+            let parent = (step?.first.flatMap { HighlightAX.element($0 as CFTypeRef) })
+                ?? HighlightAX.element(query.value(cursor, kAXParentAttribute))
+            guard let parent, !CFEqual(cursor, parent) else { return nil }
+            if CFEqual(parent, source.document) { matchedDocument = true }
             cursor = parent
         }
         return nil

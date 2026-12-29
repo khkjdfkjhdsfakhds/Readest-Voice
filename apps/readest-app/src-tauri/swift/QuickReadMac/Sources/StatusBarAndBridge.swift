@@ -439,8 +439,7 @@ private final class QuickReadMacRuntime: NSObject {
             return
         }
         pendingSelection = nil
-        let chat = ["com.google.antigravity", "com.openai.codex", "com.deepseek.dsh"].contains(selection.bundleId)
-        if mode == .selection || !chat || NSRunningApplication(processIdentifier: selection.pid) == nil {
+        if mode == .selection || NSRunningApplication(processIdentifier: selection.pid) == nil {
             let partial = mode == .fromHere
             let payload = QuickReadTriggerPayload(
                 requestId: requestId, mode: mode, sourceKind: .selection,
@@ -458,6 +457,7 @@ private final class QuickReadMacRuntime: NSObject {
                                     selectionBounds: selection.bounds, mouseLocation: selection.cursor,
                                     pasteboardChangeCount: 0, capturedAt: selection.capturedAt)
         source.capturedSelectionRange = selection.selectedRange
+        source.capturedSelectionMarkers = selection.fingerprint.markers
         source.sourcePrivacy = selection.sourcePrivacy
         axExtractor.extractAsync(snapshot: source, mode: mode, clipboardTracker: clipboardTracker, verifyFrontmost: false) { [weak self] payload in
             self?.deliverExtracted(payload)

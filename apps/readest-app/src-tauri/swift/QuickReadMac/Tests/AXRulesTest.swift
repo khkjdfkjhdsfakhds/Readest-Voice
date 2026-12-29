@@ -212,6 +212,89 @@ struct AXRulesTestRunner {
                        "\(nonBrowser) must not force browser/electron wake attribute")
         }
 
-        print("ALL 12 QuickReadMac AXExtractionRules tests PASSED!")
+        // 13. Shared-text multi-page extraction (Word page 76 global offset, emoji, caret, truncation, fallback)
+        let wordPages = [
+            AXExtractionRules.SharedTextSegment(id: "p76", value: "前文跳过。😀这里是第76页起点，继续往后读。", sharedLocation: 46653),
+            AXExtractionRules.SharedTextSegment(id: "p77", value: "   \n  ", sharedLocation: 46677),
+            AXExtractionRules.SharedTextSegment(id: "p78", value: "第78页接着朗读正文内容。", sharedLocation: 46683),
+            AXExtractionRules.SharedTextSegment(id: "p79", value: "第79页末尾补充。", sharedLocation: 46696),
+        ]
+        // Global offset inside p76: "前文跳过。😀" is 7 UTF-16 units (5 + 2), so 46653 + 7 = 46660
+        let wordSelRes = AXExtractionRules.extractSharedTextSegments(
+            segments: wordPages,
+            anchorIndex: 0,
+            selectedRange: CFRange(location: 46660, length: 4),
+            selectedText: "这里是第"
+        )
+        assertTrue(wordSelRes.matchedAnchor && !wordSelRes.truncated, "Word shared range should match cleanly without truncation")
+        assertEq(wordSelRes.blocks.count, 3, "Blank page 77 skipped, pages 76/78/79 emitted")
+        assertEq(wordSelRes.blocks[0].text, "这里是第76页起点，继续往后读。", "Page 76 sliced accurately after emoji")
+        assertEq(wordSelRes.blocks[0].startUtf16, 7, "Local UTF-16 offset accounts for surrogate-pair emoji")
+        assertEq(wordSelRes.blocks[1].text, "第78页接着朗读正文内容。", "Page 78 chained")
+        assertEq(wordSelRes.blocks[2].text, "第79页末尾补充。", "Page 79 chained")
+
+        // Collapsed caret (empty selectedText)
+        let wordCaretRes = AXExtractionRules.extractSharedTextSegments(
+            segments: wordPages,
+            anchorIndex: 0,
+            selectedRange: CFRange(location: 46660, length: 0),
+            selectedText: ""
+        )
+        assertTrue(wordCaretRes.matchedAnchor, "Collapsed caret matches")
+        assertEq(wordCaretRes.blocks.first?.text, "这里是第76页起点，继续往后读。", "Collapsed caret starts from exact caret offset")
+
+        // NSNotFound range fallback via selectedText search
+        let wordNotFoundRes = AXExtractionRules.extractSharedTextSegments(
+            segments: wordPages,
+            anchorIndex: 0,
+            selectedRange: CFRange(location: Int.max, length: 0),
+            selectedText: "第76页起点"
+        )
+        assertTrue(wordNotFoundRes.matchedAnchor, "NSNotFound range falls back to text search")
+        assertEq(wordNotFoundRes.blocks.first?.text, "第76页起点，继续往后读。", "Starts at searched phrase")
+
+        // Max UTF-16 char cap truncation
+        let wordCapRes = AXExtractionRules.extractSharedTextSegments(
+            segments: wordPages,
+            anchorIndex: 0,
+            selectedRange: CFRange(location: 46660, length: 4),
+            selectedText: "这里是第",
+            maxUtf16Chars: 20
+        )
+        assertTrue(wordCapRes.truncated, "Must flag truncated when capped")
+        assertTrue(wordCapRes.blocks.map(\.text).joined().utf16.count <= 20, "Must obey UTF-16 char cap")
+
+        // 14. Web container selection & multi-tab landmark disambiguation (Chrome/FlowUs)
+        let navScroll = AXNodeSnapshot(role: "AXScrollArea", subrole: "AXLandmarkNavigation", frame: CGRect(x: 0, y: 100, width: 320, height: 700))
+        let webScroll = AXNodeSnapshot(role: "AXGroup", domClasses: ["tnXGgG_scroll"], frame: CGRect(x: 308, y: 236, width: 1475, height: 759))
+        let mainLandmark = AXNodeSnapshot(role: "AXGroup", subrole: "AXLandmarkMain", frame: CGRect(x: 308, y: 236, width: 1475, height: 759))
+        let articleLandmark = AXNodeSnapshot(role: "AXGroup", subrole: "AXDocumentArticle", frame: CGRect(x: 320, y: 260, width: 900, height: 600))
+        let webArea = AXNodeSnapshot(role: "AXWebArea", frame: CGRect(x: 0, y: 152, width: 1920, height: 843))
+        let leafNode = AXNodeSnapshot(role: "AXStaticText", value: "正文句子")
+
+        assertEq(AXExtractionRules.selectWebContainerIndex(ancestors: [leafNode, articleLandmark, mainLandmark, webScroll, webArea]), 1, "Article wins over main/scroll/webArea")
+        assertEq(AXExtractionRules.selectWebContainerIndex(ancestors: [leafNode, mainLandmark, webScroll, webArea]), 1, "Main wins over hashed scroll/webArea")
+        assertEq(AXExtractionRules.selectWebContainerIndex(ancestors: [leafNode, webScroll, webArea]), 1, "Hashed scroll container tnXGgG_scroll wins over webArea")
+        assertEq(AXExtractionRules.selectWebContainerIndex(ancestors: [leafNode, navScroll, webArea]), 2, "Navigation scroll area must NOT be picked over webArea")
+
+        let tab1 = AXNodeSnapshot(id: "tab1", role: "AXGroup", subrole: "AXLandmarkMain", frame: CGRect(x: 0, y: 66, width: 1920, height: 931), children: [
+            AXNodeSnapshot(role: "AXStaticText", value: "第一页标签内容，与当前选区无关。")
+        ])
+        let tab2 = AXNodeSnapshot(id: "tab2", role: "AXGroup", subrole: "AXLandmarkMain", frame: CGRect(x: 0, y: 66, width: 1920, height: 931), children: [
+            AXNodeSnapshot(role: "AXStaticText", value: "目标标签页里的选中句子，后文还有很多内容。")
+        ])
+        let flowUsRoot = AXNodeSnapshot(role: "AXWebArea", children: [tab1, tab2])
+        assertEq(AXExtractionRules.selectBestLandmark(in: flowUsRoot, subroles: ["AXLandmarkMain", "AXDocumentArticle"], selectionText: "目标标签页里的选中句子")?.id,
+                 "tab2", "Multi-tab landmark selection must pick the tab containing selectionText")
+
+        // 15. Leaf non-editable AXTextArea collected as block
+        var nonEditBlocks: [ExtractedBlock] = []
+        var nonEditCursor = 0
+        AXExtractionRules.collectBlocks(from: AXNodeSnapshot(role: "AXTextArea", value: "单页只读文档正文", isEditable: false),
+                                        into: &nonEditBlocks, utf16Cursor: &nonEditCursor)
+        assertEq(nonEditBlocks.count, 1, "Non-editable leaf AXTextArea must be collected")
+        assertEq(nonEditBlocks[0].text, "单页只读文档正文", "Non-editable AXTextArea text preserved")
+
+        print("ALL 15 QuickReadMac AXExtractionRules tests PASSED!")
     }
 }
