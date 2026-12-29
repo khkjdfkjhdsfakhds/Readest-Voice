@@ -223,7 +223,7 @@ extension AXExtractionRules {
 
         if firstRect.minY >= thresholdY {
             guard sampleRects.allSatisfy({ $0.rect.minY >= thresholdY }) else { return .nonMonotonic }
-            return .split(offsetUtf16: firstRange.location)
+            return .split(offsetUtf16: 0)
         }
         if lastRect.minY < thresholdY {
             guard sampleRects.allSatisfy({ $0.rect.minY < thresholdY }) else { return .nonMonotonic }

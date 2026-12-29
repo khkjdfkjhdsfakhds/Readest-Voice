@@ -42,10 +42,6 @@ public extension AXExtractionRules {
         }
         return []
     }
-
-    static func accessibilityWakeAttribute(for bundleId: String) -> String? {
-        accessibilityWakeAttributes(for: bundleId).first
-    }
 }
 
 public enum AXWakeAttemptPriority: Int, Comparable, Equatable {
@@ -348,7 +344,7 @@ public final class AXWakeController {
     }
 
     public func toolbarOnAccess(pid: pid_t, bundleId: String) {
-        scheduleBackgroundWake(pid: pid, bundleId: bundleId, priority: .prewarm, budget: 0.45)
+        prewarmSelection(pid: pid, bundleId: bundleId)
     }
 
     public func scheduleRuntimeRewake(pid: pid_t, bundleId: String) {

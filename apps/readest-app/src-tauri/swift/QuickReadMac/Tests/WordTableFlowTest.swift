@@ -172,7 +172,7 @@ struct WordTableFlowTest {
             sharedLocation: 100,
             tableFrame: CGRect(x: 40, y: 40, width: 400, height: 60)
         ) { _ in CGRect(x: 40, y: 120, width: 10, height: 16) }
-        assertEq(topOffset, 3, "Table at top returns first measurable composed character offset")
+        assertEq(topOffset, 0, "Table at top returns 0 so leading whitespace does not precede table")
 
         // Table at very bottom of page (all measurable chars < maxY - 2)
         let bottomOffset = AXExtractionRules.findPostTableBodyOffset(
@@ -358,6 +358,25 @@ struct WordTableFlowTest {
             "表C第二格",
             "正文D末尾。",
         ], "Single-page body anchor interleaves tables in reading order")
+
+        // Body anchor at offset 0 in leading whitespace below a top-of-page Table A must NOT prepend Table A!
+        let leadingWhitespacePage = AXExtractionRules.WordPageLayout(
+            pageId: "p-top-table",
+            tables: [tableX], // frame y: 40..80 (maxY = 80 -> threshold 78)
+            body: AXExtractionRules.WordSharedBodySegment(
+                id: "body-leading-ws",
+                value: "\n正文第一句。",
+                sharedLocation: 2000,
+                frame: CGRect(x: 40, y: 100, width: 400, height: 100),
+                boundsForGlobalRange: { _ in CGRect(x: 40, y: 110, width: 10, height: 16) } // all measurable chars >= 78
+            )
+        )
+        let leadingWsRes = AXExtractionRules.extractWordTableAndSharedFlow(
+            pages: [leadingWhitespacePage],
+            anchor: .body(pageIndex: 0, selectedRange: CFRange(location: 2000, length: 0), selectedText: "")
+        )
+        assertTrue(leadingWsRes.matchedAnchor && !leadingWsRes.partialWarning, "Body anchor in leading whitespace succeeds")
+        assertEq(leadingWsRes.blocks.map(\.text), ["正文第一句。"], "Body anchor at offset 0 in leading whitespace must NOT prepend above-body tableX")
 
         // Single-page body-only (0 tables, shared.count == 1) continuation
         let soloBodyVal = "前句跳过。这里是单页正文起点。"

@@ -340,14 +340,9 @@ protocol HighlightAXQuerying: AnyObject {
     func markerEdge(_ element: AXUIElement, markers: AnyObject, isStart: Bool) -> AnyObject?
 }
 
-final class HighlightAXQuery: HighlightAXQuerying {
+class HighlightAXQuery: HighlightAXQuerying {
     private var count = 0
     private let started = ProcessInfo.processInfo.systemUptime
-    private let parameterOverride: ((AXUIElement, String, CFTypeRef) -> CFTypeRef?)?
-
-    init(parameterOverride: ((AXUIElement, String, CFTypeRef) -> CFTypeRef?)? = nil) {
-        self.parameterOverride = parameterOverride
-    }
 
     var withinBudget: Bool {
         count < QuickReadHighlightGeometry.maxQueries &&
@@ -372,9 +367,6 @@ final class HighlightAXQuery: HighlightAXQuerying {
     func parameter(_ element: AXUIElement, _ attribute: String, _ parameter: CFTypeRef) -> CFTypeRef? {
         guard withinBudget else { return nil }
         count += 1
-        if let parameterOverride {
-            return parameterOverride(element, attribute, parameter)
-        }
         AXUIElementSetMessagingTimeout(element, QuickReadHighlightGeometry.messagingTimeout)
         var value: CFTypeRef?
         return AXUIElementCopyParameterizedAttributeValue(element, attribute as CFString, parameter, &value) == .success ? value : nil
@@ -454,6 +446,18 @@ final class QuickReadHighlightCoordinator {
         case blockChanged(String)
     }
 
+    struct ObserverInstallation {
+        let activate: () -> Void
+        let deactivate: () -> Void
+    }
+
+    typealias ObserverFactory = (
+        _ source: QuickReadHighlightSource,
+        _ plan: QuickReadObserverPlan,
+        _ generation: UInt64,
+        _ deliver: @escaping (_ notification: String, _ element: AXUIElement) -> Void
+    ) -> ObserverInstallation?
+
     private final class ObserverBinding {
         weak var coordinator: QuickReadHighlightCoordinator?
         let generation: UInt64
@@ -475,6 +479,7 @@ final class QuickReadHighlightCoordinator {
     private let windowFrameProvider: ((QuickReadHighlightSource, [CGRect]) -> CGRect?)?
     private let frontmostPidProvider: () -> pid_t?
     private let uptimeProvider: () -> TimeInterval
+    private let observerFactory: ObserverFactory?
     private let resolver: (QuickReadHighlightSource, [QuickReadSourceSpan], CGRect, Set<String>) -> Resolution
 
     private var requestId: String?
@@ -488,7 +493,7 @@ final class QuickReadHighlightCoordinator {
     private var panels: [HighlightPanel] = []
     private var notifications: [(NotificationCenter, NSObjectProtocol)] = []
     private var events: [Any] = []
-    private var observer: AXObserver?
+    private var installedObserver: ObserverInstallation?
     private var activeObserverBinding: ObserverBinding?
     private(set) var observerGeneration: UInt64 = 0
     private var monitoredSourceMap: QuickReadSourceMap?
@@ -511,23 +516,27 @@ final class QuickReadHighlightCoordinator {
         windowFrameProvider: ((QuickReadHighlightSource, [CGRect]) -> CGRect?)? = nil,
         frontmostPidProvider: @escaping () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
         uptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        observerFactory: ObserverFactory? = nil,
         resolver: @escaping (QuickReadHighlightSource, [QuickReadSourceSpan], CGRect, Set<String>) -> Resolution = QuickReadHighlightCoordinator.resolve
     ) {
         self.windowFrameProvider = windowFrameProvider
         self.frontmostPidProvider = frontmostPidProvider
         self.uptimeProvider = uptimeProvider
+        self.observerFactory = observerFactory
         self.resolver = resolver
     }
 
     deinit {
         let timer = timer
-        let observer = observer
+        let installedObserver = installedObserver
+        let activeObserverBinding = activeObserverBinding
         let notifications = notifications
         let events = events
         let panels = panels
         let cleanup = {
             timer?.invalidate()
-            if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
+            installedObserver?.deactivate()
+            withExtendedLifetime(activeObserverBinding) {}
             for (center, token) in notifications { center.removeObserver(token) }
             events.forEach(NSEvent.removeMonitor)
             for panel in panels { panel.close() }
@@ -633,16 +642,24 @@ final class QuickReadHighlightCoordinator {
     }
 
     func handleAXNotification(_ notification: String, element: AXUIElement, generation: UInt64, sourceMap: QuickReadSourceMap) {
-        guard generation == observerGeneration,
-              source?.map == sourceMap,
-              !sourceTerminated,
-              let source,
-              let plan = currentObserverPlan else { return }
+        guard !sourceTerminated, let source, source.map == sourceMap else { return }
+        let expectedGeneration: UInt64
+        let observedTargets: [QuickReadObservedTarget]
+        if let installed = activeObserverBinding {
+            guard installed.sourceMap == sourceMap else { return }
+            expectedGeneration = installed.generation
+            observedTargets = installed.observedTargets
+        } else {
+            guard let plan = currentObserverPlan else { return }
+            expectedGeneration = observerGeneration
+            observedTargets = plan.spanTargets
+        }
+        guard generation == expectedGeneration else { return }
         let action = QuickReadHighlightPolicy.classifyNotification(
             notification,
             element: element,
             window: source.window,
-            observedTargets: plan.spanTargets
+            observedTargets: observedTargets
         )
         switch action {
         case .ignore:
@@ -685,11 +702,16 @@ final class QuickReadHighlightCoordinator {
             newObserved: newObserved,
             hasObserverOrPending: observerGeneration > 0 && monitoredSourceMap == source.map
         )
-        currentObserverPlan = plan
         switch decision {
         case .reuseAll:
+            if activeObserverBinding == nil {
+                currentObserverPlan = plan
+            }
             return
         case .reuseMonitorsSwapObserver:
+            if activeObserverBinding == nil {
+                currentObserverPlan = plan
+            }
             monitoredObservedElements = newObserved
             scheduleObserverInstall(source, plan: plan)
         case .restartMonitorsAndObserver:
@@ -739,17 +761,24 @@ final class QuickReadHighlightCoordinator {
                       self.active,
                       !self.sourceTerminated,
                       self.source?.map == source.map,
-                      self.timer != nil,
-                      let (observer, binding) = created else { return }
+                      self.timer != nil else { return }
+                guard let (installation, binding) = created else {
+                    if let installed = self.activeObserverBinding {
+                        self.monitoredObservedElements = installed.observedTargets.map(\.element)
+                    }
+                    return
+                }
                 self.stopObserving()
-                self.observer = observer
+                self.installedObserver = installation
                 self.activeObserverBinding = binding
-                CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+                self.currentObserverPlan = plan
+                self.monitoredObservedElements = plan.spanTargets.map(\.element)
+                installation.activate()
             }
         }
     }
 
-    private func observe(_ source: QuickReadHighlightSource, plan: QuickReadObserverPlan, generation: UInt64) -> (AXObserver, ObserverBinding)? {
+    private func observe(_ source: QuickReadHighlightSource, plan: QuickReadObserverPlan, generation: UInt64) -> (ObserverInstallation, ObserverBinding)? {
         let binding = ObserverBinding(
             coordinator: self,
             generation: generation,
@@ -757,13 +786,29 @@ final class QuickReadHighlightCoordinator {
             window: source.window,
             observedTargets: plan.spanTargets
         )
+        if let observerFactory {
+            guard let installation = observerFactory(source, plan, generation, { [weak binding] notification, element in
+                guard let binding,
+                      let coordinator = binding.coordinator,
+                      let currentBinding = coordinator.activeObserverBinding,
+                      currentBinding === binding else { return }
+                coordinator.handleAXNotification(
+                    notification,
+                    element: element,
+                    generation: binding.generation,
+                    sourceMap: binding.sourceMap
+                )
+            }) else { return nil }
+            return (installation, binding)
+        }
         var observer: AXObserver?
         guard AXObserverCreate(source.map.pid, { observer, element, notification, context in
             guard let context else { return }
             let binding = Unmanaged<ObserverBinding>.fromOpaque(context).takeUnretainedValue()
             guard let coordinator = binding.coordinator,
-                  let current = coordinator.observer,
-                  CFEqual(current, observer) else { return }
+                  let currentBinding = coordinator.activeObserverBinding,
+                  currentBinding === binding else { return }
+            _ = observer
             coordinator.handleAXNotification(
                 notification as String,
                 element: element,
@@ -780,12 +825,16 @@ final class QuickReadHighlightCoordinator {
         for target in plan.spanTargets {
             subscribe(target.element, target.notifications)
         }
-        return (observer, binding)
+        let installation = ObserverInstallation(
+            activate: { CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) },
+            deactivate: { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
+        )
+        return (installation, binding)
     }
 
     private func stopObserving() {
-        if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
-        observer = nil
+        installedObserver?.deactivate()
+        installedObserver = nil
         activeObserverBinding = nil
     }
 
@@ -906,6 +955,21 @@ final class QuickReadHighlightCoordinator {
         init(_ r: NSRange) { (location, length) = (r.location, r.length) }
     }
 
+    private struct HashableAXElement: Hashable {
+        let element: AXUIElement
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(CFHash(element))
+        }
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            CFEqual(lhs.element, rhs.element)
+        }
+    }
+
+    private enum SpanRectSlot {
+        case resolved([CGRect])
+        case pendingSingleGlyph(PendingSingleGlyph)
+    }
+
     static func resolve(_ source: QuickReadHighlightSource, spans: [QuickReadSourceSpan], frame: CGRect,
                         invalidatedBlockIds: Set<String> = []) -> Resolution {
         resolve(source, spans: spans, frame: frame, invalidatedBlockIds: invalidatedBlockIds,
@@ -931,22 +995,22 @@ final class QuickReadHighlightCoordinator {
             return webArea
         }
 
-        var rects: [CGRect] = []
+        var slots: [SpanRectSlot] = []
         var resolvedRawRects: [CGRect] = []
         var pendingSingleGlyphs: [PendingSingleGlyph] = []
         var verified: [String: VerifiedTargetEntry] = [:]
         var markerBases: [String: ElementTextMarkerBase?] = [:]
         var markerSubrangeCache: [String: [HashableNSRange: (rect: CGRect, distinct: Bool)?]] = [:]
         var directBoundsCache: [String: [HashableNSRange: CGRect?]] = [:]
-        var clipFrameCache: [UInt: CGRect?] = [:]
+        var clipFrameCache: [HashableAXElement: CGRect?] = [:]
         var documentWindowQueried = false
         var cachedDocumentWindow: AXUIElement?
 
         func cachedFrame(for clip: AXUIElement) -> CGRect? {
-            let ptrKey = UInt(bitPattern: Unmanaged.passUnretained(clip).toOpaque())
-            if let hit = clipFrameCache[ptrKey] { return hit }
+            let key = HashableAXElement(element: clip)
+            if let hit = clipFrameCache[key] { return hit }
             let computed = query.frame(clip)
-            clipFrameCache[ptrKey] = .some(computed)
+            clipFrameCache[key] = .some(computed)
             return computed
         }
 
@@ -1030,7 +1094,7 @@ final class QuickReadHighlightCoordinator {
                    QuickReadHighlightGeometry.isPlausibleSingleGlyphBox(directBox, containerFrame: entry.enclosingContainer) {
                     let clipped = directBox.intersection(entry.viewport)
                     guard QuickReadHighlightGeometry.usable(clipped) else { return .unavailable(visibleUniformBounds: false) }
-                    pendingSingleGlyphs.append(PendingSingleGlyph(
+                    let glyph = PendingSingleGlyph(
                         target: target,
                         text: entry.text,
                         range: range,
@@ -1039,7 +1103,9 @@ final class QuickReadHighlightCoordinator {
                         enclosingContainer: entry.enclosingContainer,
                         viewport: entry.viewport,
                         blockId: span.blockId
-                    ))
+                    )
+                    pendingSingleGlyphs.append(glyph)
+                    slots.append(.pendingSingleGlyph(glyph))
                     continue
                 }
                 guard let markerRes = resolveMarkerBounds(blockId: span.blockId, target: target, text: entry.text, localRange: range),
@@ -1049,7 +1115,7 @@ final class QuickReadHighlightCoordinator {
                 }
                 let clipped = markerRes.rect.intersection(entry.viewport)
                 guard QuickReadHighlightGeometry.usable(clipped) else { return .unavailable(visibleUniformBounds: false) }
-                rects.append(clipped)
+                slots.append(.resolved([clipped]))
                 resolvedRawRects.append(markerRes.rect)
                 continue
             }
@@ -1076,38 +1142,44 @@ final class QuickReadHighlightCoordinator {
                           }
                       }, bounds: activeBounds) else { return .unavailable(visibleUniformBounds: false) }
             resolvedRawRects.append(contentsOf: pieces.filter(QuickReadHighlightGeometry.usable))
-            rects += pieces.map { $0.intersection(entry.viewport) }.filter(QuickReadHighlightGeometry.usable)
+            slots.append(.resolved(pieces.map { $0.intersection(entry.viewport) }.filter(QuickReadHighlightGeometry.usable)))
         }
 
-        for glyph in pendingSingleGlyphs {
-            var hasDistinctSibling = resolvedRawRects.contains { !QuickReadHighlightGeometry.sameBox($0, glyph.rawRect) }
-                || pendingSingleGlyphs.contains { $0.blockId != glyph.blockId && !QuickReadHighlightGeometry.sameBox($0.rawRect, glyph.rawRect) }
-            if !hasDistinctSibling {
-                for (otherId, otherTarget) in source.targets where otherId != glyph.blockId && !invalidatedBlockIds.contains(otherId) {
-                    guard query.withinBudget, otherTarget.range.length > 0 else { break }
-                    let otherNS = otherTarget.value as NSString
-                    let safeLoc = min(max(0, otherTarget.range.location), max(0, otherNS.length - 1))
-                    let sample = otherNS.rangeOfComposedCharacterSequence(at: safeLoc)
-                    if let otherBox = query.bounds(otherTarget.element, NSRange(location: sample.location + otherTarget.indexOffset, length: sample.length)),
-                       QuickReadHighlightGeometry.usable(otherBox),
-                       !QuickReadHighlightGeometry.sameBox(otherBox, glyph.rawRect) {
-                        hasDistinctSibling = true
-                        break
+        var rects: [CGRect] = []
+        for slot in slots {
+            switch slot {
+            case .resolved(let pieces):
+                rects.append(contentsOf: pieces)
+            case .pendingSingleGlyph(let glyph):
+                var hasDistinctSibling = resolvedRawRects.contains { !QuickReadHighlightGeometry.sameBox($0, glyph.rawRect) }
+                    || pendingSingleGlyphs.contains { $0.blockId != glyph.blockId && !QuickReadHighlightGeometry.sameBox($0.rawRect, glyph.rawRect) }
+                if !hasDistinctSibling {
+                    for (otherId, otherTarget) in source.targets where otherId != glyph.blockId && !invalidatedBlockIds.contains(otherId) {
+                        guard query.withinBudget, otherTarget.range.length > 0 else { break }
+                        let otherNS = otherTarget.value as NSString
+                        let safeLoc = min(max(0, otherTarget.range.location), max(0, otherNS.length - 1))
+                        let sample = otherNS.rangeOfComposedCharacterSequence(at: safeLoc)
+                        if let otherBox = query.bounds(otherTarget.element, NSRange(location: sample.location + otherTarget.indexOffset, length: sample.length)),
+                           QuickReadHighlightGeometry.usable(otherBox),
+                           !QuickReadHighlightGeometry.sameBox(otherBox, glyph.rawRect) {
+                            hasDistinctSibling = true
+                            break
+                        }
                     }
                 }
+                if hasDistinctSibling {
+                    rects.append(glyph.clippedRect)
+                    continue
+                }
+                guard let markerRes = resolveMarkerBounds(blockId: glyph.blockId, target: glyph.target, text: glyph.text, localRange: glyph.range),
+                      markerRes.distinct,
+                      QuickReadHighlightGeometry.isPlausibleSingleGlyphBox(markerRes.rect, containerFrame: glyph.enclosingContainer) else {
+                    return .unavailable(visibleUniformBounds: query.withinBudget && glyph.target.indexOffset == 0)
+                }
+                let clipped = markerRes.rect.intersection(glyph.viewport)
+                guard QuickReadHighlightGeometry.usable(clipped) else { return .unavailable(visibleUniformBounds: false) }
+                rects.append(clipped)
             }
-            if hasDistinctSibling {
-                rects.append(glyph.clippedRect)
-                continue
-            }
-            guard let markerRes = resolveMarkerBounds(blockId: glyph.blockId, target: glyph.target, text: glyph.text, localRange: glyph.range),
-                  markerRes.distinct,
-                  QuickReadHighlightGeometry.isPlausibleSingleGlyphBox(markerRes.rect, containerFrame: glyph.enclosingContainer) else {
-                return .unavailable(visibleUniformBounds: query.withinBudget && glyph.target.indexOffset == 0)
-            }
-            let clipped = markerRes.rect.intersection(glyph.viewport)
-            guard QuickReadHighlightGeometry.usable(clipped) else { return .unavailable(visibleUniformBounds: false) }
-            rects.append(clipped)
         }
 
         guard query.withinBudget else { return .unavailable(visibleUniformBounds: false) }

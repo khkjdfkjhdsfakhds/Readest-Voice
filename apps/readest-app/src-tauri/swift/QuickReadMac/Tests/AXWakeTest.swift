@@ -41,7 +41,7 @@ struct AXWakeTestRunner {
                 "\(electron) must prioritize AXEnhancedUserInterface then AXManualAccessibility"
             )
             assertWakeEq(
-                AXExtractionRules.accessibilityWakeAttribute(for: electron),
+                AXExtractionRules.accessibilityWakeAttributes(for: electron).first,
                 "AXEnhancedUserInterface",
                 "\(electron) first wake attribute must be AXEnhancedUserInterface"
             )

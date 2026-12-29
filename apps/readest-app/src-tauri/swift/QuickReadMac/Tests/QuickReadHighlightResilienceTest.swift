@@ -25,8 +25,10 @@ struct QuickReadHighlightResilienceTest {
         testT05PerBlockInvalidationAndRequestIsolation()
         testVisibleBoundsMissingThrottleAndInputSpanCap()
         testObserverReuseAcrossSameMapUpdates()
+        testObserverHotSwapInFlightAndFailureFallback()
         testT06WebTextMarkerFallback()
         testT07StyledMergeSingleCharAndOffscreen()
+        testSingleGlyphSlotOrderAndClipCache()
         testSentinelLineRejectedBeforeRangeForLine()
         testWebFallbackProvenancePreservation()
         print("QuickReadHighlightResilienceTest passed")
@@ -488,6 +490,124 @@ struct QuickReadHighlightResilienceTest {
         assertTrue(coordinator.isMonitoringActive, "Timer/monitors stay active during observer swap")
     }
 
+    private static func testObserverHotSwapInFlightAndFailureFallback() {
+        let win = AXUIElementCreateApplication(2350)
+        let doc = AXUIElementCreateApplication(2351)
+        let el1 = AXUIElementCreateApplication(2352)
+        let el2 = AXUIElementCreateApplication(2353)
+        let source = makeTestSource(win: win, doc: doc, targets: [
+            "b1": QuickReadHighlightTarget(element: el1, value: "one", range: NSRange(location: 0, length: 3)),
+            "b2": QuickReadHighlightTarget(element: el2, value: "two", range: NSRange(location: 0, length: 3)),
+        ])
+
+        var resolveCount = 0
+        var activateCounts: [UInt64: Int] = [:]
+        var deactivateCounts: [UInt64: Int] = [:]
+        var delivers: [UInt64: (String, AXUIElement) -> Void] = [:]
+        let lock = NSLock()
+        let swapStarted = DispatchSemaphore(value: 0)
+        let allowSwapFinish = DispatchSemaphore(value: 0)
+        var failGen2 = true
+
+        let coordinator = QuickReadHighlightCoordinator(
+            windowFrameProvider: { _, _ in CGRect(x: 0, y: 0, width: 800, height: 600) },
+            frontmostPidProvider: { 42 },
+            uptimeProvider: { 10.0 },
+            observerFactory: { _, _, generation, deliver in
+                lock.lock()
+                delivers[generation] = deliver
+                lock.unlock()
+                if generation == 2 {
+                    swapStarted.signal()
+                    _ = allowSwapFinish.wait(timeout: .now() + 1.0)
+                    if failGen2 { return nil }
+                }
+                return QuickReadHighlightCoordinator.ObserverInstallation(
+                    activate: {
+                        lock.lock()
+                        activateCounts[generation, default: 0] += 1
+                        lock.unlock()
+                    },
+                    deactivate: {
+                        lock.lock()
+                        deactivateCounts[generation, default: 0] += 1
+                        lock.unlock()
+                    }
+                )
+            },
+            resolver: { _, _, _, _ in
+                resolveCount += 1
+                return .visible([CGRect(x: 10, y: 10, width: 50, height: 18)])
+            }
+        )
+        defer { coordinator.stop() }
+
+        coordinator.setRequest("qr-swap", active: true)
+        coordinator.install(source, for: "qr-swap")
+        coordinator.receive(QuickReadHighlightUpdate(
+            requestId: "qr-swap", playbackGeneration: 1, highlightRevision: 1, sourceMap: source.map,
+            sourceSpans: [QuickReadSourceSpan(blockId: "b1", startUtf16: 0, endUtf16: 3)]
+        ))
+        pumpMain(timeout: 0.5) {
+            lock.lock()
+            let ready = activateCounts[1] == 1
+            lock.unlock()
+            return ready && resolveCount >= 1
+        }
+        assertEq(activateCounts[1], 1, "Initial observer generation 1 must activate")
+
+        // Trigger swap to el2 (gen 2 blocks in-flight)
+        coordinator.receive(QuickReadHighlightUpdate(
+            requestId: "qr-swap", playbackGeneration: 1, highlightRevision: 2, sourceMap: source.map,
+            sourceSpans: [QuickReadSourceSpan(blockId: "b2", startUtf16: 0, endUtf16: 3)]
+        ))
+        assertTrue(swapStarted.wait(timeout: .now() + 1.0) == .success, "Gen 2 observer swap should enter factory")
+        assertEq(coordinator.observerGeneration, 2, "observerGeneration increments to 2 during swap")
+
+        // While gen 2 is in-flight, old observer gen 1 STILL delivers notifications against gen 1 targets!
+        let beforeInFlightResolve = resolveCount
+        lock.lock()
+        let deliver1 = delivers[1]
+        lock.unlock()
+        deliver1?(kAXValueChangedNotification, el1)
+        assertTrue(coordinator.pendingRefresh, "In-flight swap must accept AXValueChanged from active observer 1 into pendingRefresh")
+
+        // Release gen 2 as failure (nil): coalesced refresh runs, observer 1 stays active, and el1 destroy still works!
+        allowSwapFinish.signal()
+        pumpMain(timeout: 0.5) { resolveCount >= beforeInFlightResolve + 2 }
+        assertTrue(resolveCount >= beforeInFlightResolve + 2, "Coalesced refresh queued by active observer 1 during in-flight swap must execute")
+        assertEq(deactivateCounts[1] ?? 0, 0, "Failed swap must NOT deactivate live observer 1")
+
+        deliver1?(kAXUIElementDestroyedNotification, el1)
+        assertTrue(coordinator.invalidatedBlockIds.contains("b1"), "Live observer 1 still handles target destruction after failed swap")
+
+        failGen2 = false
+        coordinator.receive(QuickReadHighlightUpdate(
+            requestId: "qr-swap", playbackGeneration: 1, highlightRevision: 3, sourceMap: source.map,
+            sourceSpans: [QuickReadSourceSpan(blockId: "b2", startUtf16: 0, endUtf16: 3)]
+        ))
+        assertEq(coordinator.observerGeneration, 3, "Failed swap must roll back monitoredObservedElements so next receive retries swap")
+        pumpMain(timeout: 0.5) {
+            lock.lock()
+            let done = activateCounts[3] == 1 && deactivateCounts[1] == 1
+            lock.unlock()
+            return done
+        }
+        assertEq(activateCounts[3], 1, "Retry swap gen 3 activates")
+        assertEq(deactivateCounts[1], 1, "Previous observer 1 deactivated after replacement installs")
+
+        // Stale gen 1 window destroy is ignored, while active gen 3 window destroy terminates session
+        deliver1?(kAXUIElementDestroyedNotification, win)
+        assertTrue(!coordinator.sourceTerminated, "Detached observer 1 callback must be ignored after replacement installs")
+
+        lock.lock()
+        let deliver3 = delivers[3]
+        lock.unlock()
+        deliver3?(kAXUIElementDestroyedNotification, win)
+        assertTrue(coordinator.sourceTerminated, "Replacement observer 3 window destroy terminates session")
+        assertEq(deactivateCounts[3], 1, "Terminated session deactivates observer 3")
+    }
+
     // MARK: - Mock AX Boundary for T06 / T07 / Sentinel Line
 
     private final class MockMarker: NSObject {
@@ -517,6 +637,7 @@ struct QuickReadHighlightResilienceTest {
         var boundsHandler: ((AXUIElement, NSRange) -> CGRect?)?
         var lineNumberHandler: ((AXUIElement, Int) -> Int64?)?
         var rangeForLineHandler: ((AXUIElement, Int64) -> NSRange?)?
+        var onFrameQuery: ((AXUIElement) -> Void)?
         var rangeForLineCalls = 0
         var textMarkerQueryCalls = 0
 
@@ -640,6 +761,7 @@ struct QuickReadHighlightResilienceTest {
         }
 
         func frame(_ element: AXUIElement) -> CGRect? {
+            onFrameQuery?(element)
             guard let rect = rawBounds(element), QuickReadHighlightGeometry.usable(rect) else { return nil }
             return rect
         }
@@ -942,10 +1064,73 @@ struct QuickReadHighlightResilienceTest {
         assertEq(resChanged, .blockChanged("u"), "Changed AXValue returns .blockChanged for that block")
     }
 
+    private static func testSingleGlyphSlotOrderAndClipCache() {
+        let pid: pid_t = 42
+        let app = AXUIElementCreateApplication(pid)
+        let win = AXUIElementCreateApplication(3500)
+        let clipA = AXUIElementCreateApplication(3501)
+        let clipB = AXUIElementCreateApplication(3501) // CFEqual alias to clipA
+        let multiAEl = AXUIElementCreateApplication(3502)
+        let singleEl = AXUIElementCreateApplication(3503)
+        let multiBEl = AXUIElementCreateApplication(3504)
+        let winFrame = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let clipFrame = CGRect(x: 0, y: 0, width: 900, height: 700)
+
+        var frameQueryCount = 0
+        let q = MockHighlightAXQuery()
+        q.onFrameQuery = { element in
+            if CFEqual(element, clipA) { frameQueryCount += 1 }
+        }
+        q.register(app, pid: pid, focusedWindow: win)
+        q.register(win, pid: pid, role: "AXWindow", frame: winFrame, minimized: false)
+        q.register(clipA, pid: pid, role: "AXWebArea", frame: clipFrame, window: win, parent: win)
+        q.register(multiAEl, pid: pid, role: "AXStaticText", value: "ab", frame: CGRect(x: 20, y: 100, width: 20, height: 18), window: win, parent: clipA)
+        q.register(singleEl, pid: pid, role: "AXStaticText", value: "x", frame: CGRect(x: 40, y: 100, width: 10, height: 18), window: win, parent: clipA)
+        q.register(multiBEl, pid: pid, role: "AXStaticText", value: "cd", frame: CGRect(x: 50, y: 100, width: 20, height: 18), window: win, parent: clipB)
+        q.boundsHandler = { el, r in
+            if CFEqual(el, multiAEl) { return CGRect(x: 20 + CGFloat(r.location) * 10, y: 100, width: CGFloat(r.length) * 10, height: 18) }
+            if CFEqual(el, singleEl) { return CGRect(x: 40, y: 100, width: 10, height: 18) }
+            if CFEqual(el, multiBEl) { return CGRect(x: 50 + CGFloat(r.location) * 10, y: 100, width: CGFloat(r.length) * 10, height: 18) }
+            return nil
+        }
+
+        let source = QuickReadHighlightSource(
+            map: makeSourceMap(pid: pid),
+            window: win,
+            document: clipA,
+            webArea: nil,
+            targets: [
+                "mA": QuickReadHighlightTarget(element: multiAEl, value: "ab", range: NSRange(location: 0, length: 2), clipElements: [clipA]),
+                "s1": QuickReadHighlightTarget(element: singleEl, value: "x", range: NSRange(location: 0, length: 1), clipElements: [clipB]),
+                "mB": QuickReadHighlightTarget(element: multiBEl, value: "cd", range: NSRange(location: 0, length: 2), clipElements: [clipB]),
+            ]
+        )
+        let spans = [
+            QuickReadSourceSpan(blockId: "mA", startUtf16: 0, endUtf16: 2),
+            QuickReadSourceSpan(blockId: "s1", startUtf16: 0, endUtf16: 1),
+            QuickReadSourceSpan(blockId: "mB", startUtf16: 0, endUtf16: 2),
+        ]
+        let res = QuickReadHighlightCoordinator.resolve(source, spans: spans, frame: winFrame, invalidatedBlockIds: [], query: q, appElement: app)
+        assertEq(res, .visible([CGRect(x: 20, y: 100, width: 50, height: 18)]),
+                 "[multiA, singleChar, multiB] must preserve original slot order so merge() produces 1 contiguous rect")
+        assertEq(frameQueryCount, 1, "CFEqual clip elements clipA/clipB must hit retained HashableAXElement cache once")
+    }
+
+    private final class ParameterStubAXQuery: HighlightAXQuery {
+        private let handler: (AXUIElement, String, CFTypeRef) -> CFTypeRef?
+        init(handler: @escaping (AXUIElement, String, CFTypeRef) -> CFTypeRef?) {
+            self.handler = handler
+            super.init()
+        }
+        override func parameter(_ element: AXUIElement, _ attribute: String, _ parameter: CFTypeRef) -> CFTypeRef? {
+            handler(element, attribute, parameter)
+        }
+    }
+
     private static func testSentinelLineRejectedBeforeRangeForLine() {
         let el = AXUIElementCreateApplication(3400)
         var rangeForLineCalls = 0
-        let liveQuerySentinel = HighlightAXQuery { _, attr, _ in
+        let liveQuerySentinel = ParameterStubAXQuery { _, attr, _ in
             if attr == kAXLineForIndexParameterizedAttribute {
                 return NSNumber(value: Int64(9_223_372_036_854_775_807))
             }
@@ -959,7 +1144,7 @@ struct QuickReadHighlightResilienceTest {
         assertTrue(liveQuerySentinel.line(el, 0) == nil, "Real HighlightAXQuery.line must reject 9223372036854775807")
         assertEq(rangeForLineCalls, 0, "AXRangeForLine must never be called on sentinel 9223372036854775807")
 
-        let liveQueryNegative = HighlightAXQuery { _, attr, _ in
+        let liveQueryNegative = ParameterStubAXQuery { _, attr, _ in
             if attr == kAXLineForIndexParameterizedAttribute {
                 return NSNumber(value: Int64(-1))
             }
@@ -971,7 +1156,7 @@ struct QuickReadHighlightResilienceTest {
         assertTrue(liveQueryNegative.line(el, 0) == nil, "Real HighlightAXQuery.line must reject negative line")
         assertEq(rangeForLineCalls, 0, "AXRangeForLine must never be called on negative line")
 
-        let liveQueryValid = HighlightAXQuery { _, attr, _ in
+        let liveQueryValid = ParameterStubAXQuery { _, attr, _ in
             if attr == kAXLineForIndexParameterizedAttribute {
                 return NSNumber(value: 2)
             }

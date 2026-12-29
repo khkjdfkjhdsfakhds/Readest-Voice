@@ -20,6 +20,7 @@ func assertTrue(_ cond: Bool, _ msg: String, line: UInt = #line) {
 struct GeminiMacExtractionTest {
     static func main() {
         testNonEditableTextAreaWithDecorativeUnknownVsProseChild()
+        testNestedNonEditableTextAreaInListHeadingAndCodeBlock()
         testT08AssistantMarkdownHeadingAndStandaloneToolbar()
         testT09MainAndMiniChatContainersDisclaimersAndButtons()
         testT10CaretAnchorPriorityAndNextReply()
@@ -75,6 +76,73 @@ struct GeminiMacExtractionTest {
         AXExtractionRules.collectBlocks(from: parentTextArea, into: &childBlocks, utf16Cursor: &childCursor)
         assertEq(childBlocks.count, 2, "Parent AXTextArea with AXStaticText children must preserve child granularity")
         assertEq(childBlocks.map(\.text), ["第一段", "第二段"], "Child paragraphs must remain separate blocks")
+    }
+
+    private static func testNestedNonEditableTextAreaInListHeadingAndCodeBlock() {
+        var hTextArea = AXNodeSnapshot(
+            id: "ta-head",
+            role: "AXTextArea",
+            value: "标题文本",
+            isEditable: false,
+            children: [AXNodeSnapshot(role: "AXUnknown", subrole: "AXTextAttachment")]
+        )
+        hTextArea.element = AXUIElementCreateApplication(1101)
+
+        var listPrefix = AXNodeSnapshot(id: "st-prefix", role: "AXStaticText", value: "前导 ")
+        listPrefix.element = AXUIElementCreateApplication(1102)
+        var listTextArea = AXNodeSnapshot(
+            id: "ta-list",
+            role: "AXTextArea",
+            value: "列表核心句",
+            isEditable: false,
+            children: [AXNodeSnapshot(role: "AXUnknown", subrole: "AXTextAttachment")]
+        )
+        listTextArea.element = AXUIElementCreateApplication(1103)
+
+        var directListTextArea = AXNodeSnapshot(
+            id: "ta-direct-list",
+            role: "AXTextArea",
+            value: "直接列表项",
+            isEditable: false,
+            children: [AXNodeSnapshot(role: "AXUnknown", subrole: "AXTextAttachment")]
+        )
+        directListTextArea.element = AXUIElementCreateApplication(1104)
+
+        var codeTextArea = AXNodeSnapshot(
+            id: "ta-code",
+            role: "AXTextArea",
+            value: "let a = 1;\nlet b = 2;\nreturn a + b;",
+            isEditable: false,
+            children: [AXNodeSnapshot(role: "AXUnknown", subrole: "AXTextAttachment")]
+        )
+        codeTextArea.element = AXUIElementCreateApplication(1105)
+
+        let rows: [AXNodeSnapshot] = [
+            makeRow([
+                AXNodeSnapshot(role: "AXHeading", children: [hTextArea]),
+                AXNodeSnapshot(role: "AXList", children: [
+                    AXNodeSnapshot(role: "AXGroup", children: [listPrefix, listTextArea]),
+                    directListTextArea,
+                ]),
+                AXNodeSnapshot(role: "AXGroup", subrole: "AXCodeBlock", children: [codeTextArea]),
+                makeToolbarGroup(),
+            ]),
+        ]
+
+        let turns = AXExtractionRules.partitionGeminiMacRows(rows)
+        assertEq(turns.count, 1, "Nested AXTextArea(AXUnknown) row produces 1 assistant turn")
+        assertEq(turns[0].role, "assistant", "Turn role is assistant")
+        assertEq(
+            turns[0].blocks.map(\.text),
+            ["标题文本", "前导 列表核心句", "直接列表项", "let a = 1;\nlet b = 2;\nreturn a + b;"],
+            "Heading, multi-node list item, direct list item, and code block extract nested non-editable AXTextArea(AXUnknown)"
+        )
+        assertEq(turns[0].blocks[0].sourceSpans.map(\.blockId), ["ta-head"], "Heading AXTextArea emits sourceSpan")
+        assertEq(turns[0].blocks[1].sourceSpans.map(\.blockId), ["st-prefix", "ta-list"], "Multi-node list item preserves both static and AXTextArea sourceSpans")
+        assertEq(turns[0].blocks[1].sourceSpans[1].startUtf16, 0, "Nested AXTextArea span start is 0")
+        assertEq(turns[0].blocks[1].sourceSpans[1].endUtf16, 5, "Nested AXTextArea span end matches UTF-16 length")
+        assertEq(turns[0].blocks[2].sourceSpans.map(\.blockId), ["ta-direct-list"], "Direct AXList AXTextArea emits sourceSpan")
+        assertEq(turns[0].blocks[3].sourceSpans.map(\.blockId), ["ta-code"], "Code block AXTextArea emits sourceSpan")
     }
 
     private static func makeRow(_ children: [AXNodeSnapshot], frame: CGRect = CGRect(x: 0, y: 0, width: 970, height: 100)) -> AXNodeSnapshot {

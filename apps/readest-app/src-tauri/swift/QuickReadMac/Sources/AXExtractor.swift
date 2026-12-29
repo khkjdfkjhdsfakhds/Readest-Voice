@@ -313,6 +313,9 @@ public enum AXExtractionRules {
         if out.isEmpty && node.role == "AXLink" {
             return node.title.isEmpty ? node.description : node.title
         }
+        if out.isEmpty && node.role == "AXTextArea" && !node.isEditable && !node.value.isEmpty && !hasAnyCollectableProseChild(node) {
+            return node.value
+        }
         return out
     }
 
@@ -409,7 +412,7 @@ public enum AXExtractionRules {
         if item.children.isEmpty {
             return item.value
         }
-        return item.children.map { child -> String in
+        let joined = item.children.map { child -> String in
             if child.role == "AXList" {
                 let nested = child.children.map { collectListItemText($0).trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
@@ -417,6 +420,10 @@ public enum AXExtractionRules {
             }
             return collectInlineText(child)
         }.joined()
+        if joined.isEmpty && item.role == "AXTextArea" && !item.isEditable && !item.value.isEmpty && !hasAnyCollectableProseChild(item) {
+            return item.value
+        }
+        return joined
     }
 
     static func exactTrimmedRange(raw: String, text: String) -> NSRange? {
@@ -433,7 +440,10 @@ public enum AXExtractionRules {
         var fragments: [(node: AXNodeSnapshot, text: String)] = []
         func visit(_ element: AXNodeSnapshot) {
             guard !isHiddenNode(element), !isExcludedRole(element), !isActionToolbarFieldset(element), !isFooterOrComposer(element) else { return }
-            if element.children.isEmpty {
+            if element.children.isEmpty
+                || (element.role == "AXTextArea" && !element.isEditable
+                    && !element.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && !hasAnyCollectableProseChild(element)) {
                 let value = collectInlineText(element)
                 if !value.isEmpty { fragments.append((element, value)) }
             } else {
@@ -2681,11 +2691,22 @@ public final class AXExtractor {
                 return self.axRawAttr(app, attr) as? Bool
             },
             hasWebAreaChildren: { _, timeout in
-                AXUIElementSetMessagingTimeout(app, timeout)
-                guard let win = self.axElement(app, kAXFocusedWindowAttribute) else { return nil }
                 let deadline = Date().addingTimeInterval(TimeInterval(timeout))
-                guard let web = self.findShallowWebArea(win, maxDepth: 10, budget: 150, deadline: deadline) else { return nil }
-                AXUIElementSetMessagingTimeout(web, timeout)
+                let firstTimeout = min(timeout, Float(max(0.005, deadline.timeIntervalSinceNow)))
+                AXUIElementSetMessagingTimeout(app, firstTimeout)
+                guard let win = self.axElement(app, kAXFocusedWindowAttribute) else { return nil }
+                guard Date() < deadline else { return nil }
+                guard let web = self.findShallowWebArea(
+                    win,
+                    maxDepth: 10,
+                    budget: 150,
+                    deadline: deadline,
+                    messagingTimeout: timeout
+                ) else { return nil }
+                let remaining = Float(deadline.timeIntervalSinceNow)
+                guard remaining > 0.005 else { return nil }
+                AXUIElementSetMessagingTimeout(web, min(timeout, remaining))
+                defer { AXUIElementSetMessagingTimeout(web, 0) }
                 return !(self.axChildren(web) ?? []).isEmpty
             },
             sleep: { Thread.sleep(forTimeInterval: $0) }
@@ -2844,7 +2865,13 @@ public final class AXExtractor {
                     elementIdentity: captured.map.elementIdentity, contentRevision: captured.map.contentRevision,
                     originalRange: range ?? QuickReadSourceSpan(blockId: documentContainer.id, startUtf16: nil, endUtf16: nil),
                     allowFollowHighlight: !targets.isEmpty)
-                result[turn.key] = QuickReadHighlightSource(map: map, window: win, document: captured.document, targets: targets)
+                result[turn.key] = QuickReadHighlightSource(
+                    map: map,
+                    window: win,
+                    document: captured.document,
+                    webArea: captured.webArea,
+                    targets: targets
+                )
             }
         }
         // Bind saved turns to a unique snapshot UUID so stale next-reply buttons can never cross chats!
@@ -2901,7 +2928,7 @@ public final class AXExtractor {
     ) -> AXExtractionOutput {
         var budget = 5000
         var didTruncate = false
-        let rootNode = snapshotTree(win, depth: 0, maxDepth: 56, budget: &budget, deadline: deadline, didTruncate: &didTruncate)
+        let rootNode = snapshotTree(win, depth: 0, maxDepth: 56, budget: &budget, deadline: deadline, didTruncate: &didTruncate, skipOutline: true)
         guard let chatContainer = AXExtractionRules.findGeminiChatContainer(in: rootNode, selectionText: selectionText) else {
             return AXExtractionOutput(
                 blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil,
@@ -4218,7 +4245,8 @@ public final class AXExtractor {
     private func readAXSnapshotNode(
         _ el: AXUIElement,
         clips: [AXUIElement],
-        includeChildren: Bool = true
+        includeChildren: Bool = true,
+        skipOutline: Bool = false
     ) -> (snapshot: AXNodeSnapshot, rawChildren: [AXUIElement], skipRecurse: Bool) {
         let attrs: [String] = includeChildren
             ? [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
@@ -4260,7 +4288,7 @@ public final class AXExtractor {
         let skipRecurse = isSecure
             || role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton"
             || role == "AXCheckBox" || role == "AXRadioButton" || role == "AXListMarker"
-            || role == "AXOutline"
+            || (skipOutline && role == "AXOutline")
             || subrole == "AXLandmarkNavigation" || subrole == "AXLandmarkBanner" || subrole == "AXLandmarkComplementary"
 
         let allChildren = (includeChildren && arr.count > 9) ? ((arr[9] as? [AXUIElement]) ?? []) : []
@@ -4343,14 +4371,14 @@ public final class AXExtractor {
         return snapshot
     }
 
-    private func snapshotTree(_ el: AXUIElement, depth: Int, maxDepth: Int, budget: inout Int, deadline: Date, didTruncate: inout Bool, clips: [AXUIElement] = []) -> AXNodeSnapshot {
+    private func snapshotTree(_ el: AXUIElement, depth: Int, maxDepth: Int, budget: inout Int, deadline: Date, didTruncate: inout Bool, clips: [AXUIElement] = [], skipOutline: Bool = false) -> AXNodeSnapshot {
         if budget <= 0 || depth > maxDepth || Date() >= deadline {
             didTruncate = true
             return AXNodeSnapshot(role: "AXGroup")
         }
         budget -= 1
 
-        let parsed = readAXSnapshotNode(el, clips: clips)
+        let parsed = readAXSnapshotNode(el, clips: clips, skipOutline: skipOutline)
         var snapshot = parsed.snapshot
         if !parsed.skipRecurse && !parsed.rawChildren.isEmpty {
             let childClips = snapshot.role == kAXScrollAreaRole || snapshot.role == "AXWebArea" ? clips + [el] : clips
@@ -4360,22 +4388,40 @@ public final class AXExtractor {
                     didTruncate = true
                     break
                 }
-                snapshot.children.append(snapshotTree(childEl, depth: depth + 1, maxDepth: maxDepth, budget: &budget, deadline: deadline, didTruncate: &didTruncate, clips: childClips))
+                snapshot.children.append(snapshotTree(childEl, depth: depth + 1, maxDepth: maxDepth, budget: &budget, deadline: deadline, didTruncate: &didTruncate, clips: childClips, skipOutline: skipOutline))
             }
         }
         return snapshot
     }
 
     private func findShallowWebArea(_ root: AXUIElement, maxDepth: Int, budget: Int,
-                                    deadline: Date = .distantFuture) -> AXUIElement? {
+                                    deadline: Date = .distantFuture,
+                                    messagingTimeout: Float? = nil) -> AXUIElement? {
         var queue: [(AXUIElement, Int)] = [(root, 0)]
         var index = 0
         while index < queue.count && Date() < deadline {
             let (element, depth) = queue[index]
             index += 1
+            if let maxStepTimeout = messagingTimeout {
+                let remaining = Float(deadline.timeIntervalSinceNow)
+                guard remaining > 0.005 else { return nil }
+                AXUIElementSetMessagingTimeout(element, min(maxStepTimeout, remaining))
+            }
+            defer {
+                if messagingTimeout != nil {
+                    AXUIElementSetMessagingTimeout(element, 0)
+                }
+            }
             if axString(element, kAXRoleAttribute) == "AXWebArea" { return element }
-            if depth < maxDepth, queue.count < budget, let children = axChildren(element) {
-                queue.append(contentsOf: children.prefix(budget - queue.count).map { ($0, depth + 1) })
+            if depth < maxDepth, queue.count < budget {
+                if let maxStepTimeout = messagingTimeout {
+                    let remaining = Float(deadline.timeIntervalSinceNow)
+                    guard remaining > 0.005 else { return nil }
+                    AXUIElementSetMessagingTimeout(element, min(maxStepTimeout, remaining))
+                }
+                if let children = axChildren(element) {
+                    queue.append(contentsOf: children.prefix(budget - queue.count).map { ($0, depth + 1) })
+                }
             }
         }
         return nil
