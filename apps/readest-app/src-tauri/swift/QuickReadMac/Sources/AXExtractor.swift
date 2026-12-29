@@ -28,6 +28,8 @@ public struct AXNodeSnapshot {
     public var isSecure: Bool
     public var isSelectedTextContainer: Bool
     public var children: [AXNodeSnapshot]
+    public var identifier: String
+    public var rawChildCount: Int
     var element: AXUIElement?
     var clipElements: [AXUIElement] = []
 
@@ -43,7 +45,9 @@ public struct AXNodeSnapshot {
         isEditable: Bool = false,
         isSecure: Bool = false,
         isSelectedTextContainer: Bool = false,
-        children: [AXNodeSnapshot] = []
+        children: [AXNodeSnapshot] = [],
+        identifier: String = "",
+        rawChildCount: Int = 0
     ) {
         self.id = id
         self.role = role
@@ -57,6 +61,8 @@ public struct AXNodeSnapshot {
         self.isSecure = isSecure
         self.isSelectedTextContainer = isSelectedTextContainer
         self.children = children
+        self.identifier = identifier
+        self.rawChildCount = rawChildCount
     }
 }
 
@@ -356,30 +362,26 @@ public enum AXExtractionRules {
             }
             return
         }
-        if root.role == "AXGroup" && !root.children.isEmpty {
-            let allInline = root.children.allSatisfy { ch in
-                ch.role == "AXStaticText" || ch.role == "AXLink" || ch.role == "AXListMarker"
-                    || ch.subrole == "AXStrongStyleGroup" || ch.subrole == "AXEmphasisStyleGroup"
-                    || ch.subrole == "AXCodeStyleGroup"
-            }
-            if allInline {
-                let txt = collectInlineText(root).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !txt.isEmpty {
-                    let isBlock = txt.split(separator: "\n", omittingEmptySubsequences: false).count >= 4
-                        && (txt.contains("{") || txt.contains("func ") || txt.contains("const ") || txt.contains("def "))
-                    appendBlock(
-                        kind: isBlock ? .codeBlock : .paragraph,
-                        text: txt,
+        if isAllInlineGroup(root) {
+            let txt = collectInlineText(root).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !txt.isEmpty {
+                let isBlock = txt.split(separator: "\n", omittingEmptySubsequences: false).count >= 4
+                    && (txt.contains("{") || txt.contains("func ") || txt.contains("const ") || txt.contains("def "))
+                appendBlock(
+                    kind: isBlock ? .codeBlock : .paragraph,
+                    text: txt,
                     node: root,
-                        isCodeBlock: isBlock,
-                        into: &blocks,
-                        utf16Cursor: &utf16Cursor
-                    )
-                }
-                return
+                    isCodeBlock: isBlock,
+                    into: &blocks,
+                    utf16Cursor: &utf16Cursor
+                )
             }
+            return
         }
-        if (root.role == "AXStaticText" || (root.role == "AXTextArea" && !root.isEditable)) && root.children.isEmpty {
+        if (root.role == "AXStaticText" && root.children.isEmpty)
+            || (root.role == "AXTextArea" && !root.isEditable
+                && !root.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (root.children.isEmpty || !hasAnyCollectableProseChild(root))) {
             let txt = root.value.trimmingCharacters(in: .whitespacesAndNewlines)
             if !txt.isEmpty {
                 let isBlock = txt.split(separator: "\n", omittingEmptySubsequences: false).count >= 3
@@ -455,7 +457,7 @@ public enum AXExtractionRules {
         return spans
     }
 
-    private static func appendBlock(
+    static func appendBlock(
         kind: QuickReadBlockKind, text: String, node: AXNodeSnapshot, isCodeBlock: Bool,
         into blocks: inout [ExtractedBlock], utf16Cursor: inout Int
     ) {
@@ -2480,6 +2482,8 @@ public final class AXExtractor {
             extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: contentPrivacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "codex_ax")
         } else if snapshot.bundleId == "com.deepseek.dsh" {
             extracted = (extractChatApp(win: win, bundleId: snapshot.bundleId, privacy: contentPrivacy, selectionText: selectionText, preceding: preceding, following: following, deadline: deadline), "deepseek_harness_ax")
+        } else if snapshot.bundleId == "com.google.GeminiMacOS" {
+            extracted = (extractGeminiMac(win: win, anchor: anchorElement, bundleId: snapshot.bundleId, privacy: contentPrivacy, selectionText: selectionText, capturedRange: snapshot.capturedSelectionRange, preceding: preceding, following: following, deadline: deadline), "gemini_mac_ax")
         } else {
             extracted = (extractGenericApp(win: win, anchor: anchorElement, selectionText: selectionText,
                                            capturedRange: snapshot.capturedSelectionRange, capturedMarkers: resolvedMarkers,
@@ -2565,7 +2569,12 @@ public final class AXExtractor {
                 if let anchor = anchorElement {
                     if CFEqual(anchor, target.element) || CFEqual(anchor, follow.document) { return true }
                     if target.clipElements.contains(where: { CFEqual(anchor, $0) }) { return true }
-                    if isAncestor(anchor, of: target.element, maxHops: 48) { return true }
+                    if isAncestor(anchor, of: target.element, maxHops: 64) { return true }
+                    if let anchorRole = axString(anchor, kAXRoleAttribute),
+                       AXExtractionRules.isGeminiDecorativeAnchorRole(anchorRole),
+                       isAncestor(target.element, of: anchor, maxHops: 4) {
+                        return true
+                    }
                 }
                 if let resolved = res.output.resolvedAnchorElement, CFEqual(resolved, target.element) { return true }
                 return false
@@ -2788,6 +2797,32 @@ public final class AXExtractor {
             return AXExtractionOutput(blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil, partialWarning: didTruncate || budget <= 0, confidence: "low", candidates: nil)
         }
 
+        return finalizeTurnOutput(
+            win: win,
+            bundleId: bundleId,
+            privacy: privacy,
+            transcriptContainer: transcriptContainer,
+            documentContainer: transcriptContainer,
+            turns: turns,
+            targetTurnIndex: tIdx,
+            slicedBlocks: slicedBlocks,
+            partialWarning: didTruncate || budget <= 0,
+            resolvedAnchorElement: nil
+        )
+    }
+
+    private func finalizeTurnOutput(
+        win: AXUIElement,
+        bundleId: String,
+        privacy: QuickReadSourcePrivacy,
+        transcriptContainer: AXNodeSnapshot,
+        documentContainer: AXNodeSnapshot,
+        turns: [AXCollectedTurn],
+        targetTurnIndex tIdx: Int,
+        slicedBlocks: [ExtractedBlock],
+        partialWarning: Bool,
+        resolvedAnchorElement: AXUIElement?
+    ) -> AXExtractionOutput {
         let allTargets = structuredTargets(transcriptContainer, blocks: turns.flatMap(\.blocks))
         let sourceFor = { (blocks: [ExtractedBlock]) -> QuickReadHighlightSource? in
             var targets: [String: QuickReadHighlightTarget] = [:]
@@ -2797,7 +2832,7 @@ public final class AXExtractor {
                         range: range, clipElements: target.clipElements)
                 }
             }
-            return self.structuredSource(transcriptContainer, win: win, blocks: blocks, targets: targets)
+            return self.structuredSource(documentContainer, win: win, blocks: blocks, targets: targets)
         }
         let selectedSource = sourceFor(slicedBlocks)
         let followingSources = turns.dropFirst(tIdx + 1).filter { $0.role == "assistant" }.reduce(into: [String: QuickReadHighlightSource]()) { result, turn in
@@ -2807,7 +2842,7 @@ public final class AXExtractor {
                 let range = turn.blocks.count == 1 && turn.blocks[0].sourceSpans.count == 1 ? turn.blocks[0].sourceSpans.first : nil
                 let map = QuickReadSourceMap(pid: captured.map.pid, windowIdentity: captured.map.windowIdentity,
                     elementIdentity: captured.map.elementIdentity, contentRevision: captured.map.contentRevision,
-                    originalRange: range ?? QuickReadSourceSpan(blockId: transcriptContainer.id, startUtf16: nil, endUtf16: nil),
+                    originalRange: range ?? QuickReadSourceSpan(blockId: documentContainer.id, startUtf16: nil, endUtf16: nil),
                     allowFollowHighlight: !targets.isEmpty)
                 result[turn.key] = QuickReadHighlightSource(map: map, window: win, document: captured.document, targets: targets)
             }
@@ -2829,14 +2864,150 @@ public final class AXExtractor {
             slicedText: slicedText,
             hasNextReply: nextAssistant != nil,
             nextReplyKey: nextAssistant.map { "\(snapshotId)|\($0.key)" },
-            partialWarning: didTruncate || budget <= 0,
+            partialWarning: partialWarning,
             confidence: "high",
             candidates: nil,
-            followSource: selectedSource
+            followSource: selectedSource,
+            resolvedAnchorElement: resolvedAnchorElement
         )
     }
 
-    private func isAncestor(_ ancestor: AXUIElement, of descendant: AXUIElement, maxHops: Int = 48) -> Bool {
+    private func findSnapshotNode(in root: AXNodeSnapshot, matching target: AXUIElement) -> AXNodeSnapshot? {
+        if let el = root.element, CFEqual(el, target) { return root }
+        for child in root.children {
+            if let hit = findSnapshotNode(in: child, matching: target) { return hit }
+        }
+        return nil
+    }
+
+    private func findSnapshotNode(in root: AXNodeSnapshot, id: String) -> AXNodeSnapshot? {
+        if root.id == id { return root }
+        for child in root.children {
+            if let hit = findSnapshotNode(in: child, id: id) { return hit }
+        }
+        return nil
+    }
+
+    private func extractGeminiMac(
+        win: AXUIElement,
+        anchor: AXUIElement?,
+        bundleId: String,
+        privacy: QuickReadSourcePrivacy,
+        selectionText: String,
+        capturedRange: CFRange?,
+        preceding: String?,
+        following: String?,
+        deadline: Date
+    ) -> AXExtractionOutput {
+        var budget = 5000
+        var didTruncate = false
+        let rootNode = snapshotTree(win, depth: 0, maxDepth: 56, budget: &budget, deadline: deadline, didTruncate: &didTruncate)
+        guard let chatContainer = AXExtractionRules.findGeminiChatContainer(in: rootNode, selectionText: selectionText) else {
+            return AXExtractionOutput(
+                blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil,
+                partialWarning: didTruncate || budget <= 0, confidence: "low", candidates: nil
+            )
+        }
+
+        // Resolve anchor element into snapshot tree (including up to 4 hops up from decorative AXUnknown/AXInlineTextBox).
+        var matchedAnchorNode: AXNodeSnapshot?
+        var resolvedContextSource: AXUIElement?
+        if let anchor {
+            matchedAnchorNode = findSnapshotNode(in: chatContainer, matching: anchor)
+            if matchedAnchorNode == nil {
+                var cur: AXUIElement? = anchor
+                for _ in 0..<4 {
+                    guard let parent = cur.flatMap({ axElement($0, kAXParentAttribute) }) else { break }
+                    if let hit = findSnapshotNode(in: chatContainer, matching: parent) {
+                        matchedAnchorNode = hit
+                        resolvedContextSource = parent
+                        break
+                    }
+                    cur = parent
+                }
+            }
+            if resolvedContextSource == nil {
+                var cur: AXUIElement? = anchor
+                for _ in 0..<4 {
+                    guard let node = cur else { break }
+                    let role = axString(node, kAXRoleAttribute) ?? ""
+                    if !AXExtractionRules.isGeminiDecorativeAnchorRole(role) {
+                        resolvedContextSource = node
+                        break
+                    }
+                    cur = axElement(node, kAXParentAttribute)
+                }
+            }
+        }
+
+        let effectiveRange = capturedRange
+            ?? anchor.flatMap(selectedRange)
+            ?? resolvedContextSource.flatMap(selectedRange)
+        let (effectivePre, effectivePost): (String?, String?) = {
+            if preceding != nil || following != nil { return (preceding, following) }
+            return readSelectionContext(from: resolvedContextSource ?? anchor, capturedRange: effectiveRange)
+        }()
+
+        let resolved = AXExtractionRules.resolveGeminiMacExtraction(
+            in: chatContainer,
+            selectionText: selectionText,
+            anchorNodeId: matchedAnchorNode?.id,
+            anchorSelectedRange: effectiveRange,
+            precedingContext: effectivePre,
+            followingContext: effectivePost
+        )
+
+        if let candidates = resolved.candidates, !candidates.isEmpty {
+            return AXExtractionOutput(
+                blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil,
+                partialWarning: didTruncate || budget <= 0, confidence: "low", candidates: candidates
+            )
+        }
+        guard resolved.targetTurnIndex >= 0, !resolved.slicedBlocks.isEmpty else {
+            return AXExtractionOutput(
+                blocks: [], slicedText: "", hasNextReply: false, nextReplyKey: nil,
+                partialWarning: didTruncate || budget <= 0, confidence: "low", candidates: nil
+            )
+        }
+
+        let targetNode = resolved.resolvedAnchorNodeId.flatMap { findSnapshotNode(in: chatContainer, id: $0) }
+        let resolvedEl = targetNode?.element ?? resolvedContextSource ?? anchor
+
+        let listNode = AXExtractionRules.geminiChatListNode(in: chatContainer)
+        let allAssistantBlocks = resolved.turns.dropFirst(resolved.targetTurnIndex)
+            .filter { $0.role == "assistant" }
+            .flatMap(\.blocks)
+        let emittedTargets = structuredTargets(chatContainer, blocks: resolved.slicedBlocks + allAssistantBlocks)
+        let targetElements = emittedTargets.values.map(\.element)
+        let documentNode: AXNodeSnapshot = {
+            if let listEl = listNode.element,
+               !targetElements.isEmpty,
+               targetElements.allSatisfy({ isAncestor(listEl, of: $0, maxHops: 64) }) {
+                return listNode
+            }
+            if let containerEl = chatContainer.element,
+               !targetElements.isEmpty,
+               targetElements.allSatisfy({ isAncestor(containerEl, of: $0, maxHops: 64) }) {
+                return chatContainer
+            }
+            return chatContainer.element != nil ? chatContainer : listNode
+        }()
+
+        return finalizeTurnOutput(
+            win: win,
+            bundleId: bundleId,
+            privacy: privacy,
+            transcriptContainer: chatContainer,
+            documentContainer: documentNode,
+            turns: resolved.turns,
+            targetTurnIndex: resolved.targetTurnIndex,
+            slicedBlocks: resolved.slicedBlocks,
+            partialWarning: didTruncate || budget <= 0,
+            resolvedAnchorElement: resolvedEl
+        )
+    }
+
+    private func isAncestor(_ ancestor: AXUIElement, of descendant: AXUIElement, maxHops: Int = 64) -> Bool {
         var cur: AXUIElement? = descendant
         for _ in 0..<maxHops {
             guard let node = cur else { return false }
@@ -3512,13 +3683,16 @@ public final class AXExtractor {
     ) -> (snapshot: AXNodeSnapshot, rawChildren: [AXUIElement], skipRecurse: Bool) {
         let attrs: [String] = includeChildren
             ? [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-               kAXValueAttribute, "AXDOMClassList", kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute]
+               kAXValueAttribute, "AXDOMClassList", kAXPositionAttribute, kAXSizeAttribute, "AXIdentifier", kAXChildrenAttribute]
             : [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-               kAXValueAttribute, "AXDOMClassList", kAXPositionAttribute, kAXSizeAttribute]
+               kAXValueAttribute, "AXDOMClassList", kAXPositionAttribute, kAXSizeAttribute, "AXIdentifier"]
         var valuesRef: CFArray?
         let err = AXUIElementCopyMultipleAttributeValues(el, attrs as CFArray, [], &valuesRef)
         guard err == .success, let arr = valuesRef as? [Any] else {
-            var snap = AXNodeSnapshot(role: axString(el, kAXRoleAttribute) ?? "AXGroup")
+            var snap = AXNodeSnapshot(
+                role: axString(el, kAXRoleAttribute) ?? "AXGroup",
+                identifier: axString(el, "AXIdentifier") ?? ""
+            )
             snap.element = el
             snap.clipElements = clips
             return (snap, [], true)
@@ -3539,6 +3713,7 @@ public final class AXExtractor {
         if arr.count > 7, CFGetTypeID(arr[7] as CFTypeRef) == AXValueGetTypeID() {
             AXValueGetValue(arr[7] as! AXValue, .cgSize, &sz)
         }
+        let identifier = (arr.count > 8 ? arr[8] as? String : nil) ?? ""
 
         let isSecure = subrole == "AXSecureTextField"
         let isEditable = role == "AXTextField" || role == "AXComboBox" || role == "AXSearchField"
@@ -3546,9 +3721,11 @@ public final class AXExtractor {
         let skipRecurse = isSecure
             || role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton"
             || role == "AXCheckBox" || role == "AXRadioButton" || role == "AXListMarker"
+            || role == "AXOutline"
             || subrole == "AXLandmarkNavigation" || subrole == "AXLandmarkBanner" || subrole == "AXLandmarkComplementary"
 
-        let rawChildren = (includeChildren && !skipRecurse && arr.count > 8) ? ((arr[8] as? [AXUIElement]) ?? []) : []
+        let allChildren = (includeChildren && arr.count > 9) ? ((arr[9] as? [AXUIElement]) ?? []) : []
+        let rawChildren = skipRecurse ? [] : allChildren
         var snapshot = AXNodeSnapshot(
             role: role,
             subrole: subrole,
@@ -3559,7 +3736,9 @@ public final class AXExtractor {
             frame: CGRect(origin: pt, size: sz),
             isEditable: isEditable,
             isSecure: isSecure,
-            children: []
+            children: [],
+            identifier: identifier,
+            rawChildCount: allChildren.count
         )
         snapshot.element = el
         snapshot.clipElements = clips
@@ -3768,6 +3947,7 @@ public final class AXExtractor {
     private func appDisplayName(for bundleId: String) -> String {
         switch bundleId {
         case "com.google.antigravity": return "Antigravity"
+        case "com.google.GeminiMacOS": return "Gemini"
         case "com.openai.codex": return "Codex"
         case "com.deepseek.dsh": return "DeepSeek Harness"
         case "com.anthropic.claudefordesktop": return "Claude"

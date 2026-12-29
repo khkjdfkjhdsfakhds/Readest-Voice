@@ -1203,7 +1203,7 @@ final class QuickReadHighlightCoordinator {
             viewport = viewport.intersection(rawFrame)
         }
         let stepAttrs = [kAXParentAttribute, kAXRoleAttribute] as CFArray
-        for _ in 0..<56 {
+        for _ in 0..<64 {
             guard QuickReadHighlightGeometry.usable(viewport) else { return nil }
             if query.isSameElement(cursor, source.window) { return matchedDocument ? viewport : nil }
             let step = query.multiple(cursor, stepAttrs)
