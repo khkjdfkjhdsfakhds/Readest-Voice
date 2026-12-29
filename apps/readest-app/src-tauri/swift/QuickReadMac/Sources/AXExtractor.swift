@@ -2,6 +2,15 @@ import AppKit
 import ApplicationServices
 import Foundation
 
+@_silgen_name("AXTextMarkerRangeGetTypeID")
+private func axTextMarkerRangeGetTypeID() -> CFTypeID
+
+@_silgen_name("AXTextMarkerRangeCopyStartMarker")
+private func axTextMarkerRangeCopyStartMarker(_ range: CFTypeRef) -> Unmanaged<AnyObject>?
+
+@_silgen_name("AXTextMarkerRangeCopyEndMarker")
+private func axTextMarkerRangeCopyEndMarker(_ range: CFTypeRef) -> Unmanaged<AnyObject>?
+
 // MARK: - Pure Testable AX Snapshot Model
 // Decouples extraction, filtering, reply-boundary slicing, and UTF-16 offset
 // math from live AXUIElement IPC so all tricky cases are unit-tested cleanly.
@@ -79,6 +88,39 @@ public enum AXExtractionRules {
         "com.openai.codex",
         "com.anthropic.claudefordesktop",
     ]
+
+    public static let knownBrowserBundles: Set<String> = [
+        "com.google.Chrome",
+        "com.google.Chrome.canary",
+        "com.google.Chrome.beta",
+        "com.google.Chrome.dev",
+        "com.microsoft.edgemac",
+        "com.microsoft.edgemac.Beta",
+        "com.microsoft.edgemac.Dev",
+        "com.microsoft.edgemac.Canary",
+        "com.brave.Browser",
+        "com.brave.Browser.beta",
+        "com.brave.Browser.nightly",
+        "company.thebrowser.Browser",
+        "company.thebrowser.dia",
+        "org.chromium.Chromium",
+        "com.vivaldi.Vivaldi",
+        "com.operasoftware.Opera",
+        "com.operasoftware.OperaGX",
+        "com.operasoftware.OperaAir",
+        "ai.perplexity.comet",
+        "com.openai.atlas",
+        "org.mozilla.firefox",
+        "org.mozilla.firefoxdeveloperedition",
+        "org.mozilla.nightly",
+        "app.zen-browser.zen",
+    ]
+
+    public static func accessibilityWakeAttribute(for bundleId: String) -> String? {
+        if knownElectronBundles.contains(bundleId) { return "AXManualAccessibility" }
+        if knownBrowserBundles.contains(bundleId) { return "AXEnhancedUserInterface" }
+        return nil
+    }
 
     public static let terminalBundles: Set<String> = [
         "com.apple.Terminal",
@@ -792,6 +834,7 @@ public struct SourceSnapshot {
 public final class AXExtractor {
     private let queue = DispatchQueue(label: "com.readest.voice.quickread.ax", qos: .userInitiated)
     private var wokenPids = Set<pid_t>()
+    private var prewarmedSelectionPids: [pid_t: Date] = [:]
     private let wokenLock = NSLock()
     /// Stores the last transcript turns bound to a random snapshot UUID for `[继续读下一条回复]`.
     private var lastTranscriptLock = NSLock()
@@ -805,12 +848,25 @@ public final class AXExtractor {
 
     private let selectionQueue = DispatchQueue(label: "com.readest.voice.quickread.selection", qos: .userInteractive)
 
+    private func recordPrewarmIfNeeded(pid: pid_t) -> Bool {
+        wokenLock.lock()
+        defer { wokenLock.unlock() }
+        let now = Date()
+        if prewarmedSelectionPids[pid] != nil { return false }
+        if prewarmedSelectionPids.count > 64 {
+            prewarmedSelectionPids = prewarmedSelectionPids.filter { now.timeIntervalSince($0.value) < 3600 }
+        }
+        prewarmedSelectionPids[pid] = now
+        return true
+    }
+
     func prewarmSelection(pid: pid_t, bundleId: String) {
-        guard AXExtractionRules.knownElectronBundles.contains(bundleId) else { return }
+        guard let attr = AXExtractionRules.accessibilityWakeAttribute(for: bundleId),
+              recordPrewarmIfNeeded(pid: pid) else { return }
         selectionQueue.async {
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 0.08)
-            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanTrue)
         }
     }
 
@@ -829,6 +885,7 @@ public final class AXExtractor {
     struct ToolbarPress {
         let window: AXUIElement
         let hit: AXUIElement
+        let hitAncestors: [AXUIElement]
         let focused: AXUIElement?
         let initial: [SelectionFingerprint]
         let rightSelection: SelectionActionSnapshot?
@@ -837,6 +894,13 @@ public final class AXExtractor {
     struct ToolbarVerification {
         let snapshot: SelectionActionSnapshot?
         let menu: SelectionMenuState
+        let needsWarmupRetry: Bool
+
+        init(snapshot: SelectionActionSnapshot?, menu: SelectionMenuState, needsWarmupRetry: Bool = false) {
+            self.snapshot = snapshot
+            self.menu = menu
+            self.needsWarmupRetry = needsWarmupRetry
+        }
     }
 
     func captureToolbarPress(source: ToolbarSource, pointer: ToolbarPointer, right: Bool,
@@ -855,10 +919,11 @@ public final class AXExtractor {
                                                  searchWeb: false).prefix(8).compactMap { element in
                 Date() < deadline ? self.selectionFingerprint(element, text: "") : nil
             }
-            let selection = right ? self.readToolbarSelection(source: source, window: window, hit: hitPath, focus: focusPath,
+            let selection = right ? self.readToolbarSelection(app: app, source: source, window: window, hit: hitPath, focus: focusPath,
                                                               pointer: pointer, gesture: .rightClick, menu: .closed,
-                                                              deadline: deadline) : nil
-            return ToolbarPress(window: window, hit: hit, focused: focus, initial: initial, rightSelection: selection)
+                                                              deadline: deadline).snapshot : nil
+            return ToolbarPress(window: window, hit: hit, hitAncestors: hitPath.map(\.element), focused: focus,
+                                initial: initial, rightSelection: selection)
         }, completion: completion)
     }
 
@@ -906,7 +971,8 @@ public final class AXExtractor {
         let menu: SelectionMenuState
         if let menuElement { menu = .open(axFrame(menuElement).map(pointer.coordinates.rect)) }
         else if let menuHint { menu = menuHint }
-        else if focus == nil || (focusPath + hitPath).contains(where: { $0.role.role == "AXMenuItem" }) || gesture == .rightClick {
+        else if (focusPath + hitPath).contains(where: { $0.role.role == "AXMenuItem" }) || gesture == .rightClick ||
+                    (focus == nil && (!gesture.isMouse || hit == nil)) {
             menu = .unknown
         } else { menu = .closed }
         guard Date() < deadline else { return none }
@@ -933,9 +999,9 @@ public final class AXExtractor {
             }
         }
         let startHitPath = press.map { toolbarPath($0.hit, deadline: deadline) } ?? []
-        let snapshot = readToolbarSelection(source: source, window: window, hit: hitPath, focus: focusPath,
+        let result = readToolbarSelection(app: app, source: source, window: window, hit: hitPath, focus: focusPath,
             pointer: pointer, gesture: gesture, menu: menu, deadline: deadline, press: press, startHit: startHitPath)
-        return ToolbarVerification(snapshot: snapshot, menu: menu)
+        return ToolbarVerification(snapshot: result.snapshot, menu: menu, needsWarmupRetry: result.needsWarmupRetry)
     }
 
     private typealias RolePath = [(element: AXUIElement, role: SelectionRole)]
@@ -943,7 +1009,27 @@ public final class AXExtractor {
     private func toolbarApp(_ source: ToolbarSource) -> AXUIElement {
         let app = AXUIElementCreateApplication(source.pid)
         AXUIElementSetMessagingTimeout(app, 0.035)
+        if let attr = AXExtractionRules.accessibilityWakeAttribute(for: source.bundleId),
+           recordPrewarmIfNeeded(pid: source.pid) {
+            AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanTrue)
+        }
         return app
+    }
+
+    private func requestWebBoundsWarmupRetry(app: AXUIElement, pid: pid_t) -> Bool {
+        wokenLock.lock()
+        let warmedAt = prewarmedSelectionPids[pid]
+        wokenLock.unlock()
+        if let warmedAt {
+            return Date().timeIntervalSince(warmedAt) < 2.0
+        }
+        if (axRawAttr(app, "AXEnhancedUserInterface") as? Bool) == false {
+            if recordPrewarmIfNeeded(pid: pid) {
+                AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            }
+            return true
+        }
+        return false
     }
 
     private func toolbarHit(_ pointer: ToolbarPointer, pid: pid_t) -> AXUIElement? {
@@ -964,14 +1050,33 @@ public final class AXExtractor {
     private func toolbarPath(_ element: AXUIElement, deadline: Date) -> RolePath {
         var path: RolePath = []
         var next: AXUIElement? = element
-        while let node = next, path.count < 10, Date() < deadline {
+        let attrs: [String] = [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute, "AXEditable"]
+        while let node = next, path.count < 48, Date() < deadline {
             AXUIElementSetMessagingTimeout(node, 0.035)
-            guard let role = axString(node, kAXRoleAttribute) else { break }
-            let subrole = axString(node, kAXSubroleAttribute) ?? ""
-            let editable = (role == "AXCell" || role == "AXGroup") && (axRawAttr(node, "AXEditable") as? Bool == true || isElementEditable(node))
+            var valuesRef: CFArray?
+            let role: String
+            let subrole: String
+            let parent: AXUIElement?
+            let editableAttr: Bool
+            if AXUIElementCopyMultipleAttributeValues(node, attrs as CFArray, [], &valuesRef) == .success,
+               let arr = valuesRef as? [Any], arr.count >= 3,
+               let r = arr[0] as? String {
+                role = r
+                subrole = (arr[1] as? String) ?? ""
+                parent = CFGetTypeID(arr[2] as CFTypeRef) == AXUIElementGetTypeID() ? (arr[2] as! AXUIElement) : nil
+                editableAttr = arr.count > 3 && (arr[3] as? Bool == true)
+            } else if let r = axString(node, kAXRoleAttribute) {
+                role = r
+                subrole = axString(node, kAXSubroleAttribute) ?? ""
+                parent = axElement(node, kAXParentAttribute)
+                editableAttr = false
+            } else {
+                break
+            }
+            let editable = (role == "AXCell" || role == "AXGroup") && (editableAttr || isElementEditable(node))
             path.append((node, SelectionRole(role: role, subrole: subrole, editable: editable)))
             if role == "AXWindow" || role == "AXApplication" { break }
-            next = axElement(node, kAXParentAttribute)
+            next = parent
         }
         return path
     }
@@ -979,21 +1084,26 @@ public final class AXExtractor {
     private func toolbarCandidates(hit: RolePath, focused: RolePath, window: AXUIElement, deadline: Date,
                                    searchWeb: Bool = true) -> [AXUIElement] {
         var candidates: [AXUIElement] = []
+        if SelectionRole.shouldPrioritizeWebArea(hit: hit.map(\.role)),
+           let web = hit.first(where: { $0.role.role == "AXWebArea" })?.element {
+            candidates.append(web)
+        }
         for entry in hit + focused where ["AXTextArea", "AXTextField", "AXSearchField", "AXStaticText", "AXGroup", "AXWebArea", "AXCell"].contains(entry.role.role) {
             if !candidates.contains(where: { CFEqual($0, entry.element) }) { candidates.append(entry.element) }
         }
         if searchWeb, !(hit + focused).contains(where: { $0.role.role == "AXWebArea" }), Date() < deadline,
-           let web = findShallowWebArea(window, maxDepth: 8, budget: 100, deadline: deadline),
+           let web = findShallowWebArea(window, maxDepth: 12, budget: 200, deadline: deadline),
            !candidates.contains(where: { CFEqual($0, web) }) { candidates.append(web) }
         return candidates
     }
 
-    private func readToolbarSelection(source: ToolbarSource, window: AXUIElement, hit: RolePath, focus: RolePath,
+    private func readToolbarSelection(app: AXUIElement, source: ToolbarSource, window: AXUIElement, hit: RolePath, focus: RolePath,
                                       pointer: ToolbarPointer, gesture: SelectionGesture, menu: SelectionMenuState,
-                                      deadline: Date, press: ToolbarPress? = nil, startHit: RolePath = []) -> SelectionActionSnapshot? {
+                                      deadline: Date, press: ToolbarPress? = nil, startHit: RolePath = []) -> (snapshot: SelectionActionSnapshot?, needsWarmupRetry: Bool) {
         let windowFrame = axFrame(window).map(pointer.coordinates.rect)
+        var needsWarmupRetry = false
         for element in toolbarCandidates(hit: hit, focused: focus, window: window, deadline: deadline) {
-            guard Date() < deadline else { return nil }
+            guard Date() < deadline else { return (nil, false) }
             let provider = hit.firstIndex(where: { CFEqual($0.element, element) }).map { Array(hit[$0...]) }
                 ?? focus.firstIndex(where: { CFEqual($0.element, element) }).map { Array(focus[$0...]) }
                 ?? toolbarPath(element, deadline: deadline)
@@ -1013,17 +1123,30 @@ public final class AXExtractor {
             let mouseBounds = tail.map {
                 SelectionToolbarPlacement.nearSelection(pointer.logical, tail: $0, lineHeight: geometry.lineHeight)
             } ?? false
+            if gesture.isMouse && !mouseBounds && roles.first?.role == "AXWebArea" &&
+                geometry.selection == nil && geometry.lines.isEmpty &&
+                requestWebBoundsWarmupRetry(app: app, pid: source.pid) {
+                needsWarmupRetry = true
+            }
             let rangeDelta = press?.initial.contains { fingerprint.hasRangeDelta(from: $0) } == true
             let prior = press?.rightSelection?.fingerprint
             // A right-down baseline itself must be verified before it can authorize right-up.
             let hasPrior = prior.map { !fingerprint.differs(from: $0) } ?? (press == nil)
             guard gesture.verifies(hasText: true, hasMouseBounds: mouseBounds, hasRangeDelta: rangeDelta,
                                    hasPriorSelection: hasPrior, mouseInsideWebFallback: insideWeb) else { continue }
-            return SelectionActionSnapshot(pid: source.pid, bundleId: source.bundleId, appName: source.name, text: text,
+            let snapshot = SelectionActionSnapshot(pid: source.pid, bundleId: source.bundleId, appName: source.name, text: text,
                 window: window, fingerprint: fingerprint, geometry: geometry, windowFrame: windowFrame,
                 cursor: pointer.logical, gesture: gesture, menu: menu, sourcePrivacy: QuickReadSourcePrivacy(.axSelection))
+            return (snapshot, false)
         }
-        return nil
+        return (nil, needsWarmupRetry)
+    }
+
+    private func markerEdge(_ element: AXUIElement, markers: AnyObject, isStart: Bool) -> AnyObject? {
+        let attr = isStart ? "AXStartTextMarkerForTextMarkerRange" : "AXEndTextMarkerForTextMarkerRange"
+        if let edge = axParameter(element, attr, markers) { return edge }
+        guard CFGetTypeID(markers) == axTextMarkerRangeGetTypeID() else { return nil }
+        return (isStart ? axTextMarkerRangeCopyStartMarker(markers) : axTextMarkerRangeCopyEndMarker(markers))?.takeRetainedValue()
     }
 
     private func selectionFingerprint(_ element: AXUIElement, text: String) -> SelectionFingerprint {
@@ -1038,6 +1161,7 @@ public final class AXExtractor {
         var first: CGRect?
         var last: CGRect?
         var lineHeight: CGFloat?
+        let lineLimit = min(80, (windowFrame?.height ?? 200) * 0.4)
         if let range = selection.selectedRange, range.location >= 0, range.length > 0,
            range.location <= Int.max - range.length {
             whole = boundsForRange(range, in: element)
@@ -1052,16 +1176,25 @@ public final class AXExtractor {
             let markerBounds = "AXBoundsForTextMarkerRange"
             whole = whole ?? parameterRect(element, markerBounds, markers)
             for isStart in [true, false] {
-                let name = isStart ? "AXStartTextMarkerForTextMarkerRange" : "AXEndTextMarkerForTextMarkerRange"
+                guard let edge = markerEdge(element, markers: markers, isStart: isStart) else { continue }
                 let step = isStart ? "AXNextTextMarkerForTextMarker" : "AXPreviousTextMarkerForTextMarker"
-                guard let edge = axParameter(element, name, markers), let neighbor = axParameter(element, step, edge),
-                      let edgeRange = axParameter(element, "AXTextMarkerRangeForUnorderedTextMarkers", [edge, neighbor] as CFArray),
-                      let bounds = parameterRect(element, markerBounds, edgeRange) else { continue }
-                if isStart { first = first ?? bounds } else { last = last ?? bounds }
-                lineHeight = lineHeight ?? bounds.height
+                let edgeChar = axParameter(element, step, edge)
+                    .flatMap { axParameter(element, "AXTextMarkerRangeForUnorderedTextMarkers", [edge, $0] as CFArray) }
+                    .flatMap { parameterRect(element, markerBounds, $0) }
+                let lineAttr = isStart ? "AXRightLineTextMarkerRangeForTextMarker" : "AXLeftLineTextMarkerRangeForTextMarker"
+                let clippedLine = axParameter(element, lineAttr, edge)
+                    .flatMap { parameterRect(element, markerBounds, $0) }
+                    .flatMap { rect -> CGRect? in
+                        let candidate = whole.map { rect.intersection($0) } ?? rect
+                        return SelectionToolbarPlacement.isRectUsable(candidate) && candidate.height <= lineLimit ? candidate : nil
+                    }
+                let bounds = clippedLine ?? edgeChar
+                if let bounds {
+                    if isStart { first = first ?? bounds } else { last = last ?? bounds }
+                }
+                lineHeight = lineHeight ?? edgeChar?.height ?? bounds?.height
             }
         }
-        let lineLimit = min(80, (windowFrame?.height ?? 200) * 0.4)
         first = first.flatMap { $0.height <= lineLimit ? coordinates.rect($0) : nil }
         last = last.flatMap { $0.height <= lineLimit ? coordinates.rect($0) : nil }
         let height = lineHeight.flatMap { $0 <= lineLimit ? $0 : nil } ?? 16
@@ -1404,9 +1537,9 @@ public final class AXExtractor {
             )
         }
 
-        // Step 1: Safe Electron AX wake-up if needed
-        if AXExtractionRules.knownElectronBundles.contains(snapshot.bundleId) {
-            ensureElectronAXAwake(axApp: axApp, pid: snapshot.pid, budgetSec: 1.5)
+        // Step 1: Safe Electron / Browser AX wake-up if needed
+        if let wakeAttr = AXExtractionRules.accessibilityWakeAttribute(for: snapshot.bundleId) {
+            ensureElectronAXAwake(axApp: axApp, pid: snapshot.pid, attribute: wakeAttr, budgetSec: 1.5)
         }
 
         // Re-check selection on AXWebArea after waking Electron AX
@@ -1679,13 +1812,30 @@ public final class AXExtractor {
         )
     }
 
-    // MARK: - Electron AX Wake-Up
+    // MARK: - Electron & Browser AX Wake-Up
 
-    private func ensureElectronAXAwake(axApp: AXUIElement, pid: pid_t, budgetSec: TimeInterval) {
+    private func ensureElectronAXAwake(axApp: AXUIElement, pid: pid_t, attribute: String, budgetSec: TimeInterval) {
         wokenLock.lock()
         let alreadyWoken = wokenPids.contains(pid)
         wokenLock.unlock()
         if alreadyWoken { return }
+
+        if attribute == "AXEnhancedUserInterface" {
+            if (axRawAttr(axApp, attribute) as? Bool) == true {
+                wokenLock.lock()
+                wokenPids.insert(pid)
+                prewarmedSelectionPids[pid] = Date()
+                wokenLock.unlock()
+                return
+            }
+            _ = AXUIElementSetAttributeValue(axApp, attribute as CFString, kCFBooleanTrue)
+            wokenLock.lock()
+            wokenPids.insert(pid)
+            prewarmedSelectionPids[pid] = Date()
+            wokenLock.unlock()
+            usleep(min(50_000, useconds_t(max(0, budgetSec * 1_000_000))))
+            return
+        }
 
         if let win = axElement(axApp, kAXFocusedWindowAttribute),
            let web = findShallowWebArea(win, maxDepth: 10, budget: 100),
@@ -1696,7 +1846,7 @@ public final class AXExtractor {
             return
         }
 
-        _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(axApp, attribute as CFString, kCFBooleanTrue)
         let intervals: [useconds_t] = [50_000, 100_000, 150_000, 200_000, 300_000, 400_000]
         let end = Date().addingTimeInterval(budgetSec)
         for us in intervals {

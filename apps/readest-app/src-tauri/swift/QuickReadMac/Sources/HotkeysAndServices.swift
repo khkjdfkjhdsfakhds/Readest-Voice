@@ -332,6 +332,7 @@ final class SelectionBubbleMonitor {
         var checked: SelectionFingerprint?
         var waitingForMenuClose = false
         var menuRetries = 3
+        var warmupRetries = 2
         var observerChecks: SelectionReverification
         var expires = Date().addingTimeInterval(1.2)
         var verifying = false
@@ -482,8 +483,12 @@ final class SelectionBubbleMonitor {
                     }
                 } else {
                     let press = active.down?.capture
-                    let identities = [active.checked?.anchor, press?.hit, press?.focused].compactMap { $0 }
-                    if !identities.contains(where: { CFEqual($0, element) }) { invalidate() }
+                    let identities = [active.checked?.anchor, press?.hit, press?.focused].compactMap { $0 } + (press?.hitAncestors ?? [])
+                    let matches = identities.contains(where: { CFEqual($0, element) })
+                    if SelectionRole.shouldInvalidateOnFocusChange(pressCaptureInFlight: pressCapture != nil,
+                                                                   matchesKnownIdentity: matches) {
+                        invalidate()
+                    }
                 }
             } else if down == nil { hide() }
         case kAXMenuOpenedNotification:
@@ -617,6 +622,11 @@ final class SelectionBubbleMonitor {
     private func apply(_ result: AXExtractor.ToolbarVerification, to gesture: ActiveGesture, observerOnly: Bool) {
         guard let snapshot = result.snapshot else {
             hide()
+            if result.needsWarmupRetry && gesture.warmupRetries > 0 && Date() < gesture.expires {
+                gesture.warmupRetries -= 1
+                schedule(gesture, after: 0.15, observerOnly: observerOnly)
+                return
+            }
             switch result.menu {
             case .open(nil) where gesture.checked != nil:
                 gesture.waitingForMenuClose = true

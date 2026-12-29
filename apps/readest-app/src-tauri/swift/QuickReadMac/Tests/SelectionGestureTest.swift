@@ -37,8 +37,11 @@ import Carbon
         let table = SelectionRole(role: "AXTable")
         let cell = SelectionRole(role: "AXCell", editable: true)
         let text = SelectionRole(role: "AXStaticText")
+        let area = SelectionRole(role: "AXTextArea")
         let field = SelectionRole(role: "AXTextField")
         let group = SelectionRole(role: "AXGroup")
+        let editableGroup = SelectionRole(role: "AXGroup", editable: true)
+        let listMarker = SelectionRole(role: "AXListMarker")
         let web = SelectionRole(role: "AXWebArea")
         let secure = SelectionRole(role: "AXTextField", subrole: "AXSecureTextField")
         precondition(!SelectionRole.allows(hit: [row, list], focus: [field], provider: [field], isMouse: true))
@@ -47,6 +50,26 @@ import Carbon
         precondition(SelectionRole.allows(hit: [group, cell, row, table], focus: [field], provider: [cell, row, table], isMouse: true))
         precondition(SelectionRole.allows(hit: [group, web], focus: [group, web], provider: [web], isMouse: true))
         precondition(!SelectionRole.allows(hit: [field], focus: [secure], provider: [web], isMouse: false))
+        // Deep Chrome bullet list (<ul><li>) prose & margins/markers inside AXWebArea
+        let deepChromeBullet = [text, group, list] + Array(repeating: group, count: 12) + [web]
+        precondition(SelectionRole.allows(hit: deepChromeBullet, focus: [web], provider: [web], isMouse: true))
+        precondition(SelectionRole.allows(hit: [group, list, group, web], focus: [web], provider: [web], isMouse: true))
+        precondition(SelectionRole.allows(hit: [listMarker, group, list, web], focus: [web], provider: [web], isMouse: true))
+        precondition(SelectionRole.allows(hit: [text, group, row, list, web], focus: [web], provider: [web], isMouse: true))
+        // Sidebar rows / raw AXList / non-web AXList remain strictly blocked
+        precondition(!SelectionRole.allows(hit: [group, row, list, web], focus: [row], provider: [web], isMouse: true))
+        precondition(!SelectionRole.allows(hit: [list, group, web], focus: [web], provider: [web], isMouse: true))
+        precondition(!SelectionRole.allows(hit: [group, list], focus: [field], provider: [field], isMouse: true))
+        // WebArea candidate ordering vs editable web inputs & focus invalidation race guard
+        precondition(SelectionRole.shouldPrioritizeWebArea(hit: [text, group, list, web]))
+        precondition(SelectionRole.shouldPrioritizeWebArea(hit: [group, web]))
+        precondition(!SelectionRole.shouldPrioritizeWebArea(hit: [area, group, web]))
+        precondition(!SelectionRole.shouldPrioritizeWebArea(hit: [field, web]))
+        precondition(!SelectionRole.shouldPrioritizeWebArea(hit: [editableGroup, web]))
+        precondition(!SelectionRole.shouldPrioritizeWebArea(hit: [text, group]))
+        precondition(!SelectionRole.shouldInvalidateOnFocusChange(pressCaptureInFlight: true, matchesKnownIdentity: false))
+        precondition(!SelectionRole.shouldInvalidateOnFocusChange(pressCaptureInFlight: false, matchesKnownIdentity: true))
+        precondition(SelectionRole.shouldInvalidateOnFocusChange(pressCaptureInFlight: false, matchesKnownIdentity: false))
         for role in ["AXRow", "AXOutlineRow", "AXButton", "AXTab", "AXMenuItem", "AXList",
                      "AXToolbar", "AXImage", "AXRadioButton", "AXPopUpButton"] {
             precondition(!SelectionRole.allows(hit: [SelectionRole(role: role)], focus: [field], provider: [field], isMouse: true))

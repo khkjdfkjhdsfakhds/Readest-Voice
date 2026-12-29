@@ -199,6 +199,19 @@ struct AXRulesTestRunner {
         assertEq(normRes.sliced.count, 1, "normalized match should succeed")
         assertEq(normRes.sliced[0].text, "目标   文字继续往下说😀。", "must start strictly at 目标, NEVER leaking 前面的私人内容")
 
-        print("ALL 11 QuickReadMac AXExtractionRules tests PASSED!")
+        // 12. Browser & Electron accessibility wake attributes
+        for browser in ["com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser",
+                        "company.thebrowser.Browser", "org.mozilla.firefox", "app.zen-browser.zen"] {
+            assertEq(AXExtractionRules.accessibilityWakeAttribute(for: browser), "AXEnhancedUserInterface",
+                     "\(browser) must wake via AXEnhancedUserInterface")
+        }
+        assertEq(AXExtractionRules.accessibilityWakeAttribute(for: "com.google.antigravity"), "AXManualAccessibility",
+                 "Electron host must wake via AXManualAccessibility")
+        for nonBrowser in ["com.apple.Safari", "com.tencent.qq", "com.apple.TextEdit"] {
+            assertTrue(AXExtractionRules.accessibilityWakeAttribute(for: nonBrowser) == nil,
+                       "\(nonBrowser) must not force browser/electron wake attribute")
+        }
+
+        print("ALL 12 QuickReadMac AXExtractionRules tests PASSED!")
     }
 }

@@ -54,6 +54,7 @@ struct SelectionRole {
     private static let controls: Set<String> = [
         "AXButton", "AXTab", "AXMenu", "AXMenuItem", "AXToolbar", "AXImage", "AXRadioButton", "AXPopUpButton",
     ]
+    private static let strictRows: Set<String> = ["AXRow", "AXOutlineRow"]
     private static let rows: Set<String> = ["AXRow", "AXOutlineRow", "AXList"]
     private static let text: Set<String> = ["AXStaticText", "AXTextArea", "AXTextField", "AXSearchField"]
 
@@ -63,11 +64,29 @@ struct SelectionRole {
         if provider.contains(where: { controls.contains($0.role) }) || rows.contains(source.role) { return false }
         if isMouse && hit.contains(where: { controls.contains($0.role) }) { return false }
         let hitWithinText = hit.prefix { !rows.contains($0.role) }.contains { text.contains($0.role) || $0.editable }
-        if isMouse && hit.contains(where: { rows.contains($0.role) }) && !hitWithinText { return false }
+        let inWebListProse = source.role == "AXWebArea" &&
+            hit.contains(where: { $0.role == "AXWebArea" }) &&
+            hit.first.map { !rows.contains($0.role) } == true &&
+            !hit.contains(where: { strictRows.contains($0.role) })
+        if isMouse && hit.contains(where: { rows.contains($0.role) }) && !hitWithinText && !inWebListProse { return false }
         if let focused = focus.first, controls.contains(focused.role) || rows.contains(focused.role) {
             return isMouse && hitWithinText
         }
         return true
+    }
+
+    /// Prefer `AXWebArea` ahead of non-editable leaf text/group nodes so multi-span web selections
+    /// (bold, links, inline code, paragraphs) read full text and marker bounds, while editable web
+    /// inputs (`<textarea>`, `<input>`) still keep priority over `AXWebArea`.
+    static func shouldPrioritizeWebArea(hit: [Self]) -> Bool {
+        guard hit.contains(where: { $0.role == "AXWebArea" }) else { return false }
+        let beforeWeb = hit.prefix { $0.role != "AXWebArea" }
+        let inputs: Set<String> = ["AXTextArea", "AXTextField", "AXSearchField"]
+        return !beforeWeb.contains(where: { inputs.contains($0.role) || $0.editable })
+    }
+
+    static func shouldInvalidateOnFocusChange(pressCaptureInFlight: Bool, matchesKnownIdentity: Bool) -> Bool {
+        !pressCaptureInFlight && !matchesKnownIdentity
     }
 }
 
