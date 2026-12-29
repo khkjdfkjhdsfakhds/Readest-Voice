@@ -36,15 +36,24 @@ struct QuickReadHighlightWindow {
     let layer: Int
 
     static func onScreen() -> [Self]? {
+        let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
+        let menuLayer = Int(CGWindowLevelForKey(.mainMenuWindow))
         // Only public window metadata is used. No window image or screen permission.
-        (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]])?.compactMap { item in
+        return (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]])?.compactMap { item in
             guard let number = item[kCGWindowNumber as String] as? NSNumber,
                   let owner = item[kCGWindowOwnerPID as String] as? NSNumber,
                   let layer = item[kCGWindowLayer as String] as? NSNumber,
                   let bounds = item[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: bounds), QuickReadHighlightGeometry.usable(rect),
-                  (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue != 0 else { return nil }
-            return Self(id: number.uint32Value, pid: owner.int32Value, frame: rect, layer: layer.intValue)
+                  (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0 > 0.01 else { return nil }
+            let layerValue = layer.intValue
+            let ownerName = item[kCGWindowOwnerName as String] as? String
+            if ownerName == "Window Server" || layerValue == menuLayer { return nil }
+            if layerValue >= dockLayer,
+               NSRunningApplication(processIdentifier: owner.int32Value)?.bundleIdentifier == "com.apple.dock" {
+                return nil
+            }
+            return Self(id: number.uint32Value, pid: owner.int32Value, frame: rect, layer: layerValue)
         }
     }
 
@@ -53,7 +62,7 @@ struct QuickReadHighlightWindow {
         guard frontmost == pid, let index = windows.firstIndex(where: { $0.id == source && $0.pid == pid }) else { return nil }
         let target = windows[index].frame
         for window in windows[..<index] where !overlays.contains(window.id) {
-            if window.pid == ownPid {
+            if window.pid == ownPid || window.layer > 0 {
                 if rects.contains(where: { $0.intersects(window.frame) }) { return nil }
             } else if target.intersects(window.frame) {
                 return nil

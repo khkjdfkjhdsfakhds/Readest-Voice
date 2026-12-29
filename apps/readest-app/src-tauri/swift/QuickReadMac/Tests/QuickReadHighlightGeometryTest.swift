@@ -58,10 +58,14 @@ struct QuickReadHighlightGeometryTest {
         let source = QuickReadHighlightWindow(id: 9, pid: 4, frame: frame, layer: 0)
         let occluder = QuickReadHighlightWindow(id: 7, pid: 3, frame: CGRect(x: 250, y: 10, width: 95, height: 80), layer: 0)
         let overlay = QuickReadHighlightWindow(id: 6, pid: 8, frame: rect, layer: 0)
+        let floatingNonOverlapping = QuickReadHighlightWindow(id: 5, pid: 3, frame: CGRect(x: 200, y: 10, width: 90, height: 50), layer: 3)
+        let floatingOverlapping = QuickReadHighlightWindow(id: 4, pid: 3, frame: rect, layer: 3)
         let visible = { (windows: [QuickReadHighlightWindow], front: pid_t, overlays: Set<CGWindowID>) in
             QuickReadHighlightWindow.visibleFrame(windows: windows, source: 9, pid: 4, frontmost: front, ownPid: 8, excluding: overlays, rects: [rect])
         }
         precondition(visible([source], 4, []) == frame)
+        precondition(visible([floatingNonOverlapping, source], 4, []) == frame)
+        precondition(visible([floatingOverlapping, source], 4, []) == nil)
         precondition(visible([occluder, source], 4, []) == nil)
         precondition(visible([overlay, source], 4, []) == nil)
         precondition(visible([overlay, source], 4, [6]) == frame)
