@@ -76,11 +76,11 @@ final class QuickReadAudioCache {
         keychainUiLock.lock()
         defer { keychainUiLock.unlock() }
         var previousUiAllowed: DarwinBoolean = true
-        let hasPreviousUi = SecKeychainGetUserInteractionAllowed(&previousUiAllowed) == errSecSuccess
-        _ = SecKeychainSetUserInteractionAllowed(false)
-        defer {
-            _ = SecKeychainSetUserInteractionAllowed(hasPreviousUi ? previousUiAllowed.boolValue : true)
+        guard SecKeychainGetUserInteractionAllowed(&previousUiAllowed) == errSecSuccess,
+              SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else {
+            throw Failure.protection
         }
+        defer { _ = SecKeychainSetUserInteractionAllowed(previousUiAllowed.boolValue) }
         var keychain: SecKeychain?
         let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db").path
         guard SecKeychainOpen(path, &keychain) == errSecSuccess, let keychain else { throw Failure.protection }
