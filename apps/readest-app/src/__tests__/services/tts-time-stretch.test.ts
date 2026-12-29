@@ -137,6 +137,16 @@ describe('timeStretch', () => {
     expect(output.every((s) => Number.isFinite(s))).toBe(true);
   });
 
+  test('ultra-slow tempo 0.05 produces ~20x length with finite non-zero samples', () => {
+    const input = makeSpeechLike(0.25);
+    const output = timeStretch(input, SR, 0.05);
+    const ratio = output.length / input.length;
+    expect(ratio).toBeGreaterThan(18);
+    expect(ratio).toBeLessThan(22);
+    expect(output.every((s) => Number.isFinite(s))).toBe(true);
+    expect(energy(output, 0, output.length)).toBeGreaterThan(0);
+  });
+
   test('very short input is returned as a copy (below two of the longest pitch periods)', () => {
     const input = makeSine(0.02, 440); // 20ms < 2 x (1/65 Hz) ≈ 31ms
     const output = timeStretch(input, SR, 2);

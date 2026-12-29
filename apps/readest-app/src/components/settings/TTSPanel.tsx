@@ -632,19 +632,6 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
               ]}
             />
           </SettingsRow>
-          <SettingsRow label='云端长文本确认阈值'>
-            <SettingsSelect
-              value={String(quickReadSettings.cloudConfirmThreshold)}
-              onChange={(event) =>
-                updateQuickRead({ cloudConfirmThreshold: Number(event.target.value) })
-              }
-              ariaLabel='云端长文本确认阈值'
-              options={[
-                { value: '1000', label: '1,000 字' },
-                { value: '2000', label: '2,000 字（推荐）' },
-              ]}
-            />
-          </SettingsRow>
           <SettingsRow
             label={
               axTrusted === true

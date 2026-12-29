@@ -62,12 +62,6 @@ export function normalizeQuickReadSettings(raw: unknown): QuickReadSettings {
       : [...DEFAULT_SELECTION_BUBBLE_ACTIONS],
     skipCodeBlocks: bool('skipCodeBlocks'),
     earconEnabled: bool('earconEnabled'),
-    cloudConfirmThreshold:
-      typeof value['cloudConfirmThreshold'] === 'number' &&
-      Number.isSafeInteger(value['cloudConfirmThreshold']) &&
-      value['cloudConfirmThreshold'] > 0
-        ? Math.min(value['cloudConfirmThreshold'], defaults.cloudConfirmThreshold)
-        : defaults.cloudConfirmThreshold,
     aiBundleIds: ids(value['aiBundleIds'], defaults.aiBundleIds),
     disabledBubbleBundleIds: ids(value['disabledBubbleBundleIds']),
     geminiTarget:

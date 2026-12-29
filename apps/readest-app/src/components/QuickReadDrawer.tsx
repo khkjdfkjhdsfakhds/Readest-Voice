@@ -1,8 +1,17 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { FiPause, FiPlay, FiSkipBack, FiSkipForward, FiSquare, FiX } from 'react-icons/fi';
 import type { QuickReadController } from '@/services/tts/quickRead/QuickReadController';
+import {
+  QUICK_READ_SPEED_DEFAULT,
+  QUICK_READ_SPEED_MAX,
+  QUICK_READ_SPEED_MIN,
+  QUICK_READ_SPEED_STEP,
+  formatQuickReadRate,
+  snapQuickReadRate,
+  stepQuickReadRate,
+} from '@/services/tts/quickRead/speed';
 import type { QuickReadSnapshot } from '@/services/tts/quickRead/types';
 
 interface QuickReadDrawerProps {
@@ -16,6 +25,16 @@ interface QuickReadDrawerProps {
  */
 const QuickReadDrawer: React.FC<QuickReadDrawerProps> = ({ controller, snapshot }) => {
   const [autoFollow, setAutoFollow] = useState(true);
+  const [draftRate, setDraftRate] = useState<number | null>(null);
+  const draggingRateRef = useRef(false);
+  const draftRateRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!draggingRateRef.current) {
+      draftRateRef.current = null;
+      setDraftRate(null);
+    }
+  }, [snapshot.rate]);
 
   useEffect(() => {
     if (!snapshot.drawerOpen || !autoFollow) return;
@@ -28,6 +47,16 @@ const QuickReadDrawer: React.FC<QuickReadDrawerProps> = ({ controller, snapshot 
   const isPlaying = snapshot.status === 'playing';
   const isFinished = snapshot.status === 'finished_reply';
   const canTogglePlayback = isPlaying || snapshot.status === 'paused' || isFinished;
+  const displayedRate = draftRate ?? snapshot.rate;
+  const sliderRate = snapQuickReadRate(displayedRate);
+  const commitDraftRate = () => {
+    if (!draggingRateRef.current) return;
+    draggingRateRef.current = false;
+    const next = draftRateRef.current;
+    draftRateRef.current = null;
+    setDraftRate(null);
+    if (next !== null) void controller.setRate(next);
+  };
   const badgeText = snapshot.localOnly
     ? `本地 · ${snapshot.engineBadge}`
     : `云端 · ${snapshot.engineBadge}`;
@@ -118,29 +147,6 @@ const QuickReadDrawer: React.FC<QuickReadDrawerProps> = ({ controller, snapshot 
           </div>
         )}
 
-        {snapshot.status === 'awaiting_cloud_confirm' && (
-          <div className='border-b border-base-content/10 px-5 py-3 text-sm' role='status'>
-            <p>
-              {snapshot.engineBadge} · 预计 {snapshot.estimatedSpokenChars} 字，命中缓存可复用。
-            </p>
-            {snapshot.paidCloud && (
-              <p>
-                {snapshot.cloudPrefetchMode === 'zero_prefetch'
-                  ? '极省 · 读完本句再请求下一句'
-                  : (snapshot.cloudPrefetchMode === 'smart_tail'
-                      ? '临近结尾预加载'
-                      : '始终提前预加载') + ' · 最多 1 句 / 300 字'}
-              </p>
-            )}
-            <button
-              type='button'
-              className='btn btn-primary btn-sm mt-2'
-              onClick={() => void controller.confirmCloud()}
-            >
-              继续云端朗读
-            </button>
-          </div>
-        )}
         {snapshot.status === 'error' && snapshot.canRetry && (
           <div className='border-b border-base-content/10 px-5 py-3 text-sm' role='alert'>
             <p>{snapshot.errorMessage}</p>
@@ -165,7 +171,7 @@ const QuickReadDrawer: React.FC<QuickReadDrawerProps> = ({ controller, snapshot 
             )}
           </div>
         )}
-        <div className='flex items-center justify-between gap-3 border-t border-base-content/10 px-5 py-3'>
+        <div className='flex flex-wrap items-center justify-between gap-3 border-t border-base-content/10 px-5 py-3'>
           <div className='text-xs text-base-content/60'>
             {snapshot.totalClauses > 0
               ? `第 ${Math.min(snapshot.clauseIndex + 1, snapshot.totalClauses)} / ${snapshot.totalClauses} 句`
@@ -208,21 +214,85 @@ const QuickReadDrawer: React.FC<QuickReadDrawerProps> = ({ controller, snapshot 
               <FiSquare size={15} />
             </button>
           </div>
-          <div className='flex items-center gap-1'>
-            {[1.0, 1.25, 1.5, 2.0].map((r) => (
-              <button
-                key={r}
-                type='button'
-                className={`rounded-md px-2 py-1 text-xs font-medium transition ${
-                  Math.abs(snapshot.rate - r) < 0.01
-                    ? 'bg-primary text-primary-content'
-                    : 'bg-base-content/5 text-base-content/70 hover:bg-base-content/10'
-                }`}
-                onClick={() => void controller.setRate(r)}
-              >
-                {r}×
-              </button>
-            ))}
+          <div className='flex items-center gap-1.5'>
+            <button
+              type='button'
+              className='btn btn-xs btn-ghost px-1.5 font-mono text-sm'
+              aria-label='降低语速'
+              title='减速 0.05×'
+              disabled={sliderRate <= QUICK_READ_SPEED_MIN}
+              onClick={() => {
+                draggingRateRef.current = false;
+                draftRateRef.current = null;
+                setDraftRate(null);
+                void controller.setRate(stepQuickReadRate(displayedRate, -1));
+              }}
+            >
+              −
+            </button>
+            <input
+              type='range'
+              aria-label='朗读语速'
+              min={QUICK_READ_SPEED_MIN}
+              max={QUICK_READ_SPEED_MAX}
+              step={QUICK_READ_SPEED_STEP}
+              value={sliderRate}
+              className='range range-primary range-xs w-28 sm:w-32'
+              onPointerDown={() => {
+                draggingRateRef.current = true;
+              }}
+              onMouseDown={() => {
+                draggingRateRef.current = true;
+              }}
+              onChange={(e) => {
+                const next = snapQuickReadRate(Number(e.target.value));
+                if (draggingRateRef.current) {
+                  draftRateRef.current = next;
+                  setDraftRate(next);
+                } else {
+                  draftRateRef.current = null;
+                  setDraftRate(null);
+                  void controller.setRate(next);
+                }
+              }}
+              onPointerUp={commitDraftRate}
+              onPointerCancel={commitDraftRate}
+              onMouseUp={commitDraftRate}
+              onBlur={commitDraftRate}
+            />
+            <button
+              type='button'
+              className='btn btn-xs btn-ghost px-1.5 font-mono text-sm'
+              aria-label='提高语速'
+              title='加速 0.05×'
+              disabled={sliderRate >= QUICK_READ_SPEED_MAX}
+              onClick={() => {
+                draggingRateRef.current = false;
+                draftRateRef.current = null;
+                setDraftRate(null);
+                void controller.setRate(stepQuickReadRate(displayedRate, 1));
+              }}
+            >
+              +
+            </button>
+            <button
+              type='button'
+              className={`min-w-[3.4rem] rounded-md px-2 py-1 text-center text-xs font-medium tabular-nums transition ${
+                Math.abs(displayedRate - QUICK_READ_SPEED_DEFAULT) < 0.005
+                  ? 'bg-base-content/5 text-base-content/75'
+                  : 'bg-primary/15 text-primary hover:bg-primary/25'
+              }`}
+              aria-label='重置语速为 1.0×'
+              title='点击重置为 1.0×'
+              onClick={() => {
+                draggingRateRef.current = false;
+                draftRateRef.current = null;
+                setDraftRate(null);
+                void controller.setRate(QUICK_READ_SPEED_DEFAULT);
+              }}
+            >
+              {formatQuickReadRate(displayedRate)}
+            </button>
           </div>
         </div>
       </div>

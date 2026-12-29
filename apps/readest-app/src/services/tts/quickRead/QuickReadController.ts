@@ -208,7 +208,6 @@ export class QuickReadController {
   #playbackGeneration = 0;
   #stateSeq = 0;
   #lifecycle: QuickReadLifecycle = 'cancelled';
-  #contentRevision = 0;
   #synthesisEpoch = 0;
   #receivedPayload = false;
   #wakePrefetch?: () => void;
@@ -240,12 +239,10 @@ export class QuickReadController {
   #hasNextReply = false;
   #nextReplyKey: string | null = null;
   #partialWarning = false;
-  #pendingCloudChars = 0;
   #errorCode: string | null = null;
   #errorMessage: string | null = null;
   #lastBillingFailureKey: string | null = null;
   #clearingBilling = false;
-  #confirmedCloudKey: string | null = null;
   #canRetry = false;
   #canSkip = false;
   #canReadClipboard = false;
@@ -310,7 +307,6 @@ export class QuickReadController {
   #syncWithCatalogChange(): void {
     if (this.#status === 'finished_reply') {
       this.#activeTarget = null;
-      this.#confirmedCloudKey = null;
       this.#emit();
       return;
     }
@@ -324,7 +320,6 @@ export class QuickReadController {
     } catch (error) {
       this.#invalidateSynthesis();
       this.#activeTarget = null;
-      this.#confirmedCloudKey = null;
       this.#surfaceError(error, false, this.#clauseIndex);
       return;
     }
@@ -345,7 +340,6 @@ export class QuickReadController {
       this.#invalidateSynthesis();
       this.#cancelActivePipeline();
       this.#activeTarget = resolved;
-      this.#confirmedCloudKey = null;
       this.#resumeOffset = 0;
       if (wasActive && resolved && this.#lifecycle === 'active') {
         void this.#startPlaybackFrom(this.#clauseIndex, ++this.#playbackGeneration);
@@ -409,7 +403,6 @@ export class QuickReadController {
       skipCodeBlocks: this.#settings.skipCodeBlocks,
       hasNextReply: this.#hasNextReply,
       partialWarning: this.#partialWarning,
-      pendingCloudChars: this.#pendingCloudChars,
       errorCode: this.#errorCode,
       errorMessage: this.#errorMessage,
       canRetry: this.#canRetry,
@@ -467,8 +460,6 @@ export class QuickReadController {
       this.#receivedPayload = false;
       this.#requestId = state.requestId;
       this.#pendingPause = undefined;
-      this.#pendingCloudChars = 0;
-      this.#confirmedCloudKey = null;
       this.#lastBillingFailureKey = null;
       this.#errorCode = null;
       this.#errorMessage = null;
@@ -499,7 +490,6 @@ export class QuickReadController {
     this.#receivedPayload = true;
     onAccepted?.();
     const token = ++this.#playbackGeneration;
-    this.#contentRevision += 1;
     this.#mode = payload.mode;
     this.#sourceKind = payload.sourceKind;
     this.#sourcePrivacy = quickReadSourcePrivacy(payload);
@@ -566,34 +556,6 @@ export class QuickReadController {
     await this.#startPlaybackFrom(this.#clauseIndex, token, this.#resumeOffset);
   }
 
-  async confirmCloud(): Promise<void> {
-    if (this.#status !== 'awaiting_cloud_confirm' || this.#clauses.length === 0) return;
-    const target = this.#activeTarget;
-    if (!target || !target.voiceId) return;
-    if (this.#lifecycle !== 'active') return;
-    const key = this.#buildCloudConfirmKey(target);
-    if (this.#nativeSpeech) {
-      const requestId = this.#requestId;
-      const stateSeq = this.#stateSeq;
-      const generation = this.#playbackGeneration;
-      if (
-        !requestId ||
-        !(await this.#nativeSpeech.confirmCloud(requestId, stateSeq, key).catch(() => false))
-      )
-        return;
-      if (
-        generation !== this.#playbackGeneration ||
-        this.#lifecycle !== 'active' ||
-        this.#stateSeq !== stateSeq
-      )
-        return;
-    }
-    this.#confirmedCloudKey = key;
-    this.#pendingCloudChars = 0;
-    const token = ++this.#playbackGeneration;
-    await this.#startPlaybackFrom(this.#clauseIndex, token, this.#resumeOffset);
-  }
-
   async togglePause(): Promise<void> {
     if (
       this.#status === 'playing' ||
@@ -628,7 +590,6 @@ export class QuickReadController {
         .catch(() => {});
     }
     this.#lifecycle = 'frozen';
-    this.#confirmedCloudKey = null;
     this.#cancelActivePipeline();
     this.#releaseOwnership();
     this.#status = 'paused';
@@ -680,10 +641,8 @@ export class QuickReadController {
     this.#clearMemoryCache();
     this.#status = 'idle';
     this.#activeTarget = null;
-    this.#pendingCloudChars = 0;
     this.#clipboardCharEstimate = 0;
     this.#clipboardAgeSec = null;
-    this.#confirmedCloudKey = null;
     this.#lastBillingFailureKey = null;
     this.#errorCode = null;
     this.#errorMessage = null;
@@ -786,6 +745,7 @@ export class QuickReadController {
 
   async setRate(nextRate: number, persist = true): Promise<void> {
     const clamped = this.#clampRate(nextRate);
+    if (Math.abs(clamped - this.#rate) < 0.001) return;
     const position = this.#playbackPosition?.();
     this.#reclaimPrefetch();
     this.#rate = clamped;
@@ -804,12 +764,10 @@ export class QuickReadController {
   }
 
   async toggleSkipCodeBlocks(): Promise<void> {
-    const wasPlaying = this.#abortController !== null || this.#status === 'awaiting_cloud_confirm';
-    this.#contentRevision += 1;
+    const wasPlaying = this.#abortController !== null;
     this.#reclaimPrefetch();
     const current = this.#clauses[this.#clauseIndex];
     this.#settings.skipCodeBlocks = !this.#settings.skipCodeBlocks;
-    this.#confirmedCloudKey = null;
     if (this.#rawText) {
       this.#clauses = buildQuickReadClauses({
         text: this.#rawText,
@@ -843,7 +801,6 @@ export class QuickReadController {
     this.#cancelActivePipeline();
     this.#activeTarget = prevStatus === 'idle' ? null : target;
     this.#resumeOffset = 0;
-    this.#confirmedCloudKey = null;
     this.#lastBillingFailureKey = null;
 
     if (
@@ -857,14 +814,8 @@ export class QuickReadController {
       const token = ++this.#playbackGeneration;
       await this.#startPlaybackFrom(this.#clauseIndex, token);
     } else {
-      // Keep paused/idle/awaiting_cloud_confirm/finished_reply in place without auto-playing.
-      if (prevStatus === 'awaiting_cloud_confirm') {
-        this.#pendingCloudChars = 0;
-        const token = ++this.#playbackGeneration;
-        await this.#startPlaybackFrom(this.#clauseIndex, token);
-      } else {
-        this.#emit();
-      }
+      // Keep paused/idle/finished_reply in place without auto-playing.
+      this.#emit();
     }
   }
 
@@ -882,29 +833,12 @@ export class QuickReadController {
     if (state && !this.#adoptRequest(state)) return;
     if (this.#lifecycle === 'cancelled' || this.#status === 'idle') return;
     this.#lifecycle = 'frozen';
-    this.#confirmedCloudKey = null;
     if (reason === 'audio_route_changed') this.#errorMessage = '音频设备已切换，已自动暂停防外放。';
     await this.pause();
   }
 
-  #buildCloudConfirmKey(target: FrozenQuickReadTarget): string {
-    return digestQuickReadIdentity([this.#contentRevision, this.#synthesisKey(target, '')]);
-  }
-
   #isPaid(target: FrozenQuickReadTarget): boolean {
     return target.paidCloud;
-  }
-
-  #confirmThreshold(): number {
-    return Math.min(2000, this.#settings.cloudConfirmThreshold);
-  }
-
-  #awaitCloudConfirmation(totalChars: number): void {
-    this.#detachPlayback();
-    this.#releaseOwnership();
-    this.#pendingCloudChars = totalChars;
-    this.#status = 'awaiting_cloud_confirm';
-    this.#emit();
   }
 
   async #startPlaybackFrom(startIndex: number, generation: number, rawOffset = 0): Promise<void> {
@@ -931,25 +865,9 @@ export class QuickReadController {
     this.#resumeOffset = rawOffset;
     this.#activeTarget = target;
     this.#status = 'extracting';
-    this.#pendingCloudChars = 0;
     this.#errorCode = this.#errorMessage = this.#lastBillingFailureKey = null;
     this.#canRetry = this.#canSkip = false;
     this.#emit();
-
-    try {
-      const totalChars = this.#estimatedChars(target);
-      if ((this.#isPaid(target) || !target.localOnly) && totalChars > this.#confirmThreshold()) {
-        const confirmKey = this.#buildCloudConfirmKey(target);
-        if (!current()) return;
-        if (this.#confirmedCloudKey !== confirmKey) {
-          this.#awaitCloudConfirmation(totalChars);
-          return;
-        }
-      }
-    } catch (err) {
-      if (current()) this.#surfaceError(err, false, firstIndex);
-      return;
-    }
 
     try {
       await this.#audio.ensureContext();
@@ -1097,7 +1015,7 @@ export class QuickReadController {
       this.#audio.scheduleChunk(session, buffer, {
         trimStartSec: audio.trimStartSec,
         mediaScale: audio.mediaScale,
-        gapSec: CLAUSE_GAP_SEC / this.#rate,
+        gapSec: Math.min(0.6, CLAUSE_GAP_SEC / this.#rate),
       });
     };
     const pump = async () => {
@@ -1431,16 +1349,7 @@ export class QuickReadController {
         this.#lifecycle !== 'active'
       )
         throw quickReadAbort();
-      const confirmationKey = this.#buildCloudConfirmKey(target);
       const estimatedChars = this.#estimatedChars(target);
-      if (
-        remote &&
-        estimatedChars > this.#confirmThreshold() &&
-        this.#confirmedCloudKey !== confirmationKey
-      ) {
-        this.#awaitCloudConfirmation(estimatedChars);
-        throw quickReadAbort();
-      }
       const state = quickReadBillingLedger.get(key);
       if (remote && (isUncertainQuickReadBilling(state) || state === 'in_flight')) {
         throw new QuickReadBillingError(
@@ -1449,7 +1358,7 @@ export class QuickReadController {
           state === 'in_flight',
         );
       }
-      return { confirmationKey, estimatedChars };
+      return { estimatedChars };
     };
     const beforeSend = (chars: number) => {
       try {
@@ -1463,17 +1372,14 @@ export class QuickReadController {
     const dispatch = native
       ? async (transport: QuickReadSpeechTransport, chars: number) => {
           try {
-            const { estimatedChars, confirmationKey } = checkBeforeSend();
+            const { estimatedChars } = checkBeforeSend();
             gate = {
               requestId,
               stateSeq,
               key,
               chars,
               estimatedChars,
-              confirmationKey,
               attemptId: Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'),
-              confirmThreshold: this.#confirmThreshold(),
-              confirmedKey: this.#confirmedCloudKey,
             };
             return await native.dispatch(gate, transport, onSubmitted);
           } catch (error) {
@@ -1990,7 +1896,7 @@ export class QuickReadController {
 
   #clampRate(rate: number): number {
     if (!Number.isFinite(rate)) return 1.0;
-    return Math.round(Math.min(3.0, Math.max(0.5, rate)) * 100) / 100;
+    return Math.round(Math.min(3.0, Math.max(0.05, rate)) * 100) / 100;
   }
 
   #emit(): void {

@@ -549,7 +549,7 @@ final class QuickReadHighlightCoordinator {
     private var installedObserver: ObserverInstallation?
     private var activeObserverBinding: ObserverBinding?
     private(set) var observerGeneration: UInt64 = 0
-    private var hasPendingObserverInstall = false
+    private(set) var hasPendingObserverInstall = false
     private var monitoredSourceMap: QuickReadSourceMap?
     private var monitoredObservedElements: [AXUIElement] = []
     private var currentObserverPlan: QuickReadObserverPlan?

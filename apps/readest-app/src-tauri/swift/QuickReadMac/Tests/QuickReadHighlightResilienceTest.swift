@@ -1264,7 +1264,8 @@ struct QuickReadHighlightResilienceTest {
             requestId: "qr-first-fail", playbackGeneration: 1, highlightRevision: 1, sourceMap: retrySrc.map,
             sourceSpans: [QuickReadSourceSpan(blockId: "r1", startUtf16: 0, endUtf16: 2)]
         ))
-        pumpMain(timeout: 0.25) { attempt >= 1 }
+        pumpMain(timeout: 0.25) { !retryCoord.hasPendingObserverInstall }
+        assertEq(attempt, 1, "Initial failed AXObserver install must have run once before clearing pending state")
         retryCoord.receive(QuickReadHighlightUpdate(
             requestId: "qr-first-fail", playbackGeneration: 1, highlightRevision: 2, sourceMap: retrySrc.map,
             sourceSpans: [QuickReadSourceSpan(blockId: "r1", startUtf16: 0, endUtf16: 2)]

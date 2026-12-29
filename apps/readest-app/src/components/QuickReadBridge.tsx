@@ -131,8 +131,6 @@ const QuickReadBridge: React.FC = () => {
         },
         isCustomAllowed: () => isCustomTTSAllowed(tokenRef.current),
         nativeSpeech: {
-          confirmCloud: (requestId, stateSeq, key) =>
-            invoke('quick_read_confirm_cloud', { requestId, stateSeq, key }),
           getBillingState: (key) => invoke('quick_read_get_billing_state', { key }),
           setBillingState: (key, attemptId, state) =>
             invoke('quick_read_set_billing_state', { key, attemptId, state }),
@@ -456,9 +454,6 @@ const QuickReadBridge: React.FC = () => {
               break;
             case 'continue_next_reply':
               controller.continueNextReply();
-              break;
-            case 'confirm_cloud':
-              void controller.confirmCloud();
               break;
             case 'toggle_skip_code': {
               void controller.toggleSkipCodeBlocks().then(() => {

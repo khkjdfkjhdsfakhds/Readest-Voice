@@ -741,13 +741,9 @@ export interface QuickReadDispatchGate {
   attemptId: string;
   chars: number;
   estimatedChars: number;
-  confirmThreshold: number;
-  confirmationKey: string;
-  confirmedKey: string | null;
 }
 
 export interface QuickReadNativeSpeech {
-  confirmCloud(requestId: string, stateSeq: number, key: string): Promise<boolean>;
   getBillingState(key: string): Promise<QuickReadBillingState>;
   setBillingState(key: string, attemptId: string, state: QuickReadBillingState): Promise<void>;
   clearBillingState(requestId: string, stateSeq: number, key: string): Promise<boolean>;

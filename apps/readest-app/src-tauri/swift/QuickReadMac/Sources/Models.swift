@@ -335,7 +335,7 @@ public struct QuickReadPanelState: Codable {
     public var cacheReusedChars: Int
     public var pendingPrefetchChars: Int
     public var modelUsage: [QuickReadModelUsage]
-    public var status: String // "idle" | "extracting" | "loading_model" | "playing" | "paused" | "finished_reply" | "awaiting_cloud_confirm" | "error"
+    public var status: String // "idle" | "extracting" | "loading_model" | "playing" | "paused" | "finished_reply" | "error"
     public var sourceLabel: String
     public var engineBadge: String
     public var voiceId: String
@@ -347,7 +347,6 @@ public struct QuickReadPanelState: Codable {
     public var skipCodeBlocks: Bool
     public var hasNextReply: Bool
     public var partialWarning: Bool
-    public var pendingCloudChars: Int
     public var errorCode: String?
     public var errorMessage: String?
     public var canRetry: Bool
@@ -382,7 +381,6 @@ public struct QuickReadPanelState: Codable {
         skipCodeBlocks: true,
         hasNextReply: false,
         partialWarning: false,
-        pendingCloudChars: 0,
         errorCode: nil,
         errorMessage: nil,
         canRetry: false,
@@ -512,7 +510,6 @@ struct QuickReadSettings: Codable {
     var quickReadHighlightColor: QuickReadHighlightColor = .blue
     var skipCodeBlocks: Bool = true
     var earconEnabled: Bool = true
-    var cloudConfirmThreshold: Int = 2000
     var cloudPrefetchMode: CloudPrefetchMode = .smartTail
     var aiBundleIds: [String] = ["com.google.antigravity", "com.openai.codex", "com.deepseek.dsh", "com.anthropic.claudefordesktop"]
     var disabledBubbleBundleIds: [String] = []
@@ -533,7 +530,6 @@ struct QuickReadSettings: Codable {
         quickReadHighlightColor = (try? data.decode(QuickReadHighlightColor.self, forKey: .quickReadHighlightColor)) ?? .blue
         skipCodeBlocks = try data.decodeIfPresent(Bool.self, forKey: .skipCodeBlocks) ?? skipCodeBlocks
         earconEnabled = try data.decodeIfPresent(Bool.self, forKey: .earconEnabled) ?? earconEnabled
-        cloudConfirmThreshold = try data.decodeIfPresent(Int.self, forKey: .cloudConfirmThreshold) ?? cloudConfirmThreshold
         cloudPrefetchMode = (try? data.decode(CloudPrefetchMode.self, forKey: .cloudPrefetchMode)) ?? .smartTail
         aiBundleIds = try data.decodeIfPresent([String].self, forKey: .aiBundleIds) ?? aiBundleIds
         disabledBubbleBundleIds = try data.decodeIfPresent([String].self, forKey: .disabledBubbleBundleIds) ?? disabledBubbleBundleIds

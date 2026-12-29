@@ -295,7 +295,6 @@ struct BridgeInner {
     billing: HashMap<String, BillingRecord>,
     dispatches: HashMap<String, CancellationToken>,
     cancelled_before_dispatch: HashSet<String>,
-    confirmed_key: Option<String>,
 }
 
 #[derive(Default)]
@@ -317,7 +316,6 @@ impl QuickReadBridgeState {
         inner.cancel_system_speech();
         inner.request = Some(state.clone());
         inner.allow_disk_cache = None;
-        inner.confirmed_key = None;
         inner.cancelled_before_dispatch.clear();
         inner.pending_payload = None;
         inner.unacked_payload = None;
@@ -359,9 +357,7 @@ impl QuickReadBridgeState {
             actual_dispatched_chars,
         };
         inner.request = Some(after.clone());
-        if lifecycle == RequestLifecycle::Frozen {
-            inner.confirmed_key = None;
-        } else if lifecycle == RequestLifecycle::Cancelled {
+        if lifecycle == RequestLifecycle::Cancelled {
             #[cfg(readest_voice_local)]
             inner.cancel_system_speech();
             inner.pending_payload = None;
@@ -929,9 +925,6 @@ pub struct DispatchGate {
     attempt_id: String,
     chars: usize,
     estimated_chars: usize,
-    confirm_threshold: usize,
-    confirmation_key: String,
-    confirmed_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -971,12 +964,6 @@ impl BridgeInner {
         }
         if gate.chars == 0 || gate.chars > gate.estimated_chars {
             return Err("invalid_dispatch_size");
-        }
-        if gate.estimated_chars > gate.confirm_threshold.min(2000)
-            && (gate.confirmed_key.as_deref() != Some(&gate.confirmation_key)
-                || self.confirmed_key.as_deref() != Some(&gate.confirmation_key))
-        {
-            return Err("cloud_confirmation_required");
         }
         match self.billing.get(&gate.key).map(|entry| entry.state) {
             Some(BillingState::InFlight) => Err("in_flight"),
@@ -1129,15 +1116,11 @@ pub fn quick_read_confirm_cloud(
     app: AppHandle,
     request_id: String,
     state_seq: u64,
-    key: String,
+    _key: String,
 ) -> bool {
     let bridge = app.state::<QuickReadBridgeState>();
-    let mut inner = bridge.inner.lock().unwrap_or_else(|e| e.into_inner());
-    if !inner.is_active(&request_id, state_seq) {
-        return false;
-    }
-    inner.confirmed_key = Some(key);
-    true
+    let inner = bridge.inner.lock().unwrap_or_else(|e| e.into_inner());
+    inner.is_active(&request_id, state_seq)
 }
 
 #[tauri::command]
@@ -2129,9 +2112,6 @@ mod tests {
             attempt_id: "test-attempt".into(),
             chars,
             estimated_chars: chars,
-            confirm_threshold: 2000,
-            confirmation_key: "b".repeat(64),
-            confirmed_key: None,
         }
     }
 
@@ -2170,14 +2150,11 @@ mod tests {
 
         let replacement = bridge.allocate();
         let mut resumed = make_gate(&replacement, 2001);
-        resumed.confirmed_key = Some(resumed.confirmation_key.clone());
+        let mut large_fresh = make_gate(&replacement, 25_000);
+        large_fresh.key = "c".repeat(64);
         {
             let mut inner = bridge.inner.lock().unwrap();
-            assert_eq!(
-                inner.authorize_dispatch(&resumed),
-                Err("cloud_confirmation_required")
-            );
-            inner.confirmed_key = resumed.confirmed_key.clone();
+            assert_eq!(inner.authorize_dispatch(&large_fresh), Ok(()));
             assert_eq!(inner.authorize_dispatch(&resumed), Err("uncertain_billing"));
             inner.billing.get_mut(&resumed.key).unwrap().state =
                 BillingState::SucceededButDecodeFailed;
@@ -2427,21 +2404,27 @@ mod tests {
     }
 
     #[test]
-    fn transition_to_frozen_clears_cloud_confirmation_key() {
+    fn large_cloud_dispatch_allowed_while_active_and_blocked_when_frozen() {
         let state = QuickReadBridgeState::default();
         let req = state.allocate();
-        {
-            let mut inner = state.inner.lock().unwrap();
-            inner.confirmed_key = Some("confirm-key".into());
-        }
-        assert!(state
+        let large = make_gate(&req, 25_000);
+        assert_eq!(
+            state.inner.lock().unwrap().authorize_dispatch(&large),
+            Ok(())
+        );
+        let frozen = state
             .transition(
                 Some(&req.request_id),
                 Some(req.state_seq),
                 super::RequestLifecycle::Frozen,
             )
-            .is_some());
-        assert!(state.inner.lock().unwrap().confirmed_key.is_none());
+            .unwrap();
+        let mut stale = make_gate(&frozen, 25_000);
+        stale.state_seq = frozen.state_seq;
+        assert_eq!(
+            state.inner.lock().unwrap().authorize_dispatch(&stale),
+            Err("dispatch_cancelled")
+        );
     }
 
     #[tokio::test]

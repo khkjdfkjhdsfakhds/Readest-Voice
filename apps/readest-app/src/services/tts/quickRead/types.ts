@@ -135,7 +135,6 @@ export type QuickReadStatus =
   | 'playing'
   | 'paused'
   | 'finished_reply'
-  | 'awaiting_cloud_confirm'
   | 'error';
 
 export type SelectionBubbleMode = 'off' | 'ai_apps_only' | 'all_apps';
@@ -197,7 +196,6 @@ export interface QuickReadSettings {
   selectionBubbleActions: SelectionBubbleActionKey[];
   skipCodeBlocks: boolean;
   earconEnabled: boolean;
-  cloudConfirmThreshold: number;
   aiBundleIds: string[];
   disabledBubbleBundleIds: string[];
   geminiTarget: GeminiTarget;
@@ -216,7 +214,6 @@ export const DEFAULT_QUICK_READ_SETTINGS: QuickReadSettings = {
   geminiPromptTemplates: DEFAULT_GEMINI_PROMPTS,
   skipCodeBlocks: true,
   earconEnabled: true,
-  cloudConfirmThreshold: 2000,
   cloudPrefetchMode: 'smart_tail',
   aiBundleIds: [
     'com.google.antigravity',
@@ -255,7 +252,6 @@ export interface QuickReadPanelState extends QuickReadUsage {
   skipCodeBlocks: boolean;
   hasNextReply: boolean;
   partialWarning: boolean;
-  pendingCloudChars: number;
   errorCode: string | null;
   errorMessage: string | null;
   canRetry: boolean;

@@ -140,7 +140,7 @@ describe('QuickReadController', () => {
     localStorage.clear();
   });
 
-  it('keeps queued frozen text silent and checks cloud confirmation on resume', async () => {
+  it('keeps queued frozen text silent and plays directly without cloud confirmation on resume', async () => {
     TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:female-1', 'zh-CN');
     const synthesize = vi.fn(async () => new ArrayBuffer(16));
     const claim = vi.fn(async () => 1);
@@ -160,8 +160,9 @@ describe('QuickReadController', () => {
     expect(claim).not.toHaveBeenCalled();
     expect(earcon).not.toHaveBeenCalled();
     await ctrl.resume();
-    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
-    expect(claim).not.toHaveBeenCalled();
+    expect(ctrl.getSnapshot().status).toBe('playing');
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    expect(claim).toHaveBeenCalled();
   });
 
   it('waits for native pause when an older extraction arrives during the pause', async () => {
@@ -233,7 +234,9 @@ describe('QuickReadController', () => {
     });
   });
 
-  it.each([1999, 2000, 2001])('checks the UTF-16 confirmation boundary at %i', async (count) => {
+  it.each([
+    1999, 2000, 2001, 25000,
+  ])('starts playing immediately without cloud confirmation at %i UTF-16 chars', async (count) => {
     TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:confirm-test', 'zh-CN');
     const synthesize = vi.fn(async () => new ArrayBuffer(16));
     const ctrl = new QuickReadController({
@@ -247,9 +250,9 @@ describe('QuickReadController', () => {
     await ctrl.handleTrigger(makePayload({ text }));
     expect(ctrl.getSnapshot()).toMatchObject({
       estimatedSpokenChars: count,
-      status: count > 2000 ? 'awaiting_cloud_confirm' : 'playing',
+      status: 'playing',
     });
-    expect(synthesize).toHaveBeenCalledTimes(count > 2000 ? 0 : 1);
+    expect(synthesize).toHaveBeenCalledTimes(1);
   });
 
   it.each([299, 300, 301])('enforces the %i UTF-16 character prefetch boundary', async (count) => {
@@ -424,7 +427,6 @@ describe('QuickReadController', () => {
         return response;
       });
     const nativeSpeech: QuickReadNativeSpeech = {
-      confirmCloud: vi.fn(async () => true),
       getBillingState: async (key) => states.get(key) ?? 'not_sent',
       setBillingState: async (key, _attemptId, state) => {
         states.set(key, state);
@@ -541,7 +543,7 @@ describe('QuickReadController', () => {
     expect(synthesize).toHaveBeenCalledTimes(3);
   });
 
-  it('requires confirmation before sending long text to MiniMax cloud (even via 127.0.0.1 hub)', async () => {
+  it('plays long text to MiniMax cloud immediately without blocking on confirmation', async () => {
     TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:female-1', 'zh-CN');
     const synthesize = vi.fn(async () => new ArrayBuffer(16));
     const audio = makeFakeAudio();
@@ -550,20 +552,18 @@ describe('QuickReadController', () => {
       audioDriver: audio.driver,
       synthesize,
     });
-    ctrl.updateSettings({ cloudConfirmThreshold: 20 });
+    ctrl.updateSettings({ cloudPrefetchMode: 'zero_prefetch' });
 
     await ctrl.handleTrigger(
       makePayload({
-        text: '这是一段很长的云端测试文本，用于确认不会在未经允许的情况下扣费。'.repeat(2),
+        text: '这是一段很长的云端测试文本，用于确认不会再弹出二次确认打断朗读。'.repeat(80),
       }),
     );
-    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
-    expect(ctrl.getSnapshot().localOnly).toBe(false);
-    expect(synthesize).not.toHaveBeenCalled();
-
-    await ctrl.confirmCloud();
     expect(synthesize).toHaveBeenCalled();
-    expect(ctrl.getSnapshot().status).toBe('playing');
+    expect(ctrl.getSnapshot()).toMatchObject({
+      localOnly: false,
+      status: 'playing',
+    });
   });
 
   it('fails closed on local-only engine failure without falling back to cloud', async () => {
@@ -872,7 +872,7 @@ describe('QuickReadController', () => {
     expect(ctrl.getSnapshot().localOnly).toBe(true);
   });
 
-  it('P0-03: jumpToClause during awaiting_cloud_confirm does NOT bypass cloud confirmation', async () => {
+  it('jumps cleanly across clauses on long cloud text without confirmation gate', async () => {
     TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:female-1', 'zh-CN');
     const synthesize = vi.fn(async () => new ArrayBuffer(16));
     const audio = makeFakeAudio();
@@ -881,18 +881,20 @@ describe('QuickReadController', () => {
       audioDriver: audio.driver,
       synthesize,
     });
-    ctrl.updateSettings({ cloudConfirmThreshold: 10 });
+    ctrl.updateSettings({ cloudPrefetchMode: 'zero_prefetch' });
 
-    await ctrl.handleTrigger(makePayload({ text: '第一句内容超过阈值。第二句内容也超过阈值。' }));
-    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
+    await ctrl.handleTrigger(
+      makePayload({ text: `${'第一句测试内容。'.repeat(200)}第二句内容。` }),
+    );
+    expect(ctrl.getSnapshot().status).toBe('playing');
+    expect(synthesize).toHaveBeenCalledTimes(1);
 
-    await ctrl.jumpToClause(0);
-    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
-    expect(synthesize).not.toHaveBeenCalled();
-
-    await ctrl.rereadReply();
-    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
-    expect(synthesize).not.toHaveBeenCalled();
+    await ctrl.jumpToClause(ctrl.getSnapshot().totalClauses - 1);
+    expect(ctrl.getSnapshot()).toMatchObject({
+      status: 'playing',
+      clauseIndex: ctrl.getSnapshot().totalClauses - 1,
+    });
+    expect(synthesize).toHaveBeenCalledTimes(2);
   });
 
   it('P1-02: auto_pause during extracting/first-clause synthesis prevents playback from starting', async () => {
@@ -953,7 +955,7 @@ describe('QuickReadController', () => {
     ctrl.dispose();
   });
 
-  it('dispatches the exact service configuration frozen before cloud confirmation', async () => {
+  it('dispatches the exact service configuration frozen at initial extraction', async () => {
     const service = { ...CLOUD_MINIMAX, instructions: 'original instructions' };
     const dispatch = vi.fn<QuickReadNativeSpeech['dispatch']>(
       async (gate, _transport, submitted) => {
@@ -963,10 +965,8 @@ describe('QuickReadController', () => {
         return packet;
       },
     );
-    const confirmCloud = vi.fn<QuickReadNativeSpeech['confirmCloud']>(async () => true);
     const nativeSpeech: QuickReadNativeSpeech = {
       dispatch,
-      confirmCloud,
       getBillingState: async () => 'not_sent',
       setBillingState: async () => {},
       clearBillingState: async () => true,
@@ -978,17 +978,19 @@ describe('QuickReadController', () => {
       audioDriver: makeFakeAudio().driver,
       nativeSpeech,
     });
-    ctrl.updateSettings({ cloudConfirmThreshold: 4 });
+    ctrl.updateSettings({ cloudPrefetchMode: 'zero_prefetch' });
     const original = { ...service };
-    await ctrl.handleTrigger(makePayload({ text: '一段需要确认的文字。' }));
-    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
+    await ctrl.handleTrigger(makePayload({ text: '第一句冻结配置。第二句沿用冻结配置。' }));
+    expect(ctrl.getSnapshot().status).toBe('playing');
+    await ctrl.pause();
     service.instructions = 'changed instructions';
     service.model = 'changed-model';
     service.baseUrl = 'https://edited.invalid';
     service.apiKey = 'changed-key';
-    await ctrl.confirmCloud();
-    const [gate, transport] = dispatch.mock.calls[0]!;
-    expect(gate.confirmationKey).toBe(confirmCloud.mock.calls[0]?.[2]);
+    await ctrl.nextClause();
+    await ctrl.resume();
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    const [, transport] = dispatch.mock.calls[1]!;
     expect(transport).toMatchObject({
       kind: 'http',
       url: original.baseUrl + '/audio/speech',
@@ -998,7 +1000,7 @@ describe('QuickReadController', () => {
     expect(JSON.parse(transport.body)).toMatchObject({
       model: original.model,
       voice: 'female-shaonv',
-      input: '一段需要确认的文字。',
+      input: '第二句沿用冻结配置。',
       instructions: original.instructions,
       response_format: original.responseFormat,
     });
@@ -1116,7 +1118,6 @@ describe('Quick Read disk playback and external highlighting', () => {
     const synthesize = vi.fn(async () => new ArrayBuffer(16));
     const nativeSpeech: QuickReadNativeSpeech = {
       getBillingState: async () => 'uncertain_billing',
-      confirmCloud: vi.fn(),
       dispatch: vi.fn(),
       setBillingState: vi.fn(),
       clearBillingState: vi.fn(),
@@ -1259,7 +1260,7 @@ describe('Quick Read disk playback and external highlighting', () => {
     ctrl.dispose();
   });
 
-  it('R08: manual pause clears cloud confirmation so resuming unconfirmed cloud content prompts again', async () => {
+  it('resumes long cloud text directly after manual pause without re-prompting', async () => {
     TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:demo', 'zh-CN');
     const fake = makeFakeAudio();
     const synthesize = vi.fn(async () => new ArrayBuffer(16));
@@ -1268,16 +1269,14 @@ describe('Quick Read disk playback and external highlighting', () => {
       audioDriver: fake.driver,
       synthesize,
     });
-    ctrl.updateSettings({ cloudConfirmThreshold: 1000, cloudPrefetchMode: 'zero_prefetch' });
-    const longText = `${'第一句足够触发确认门槛的测试内容，'.repeat(55)}。${'第二句在暂停恢复后需要再次确认，'.repeat(55)}。`;
+    ctrl.updateSettings({ cloudPrefetchMode: 'zero_prefetch' });
+    const longText = `${'第一句足够长的云端测试内容，'.repeat(55)}。${'第二句在暂停恢复后直接继续，'.repeat(55)}。`;
     await ctrl.handleTrigger(makePayload({ text: longText }));
-    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
-    await ctrl.confirmCloud();
     expect(ctrl.getSnapshot().status).toBe('playing');
     await ctrl.pause();
     expect(ctrl.getSnapshot().status).toBe('paused');
     await ctrl.resume();
-    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
+    expect(ctrl.getSnapshot().status).toBe('playing');
     ctrl.dispose();
   });
 
@@ -1429,6 +1428,37 @@ describe('Quick Read disk playback and external highlighting', () => {
       .voices[0]!;
     await ctrl.selectVoice(localVoice);
     expect(synthesize).toHaveBeenCalledTimes(3);
+    ctrl.dispose();
+  });
+
+  it('supports 0.05x ultra-slow speed, clamps 0.01 to 0.05, caps gapSec, and skips no-op setRate', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', `${LOCAL_SERVICE.id}:demo`, 'zh-CN', {
+      localOnly: true,
+    });
+    const audio = makeFakeAudio();
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => [LOCAL_SERVICE],
+      audioDriver: audio.driver,
+      synthesize,
+    });
+    await ctrl.handleTrigger(makePayload({ text: '语速滑条测试。' }));
+    expect(synthesize).toHaveBeenCalledTimes(1);
+
+    await ctrl.setRate(0.05);
+    expect(ctrl.getSnapshot().rate).toBe(0.05);
+    expect(synthesize).toHaveBeenCalledTimes(1);
+    const countAfter005 = audio.getScheduledCount();
+    expect(vi.mocked(audio.driver.scheduleChunk).mock.lastCall?.[2].gapSec).toBeLessThanOrEqual(
+      0.6,
+    );
+
+    await ctrl.setRate(0.01);
+    expect(ctrl.getSnapshot().rate).toBe(0.05);
+    expect(audio.getScheduledCount()).toBe(countAfter005);
+
+    await ctrl.setRate(0.05);
+    expect(audio.getScheduledCount()).toBe(countAfter005);
     ctrl.dispose();
   });
 });

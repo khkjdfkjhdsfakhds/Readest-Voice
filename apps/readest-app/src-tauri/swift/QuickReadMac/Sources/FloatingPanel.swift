@@ -83,14 +83,28 @@ public final class QuickReadFloatingPanelController: NSObject {
     private var bubbleDismissTimer: Timer?
     private var visibleToolbarActions = 0
 
+    // Dark non-activating popover for continuous 0.05x-step speed control
+    private let speedPopoverPanel: NonActivatingPanel
+    private let speedPopoverCard = NSView()
+    private let speedTitleLabel = NSTextField(labelWithString: "语速")
+    private let speedValueLabel = NSTextField(labelWithString: "1.0×")
+    private let speedResetBtn = NonActivatingButton()
+    private let speedMinusBtn = NonActivatingButton()
+    private let speedSlider = NonActivatingSlider()
+    private let speedPlusBtn = NonActivatingButton()
+    private var isDraggingSpeedSlider = false
+
     public override init() {
         let initialFrame = NSRect(origin: .zero, size: Self.playerSize)
         self.panel = NonActivatingPanel(contentRect: initialFrame)
         self.rootView = NSView(frame: initialFrame)
         self.bubblePanel = NonActivatingPanel(contentRect: NSRect(x: 0, y: 0, width: 484, height: bubbleHeight))
+        self.speedPopoverPanel = NonActivatingPanel(contentRect: NSRect(origin: .zero, size: QuickReadSpeedSliderPolicy.popoverSize))
         super.init()
 
         bubblePanel.hasShadow = false
+        speedPopoverPanel.appearance = NSAppearance(named: .darkAqua)
+        speedPopoverPanel.setAccessibilityLabel("朗读语速调节")
         panel.contentView = rootView
         panel.isMovableByWindowBackground = true
         panel.setAccessibilityLabel(QuickReadPanelCopy.miniWindow)
@@ -98,6 +112,7 @@ public final class QuickReadFloatingPanelController: NSObject {
                                                name: NSWindow.didMoveNotification, object: panel)
         buildCardUI()
         buildBubbleUI()
+        buildSpeedPopoverUI()
         render()
 
         screenObserver = NotificationCenter.default.addObserver(
@@ -107,6 +122,7 @@ public final class QuickReadFloatingPanelController: NSObject {
         ) { [weak self] _ in
             self?.placeMiniWindow()
             self?.hideSelectionBubble()
+            self?.hideSpeedPopover()
         }
     }
 
@@ -138,7 +154,11 @@ public final class QuickReadFloatingPanelController: NSObject {
     }
 
     private func present() {
-        guard presentation.isVisible else { panel.orderOut(nil); return }
+        guard presentation.isVisible else {
+            hideSpeedPopover()
+            panel.orderOut(nil)
+            return
+        }
         render()
         if !panel.isVisible {
             placeMiniWindow()
@@ -211,6 +231,7 @@ public final class QuickReadFloatingPanelController: NSObject {
     func containsOwnPanelPoint(_ point: CGPoint) -> Bool {
         menuDepth > 0 || selectionMenuOpen || containsResultPoint(point) ||
             (feedbackPanel?.isVisible == true && feedbackPanel?.frame.contains(point) == true) ||
+            (speedPopoverPanel.isVisible && speedPopoverPanel.frame.contains(point)) ||
             (panel.isVisible && panel.frame.contains(point)) ||
             (bubblePanel.isVisible && bubbleCardScreenFrame.contains(point))
     }
@@ -270,6 +291,7 @@ public final class QuickReadFloatingPanelController: NSObject {
         menuDepth = 0
         presentation = PanelPresentationPolicy()
         hideSelectionBubble()
+        hideSpeedPopover()
         feedbackTimer?.invalidate()
         feedbackPanel?.orderOut(nil)
         panel.orderOut(nil)
@@ -402,6 +424,104 @@ public final class QuickReadFloatingPanelController: NSObject {
         bubblePanel.setContentSize(bubbleBackdrop.frame.size)
     }
 
+    private func buildSpeedPopoverUI() {
+        let size = QuickReadSpeedSliderPolicy.popoverSize
+        speedPopoverCard.frame = NSRect(origin: .zero, size: size)
+        speedPopoverCard.wantsLayer = true
+        speedPopoverCard.layer?.cornerRadius = 12
+        speedPopoverCard.layer?.masksToBounds = true
+        speedPopoverCard.layer?.borderWidth = 1
+        speedPopoverCard.layer?.backgroundColor = NSColor(srgbRed: 0.11, green: 0.12, blue: 0.16, alpha: 0.99).cgColor
+        speedPopoverCard.layer?.borderColor = NSColor(white: 1.0, alpha: 0.20).cgColor
+        speedPopoverPanel.contentView = speedPopoverCard
+
+        speedTitleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        speedTitleLabel.textColor = NSColor(white: 0.70, alpha: 1)
+        speedTitleLabel.frame = NSRect(x: 12, y: 61, width: 30, height: 18)
+        speedPopoverCard.addSubview(speedTitleLabel)
+
+        speedValueLabel.font = .monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
+        speedValueLabel.textColor = .white
+        speedValueLabel.frame = NSRect(x: 44, y: 59, width: 64, height: 22)
+        speedPopoverCard.addSubview(speedValueLabel)
+
+        speedResetBtn.bezelStyle = .regularSquare
+        speedResetBtn.isBordered = false
+        speedResetBtn.wantsLayer = true
+        speedResetBtn.layer?.cornerRadius = 7
+        speedResetBtn.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+        speedResetBtn.attributedTitle = attributed("重置 1.0×", color: .white, size: 11, weight: .medium)
+        speedResetBtn.frame = NSRect(x: size.width - 12 - 66, y: 58, width: 66, height: 22)
+        speedResetBtn.target = self
+        speedResetBtn.action = #selector(handleSpeedResetClick)
+        speedResetBtn.setAccessibilityLabel("重置语速为 1.0×")
+        speedPopoverCard.addSubview(speedResetBtn)
+
+        stylePopoverStepButton(speedMinusBtn, symbol: "minus", fallback: "−", toolTip: "减速 0.05×",
+                               accessibilityLabel: "降低语速", action: #selector(handleSpeedMinusClick))
+        speedMinusBtn.frame = NSRect(x: 12, y: 26, width: 26, height: 26)
+        speedPopoverCard.addSubview(speedMinusBtn)
+
+        speedSlider.frame = NSRect(x: 44, y: 28, width: 160, height: 22)
+        speedSlider.minValue = QuickReadSpeedSliderPolicy.minRate
+        speedSlider.maxValue = QuickReadSpeedSliderPolicy.maxRate
+        speedSlider.doubleValue = QuickReadSpeedSliderPolicy.defaultRate
+        speedSlider.isContinuous = true
+        speedSlider.controlSize = .small
+        speedSlider.trackFillColor = NSColor(srgbRed: 0.28, green: 0.60, blue: 0.98, alpha: 1.0)
+        speedSlider.target = self
+        speedSlider.action = #selector(handleSpeedSliderChanged(_:))
+        speedSlider.onDragEnd = { [weak self] in
+            guard let self, self.isDraggingSpeedSlider else { return }
+            self.isDraggingSpeedSlider = false
+            self.commitSpeedRate(self.speedSlider.doubleValue)
+        }
+        speedSlider.setAccessibilityLabel("朗读语速")
+        speedPopoverCard.addSubview(speedSlider)
+
+        stylePopoverStepButton(speedPlusBtn, symbol: "plus", fallback: "+", toolTip: "加速 0.05×",
+                               accessibilityLabel: "提高语速", action: #selector(handleSpeedPlusClick))
+        speedPlusBtn.frame = NSRect(x: 210, y: 26, width: 26, height: 26)
+        speedPopoverCard.addSubview(speedPlusBtn)
+
+        for (title, frame, align) in [
+            ("0.05×", NSRect(x: 44, y: 8, width: 44, height: 14), NSTextAlignment.left),
+            ("1.0×", NSRect(x: 104, y: 8, width: 36, height: 14), NSTextAlignment.center),
+            ("2.0×", NSRect(x: 160, y: 8, width: 44, height: 14), NSTextAlignment.right),
+        ] {
+            let marker = NSTextField(labelWithString: title)
+            marker.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+            marker.textColor = NSColor(white: 0.50, alpha: 1)
+            marker.alignment = align
+            marker.frame = frame
+            speedPopoverCard.addSubview(marker)
+        }
+    }
+
+    private func stylePopoverStepButton(_ btn: NSButton, symbol: String, fallback: String, toolTip: String,
+                                        accessibilityLabel: String, action: Selector) {
+        btn.bezelStyle = .regularSquare
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.layer?.cornerRadius = 7
+        btn.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+        if let baseImg = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibilityLabel) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            let img = baseImg.withSymbolConfiguration(cfg) ?? baseImg
+            img.isTemplate = true
+            btn.image = img
+            btn.imagePosition = .imageOnly
+            btn.contentTintColor = .white
+            btn.title = ""
+        } else {
+            btn.attributedTitle = attributed(fallback, color: .white, size: 12, weight: .semibold)
+        }
+        btn.toolTip = toolTip
+        btn.setAccessibilityLabel(accessibilityLabel)
+        btn.target = self
+        btn.action = action
+    }
+
     public func setSelectionBubbleActions(_ keys: [String]) {
         bubbleContainer.setEnabledActions(keys)
         layoutBubbleItems(resizeVisiblePanel: bubblePanel.isVisible)
@@ -508,14 +628,17 @@ public final class QuickReadFloatingPanelController: NSObject {
         let totals = "预计 \(state.estimatedSpokenChars) · 已发送 \(state.actualDispatchedChars) · 缓存复用 \(state.cacheReusedChars) · 待播预取 \(state.pendingPrefetchChars)"
         engineBtn.toolTip = state.paidCloud ? ([totals] + state.modelUsage.map { $0.summary } + [state.cloudPrefetchMode.description, "字数按 UTF-16 估算，实际费用以服务商账单为准。"]).joined(separator: "\n") : nil
         setCompactTitle(engineBtn, attributed(engineTitle, color: state.localOnly ? NSColor(srgbRed: 0.52, green: 0.90, blue: 0.65, alpha: 1) : NSColor(srgbRed: 0.99, green: 0.78, blue: 0.42, alpha: 1), size: 11.5, weight: .semibold))
-        setCompactTitle(speedBtn, attributed(Self.formatRate(state.rate), color: .white, size: 11.5, weight: .medium))
+        if !isDraggingSpeedSlider {
+            setCompactTitle(speedBtn, attributed(QuickReadSpeedSliderPolicy.formatRate(state.rate), color: .white, size: 11.5, weight: .medium))
+            if speedPopoverPanel.isVisible { syncSpeedPopover(rate: state.rate) }
+        }
         setCompactTitle(codeToggleBtn, attributed(state.skipCodeBlocks ? "跳代码" : "读代码", color: state.skipCodeBlocks ? NSColor(white: 0.85, alpha: 1) : NSColor(srgbRed: 0.55, green: 0.78, blue: 1, alpha: 1), size: 11, weight: .medium))
 
         subtitleLabel.textColor = .white
         progressLabel.textColor = NSColor(white: 0.75, alpha: 1)
         statusBanner.textColor = NSColor(srgbRed: 1.0, green: 0.82, blue: 0.52, alpha: 1)
 
-        let hasContextualRow = ["finished_reply", "awaiting_cloud_confirm", "error", "loading_model", "extracting"].contains(state.status)
+        let hasContextualRow = ["finished_reply", "error", "loading_model", "extracting"].contains(state.status)
         actionRow.isHidden = !hasContextualRow
         statusBanner.isHidden = hasContextualRow || (!state.partialWarning && (state.errorMessage ?? "").isEmpty)
 
@@ -528,11 +651,6 @@ public final class QuickReadFloatingPanelController: NSObject {
             subtitleLabel.stringValue = "正在唤醒本地语音模型…"
             setPillTitle(primaryActionBtn, "取消", weight: .semibold)
             secondaryActionBtn.isHidden = true
-        case "awaiting_cloud_confirm":
-            subtitleLabel.stringValue = "\(state.engineBadge) · 预计 \(state.estimatedSpokenChars) 字，命中缓存可复用。" + (state.paidCloud ? "\n\(state.cloudPrefetchMode.description)" : "")
-            setPillTitle(primaryActionBtn, "继续云端朗读", weight: .semibold)
-            secondaryActionBtn.isHidden = false
-            setPillTitle(secondaryActionBtn, "取消", weight: .medium)
         case "finished_reply":
             subtitleLabel.stringValue = state.partialWarning
                 ? "本条已获取部分已读完（可能还有折叠/未加载内容）"
@@ -610,6 +728,7 @@ public final class QuickReadFloatingPanelController: NSObject {
 
     @objc private func saveMiniWindowPosition() {
         guard panel.isVisible, !placingMiniWindow else { return }
+        hideSpeedPopover()
         UserDefaults.standard.set([Double(panel.frame.minX), Double(panel.frame.minY)], forKey: positionKey)
     }
 
@@ -646,11 +765,18 @@ public final class QuickReadFloatingPanelController: NSObject {
         if event.type == .keyDown {
             guard event.keyCode == 53, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return false }
             guard menuDepth == 0, !selectionMenuOpen else { return false }
+            if speedPopoverPanel.isVisible { hideSpeedPopover(); return true }
             if resultIsTemporary() { closeTemporaryResult(); return true }
             if bubblePanel.isVisible { hideSelectionBubble(); return true }
             return false
         }
         let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
+        if speedPopoverPanel.isVisible {
+            let speedBtnRect = panel.convertToScreen(speedBtn.convert(speedBtn.bounds, to: nil))
+            if !speedPopoverPanel.frame.contains(point) && !speedBtnRect.contains(point) {
+                hideSpeedPopover()
+            }
+        }
         if menuDepth == 0 && !selectionMenuOpen && !containsTemporaryResultPoint(point) { closeTemporaryResult() }
         return false
     }
@@ -678,8 +804,6 @@ public final class QuickReadFloatingPanelController: NSObject {
         switch state.status {
         case "loading_model", "extracting":
             onAction?("stop")
-        case "awaiting_cloud_confirm":
-            onAction?("confirm_cloud")
         case "finished_reply":
             onAction?("reread_reply")
         case "error":
@@ -699,8 +823,6 @@ public final class QuickReadFloatingPanelController: NSObject {
 
     @objc private func handleSecondaryContextualAction() {
         switch state.status {
-        case "awaiting_cloud_confirm":
-            onAction?("stop")
         case "finished_reply":
             onAction?("continue_next_reply")
         case "error":
@@ -715,34 +837,89 @@ public final class QuickReadFloatingPanelController: NSObject {
     }
 
     @objc private func handleVoiceMenuClick() {
+        hideSpeedPopover()
         let menu = voiceMenu.makeMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: engineBtn.bounds.height), in: engineBtn)
     }
 
     @objc private func handleSpeedMenuClick() {
-        let menu = NSMenu()
-        for r in [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
-            let item = NSMenuItem(title: Self.formatRate(r), action: #selector(menuPickSpeed(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = r
-            item.state = abs(state.rate - r) < 0.01 ? .on : .off
-            menu.addItem(item)
+        if speedPopoverPanel.isVisible {
+            hideSpeedPopover()
+        } else {
+            showSpeedPopover()
         }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: speedBtn.bounds.height), in: speedBtn)
     }
 
-    private static func formatRate(_ r: Double) -> String {
-        let rounded = (r * 100).rounded() / 100
-        if rounded.truncatingRemainder(dividingBy: 1) == 0 {
-            return String(format: "%.1f×", rounded)
-        }
-        var s = String(format: "%.2f", rounded)
-        while s.hasSuffix("0") { s.removeLast() }
-        return s + "×"
+    private func showSpeedPopover() {
+        isDraggingSpeedSlider = false
+        syncSpeedPopover(rate: state.rate)
+        positionSpeedPopover()
+        speedPopoverPanel.orderFrontRegardless()
+        speedPopoverPanel.order(.above, relativeTo: panel.windowNumber)
     }
 
-    @objc private func menuPickSpeed(_ sender: NSMenuItem) {
-        if let r = sender.representedObject as? Double { onSetRate?(r) }
+    private func hideSpeedPopover() {
+        isDraggingSpeedSlider = false
+        if speedPopoverPanel.isVisible {
+            speedPopoverPanel.orderOut(nil)
+        }
+        setCompactTitle(speedBtn, attributed(QuickReadSpeedSliderPolicy.formatRate(state.rate), color: .white, size: 11.5, weight: .medium))
+    }
+
+    private func positionSpeedPopover() {
+        let screens = NSScreen.screens.map { $0.visibleFrame }
+        guard let primary = screens.first else { return }
+        let anchorScreen = panel.convertToScreen(speedBtn.convert(speedBtn.bounds, to: nil))
+        let frame = QuickReadSpeedSliderPolicy.popoverFrame(anchorScreenRect: anchorScreen, screens: screens, primary: primary)
+        speedPopoverPanel.setFrame(frame, display: true)
+    }
+
+    private func syncSpeedPopover(rate: Double) {
+        let sliderRate = QuickReadSpeedSliderPolicy.snap(rate)
+        speedSlider.doubleValue = sliderRate
+        speedValueLabel.stringValue = QuickReadSpeedSliderPolicy.formatRate(rate)
+        speedMinusBtn.isEnabled = sliderRate > QuickReadSpeedSliderPolicy.minRate + 0.0001
+        speedMinusBtn.alphaValue = speedMinusBtn.isEnabled ? 1.0 : 0.4
+        speedPlusBtn.isEnabled = sliderRate < QuickReadSpeedSliderPolicy.maxRate - 0.0001
+        speedPlusBtn.alphaValue = speedPlusBtn.isEnabled ? 1.0 : 0.4
+        let isDefault = abs(rate - QuickReadSpeedSliderPolicy.defaultRate) < 0.005
+        speedResetBtn.isEnabled = !isDefault
+        speedResetBtn.alphaValue = isDefault ? 0.45 : 1.0
+    }
+
+    private func commitSpeedRate(_ rate: Double) {
+        let snapped = QuickReadSpeedSliderPolicy.snap(rate)
+        syncSpeedPopover(rate: snapped)
+        setCompactTitle(speedBtn, attributed(QuickReadSpeedSliderPolicy.formatRate(snapped), color: .white, size: 11.5, weight: .medium))
+        if abs(snapped - state.rate) >= 0.001 {
+            onSetRate?(snapped)
+        }
+    }
+
+    @objc private func handleSpeedSliderChanged(_ sender: NSSlider) {
+        let snapped = QuickReadSpeedSliderPolicy.snap(sender.doubleValue)
+        sender.doubleValue = snapped
+        syncSpeedPopover(rate: snapped)
+        setCompactTitle(speedBtn, attributed(QuickReadSpeedSliderPolicy.formatRate(snapped), color: .white, size: 11.5, weight: .medium))
+        let eventType = NSApp.currentEvent?.type
+        if eventType == .leftMouseDown || eventType == .leftMouseDragged {
+            isDraggingSpeedSlider = true
+            return
+        }
+        isDraggingSpeedSlider = false
+        commitSpeedRate(snapped)
+    }
+
+    @objc private func handleSpeedMinusClick() {
+        commitSpeedRate(QuickReadSpeedSliderPolicy.stepped(from: speedSlider.doubleValue, deltaSteps: -1))
+    }
+
+    @objc private func handleSpeedPlusClick() {
+        commitSpeedRate(QuickReadSpeedSliderPolicy.stepped(from: speedSlider.doubleValue, deltaSteps: 1))
+    }
+
+    @objc private func handleSpeedResetClick() {
+        commitSpeedRate(QuickReadSpeedSliderPolicy.defaultRate)
     }
     private func setPillTitle(_ btn: NSButton, _ title: String, size: CGFloat = 12, weight: NSFont.Weight = .medium) {
         let attr = attributed(title, color: .white, size: size, weight: weight)
@@ -831,6 +1008,19 @@ private final class FeedbackButton: NSButton {
     var callback: (() -> Void)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     @objc func performCallback() { callback?() }
+}
+
+private final class NonActivatingButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+private final class NonActivatingSlider: NSSlider {
+    var onDragEnd: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        onDragEnd?()
+    }
 }
 
 final class SelectionBubbleBackdropView: NSView {
