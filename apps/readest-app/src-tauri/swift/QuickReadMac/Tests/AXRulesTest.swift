@@ -201,14 +201,16 @@ struct AXRulesTestRunner {
 
         // 12. Browser & Electron accessibility wake attributes
         for browser in ["com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser",
-                        "company.thebrowser.Browser", "org.mozilla.firefox", "app.zen-browser.zen"] {
-            assertEq(AXExtractionRules.accessibilityWakeAttribute(for: browser), "AXEnhancedUserInterface",
+                        "company.thebrowser.Browser", "org.mozilla.firefox", "app.zen-browser.zen",
+                        "com.google.Chrome.app.fhbjgbiflinjbdggehcddcbncdddomop"] {
+            assertEq(AXExtractionRules.accessibilityWakeAttributes(for: browser), ["AXEnhancedUserInterface"],
                      "\(browser) must wake via AXEnhancedUserInterface")
         }
-        assertEq(AXExtractionRules.accessibilityWakeAttribute(for: "com.google.antigravity"), "AXManualAccessibility",
-                 "Electron host must wake via AXManualAccessibility")
+        assertEq(AXExtractionRules.accessibilityWakeAttributes(for: "com.google.antigravity"),
+                 ["AXEnhancedUserInterface", "AXManualAccessibility"],
+                 "Electron host must wake via AXEnhancedUserInterface then AXManualAccessibility")
         for nonBrowser in ["com.apple.Safari", "com.tencent.qq", "com.apple.TextEdit"] {
-            assertTrue(AXExtractionRules.accessibilityWakeAttribute(for: nonBrowser) == nil,
+            assertTrue(AXExtractionRules.accessibilityWakeAttributes(for: nonBrowser).isEmpty,
                        "\(nonBrowser) must not force browser/electron wake attribute")
         }
 

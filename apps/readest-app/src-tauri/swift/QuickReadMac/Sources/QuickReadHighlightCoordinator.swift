@@ -349,6 +349,9 @@ final class QuickReadHighlightCoordinator {
     private var visibleFrame: CGRect?
     private var sourceChanged = false
     private var color: QuickReadHighlightColor = .blue
+    private var sourceBundleId: String = ""
+    private var boundsDropTracker = AXVisibleBoundsDropTracker()
+    var onVisibleBoundsMissing: ((pid_t, String) -> Void)?
 
     func setRequest(_ id: String, active: Bool) {
         if requestId == id, self.active == active { return }
@@ -358,19 +361,42 @@ final class QuickReadHighlightCoordinator {
             lastRevision = 0
             source = nil
             sourceChanged = false
+            sourceBundleId = ""
         }
         self.active = active
         update = nil
+        boundsDropTracker.resetCounter()
         invalidate()
         stopMonitoring()
     }
 
-    func install(_ source: QuickReadHighlightSource?, for id: String) {
+    func install(_ source: QuickReadHighlightSource?, for id: String, bundleId: String? = nil) {
         guard id == requestId else { return }
         stopMonitoring()
         invalidate()
         self.source = source
+        self.sourceBundleId = bundleId ?? ""
+        boundsDropTracker.resetCounter()
         sourceChanged = false
+    }
+
+    func noteVisibleBoundsOutcome(uniformMissing: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard active, !sourceChanged, let source else {
+            boundsDropTracker.resetCounter()
+            return
+        }
+        if boundsDropTracker.recordTick(
+            pid: source.map.pid,
+            allowFollowHighlight: source.map.allowFollowHighlight,
+            visibleBoundsMissing: uniformMissing,
+            now: now
+        ) {
+            let resolvedBundleId = !sourceBundleId.isEmpty
+                ? sourceBundleId
+                : (NSRunningApplication(processIdentifier: source.map.pid)?.bundleIdentifier ?? "")
+            guard !resolvedBundleId.isEmpty else { return }
+            onVisibleBoundsMissing?(source.map.pid, resolvedBundleId)
+        }
     }
 
     func setColor(_ color: QuickReadHighlightColor) {
@@ -491,7 +517,9 @@ final class QuickReadHighlightCoordinator {
         requestId = nil
         active = false
         source = nil
+        sourceBundleId = ""
         update = nil
+        boundsDropTracker.resetCounter()
         invalidate()
         stopMonitoring()
         for panel in panels { panel.close() }
@@ -533,6 +561,7 @@ final class QuickReadHighlightCoordinator {
                 case .unavailable:
                     if self.panels.contains(where: \.isVisible) { self.invalidate(settle: true) }
                 case .visible(let rects):
+                    self.noteVisibleBoundsOutcome(uniformMissing: false)
                     guard !rects.isEmpty, self.windowFrame(source, rects: rects) == frame else {
                         self.invalidate(settle: true)
                         return

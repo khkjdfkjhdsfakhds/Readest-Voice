@@ -117,12 +117,6 @@ public enum AXExtractionRules {
         "app.zen-browser.zen",
     ]
 
-    public static func accessibilityWakeAttribute(for bundleId: String) -> String? {
-        if knownElectronBundles.contains(bundleId) { return "AXManualAccessibility" }
-        if knownBrowserBundles.contains(bundleId) { return "AXEnhancedUserInterface" }
-        return nil
-    }
-
     public static let terminalBundles: Set<String> = [
         "com.apple.Terminal",
         "com.googlecode.iterm2",
@@ -1105,10 +1099,11 @@ public struct SourceSnapshot {
 
 public final class AXExtractor {
     private let queue = DispatchQueue(label: "com.readest.voice.quickread.ax", qos: .userInitiated)
-    private var wokenPids = Set<pid_t>()
-    private var prewarmedSelectionPids: [pid_t: Date] = [:]
     private var cachedCopyMenuItems: [pid_t: AXUIElement] = [:]
-    private let wokenLock = NSLock()
+    private let copyMenuLock = NSLock()
+    private lazy var wakeController = AXWakeController { [weak self] pid in
+        self?.makeLiveWakeBackend(pid: pid) ?? .noop
+    }
     /// Stores the last transcript turns bound to a random snapshot UUID for `[继续读下一条回复]`.
     private var lastTranscriptLock = NSLock()
     private var lastSnapshotId: String = ""
@@ -1121,26 +1116,12 @@ public final class AXExtractor {
 
     private let selectionQueue = DispatchQueue(label: "com.readest.voice.quickread.selection", qos: .userInteractive)
 
-    private func recordPrewarmIfNeeded(pid: pid_t) -> Bool {
-        wokenLock.lock()
-        defer { wokenLock.unlock() }
-        let now = Date()
-        if prewarmedSelectionPids[pid] != nil { return false }
-        if prewarmedSelectionPids.count > 64 {
-            prewarmedSelectionPids = prewarmedSelectionPids.filter { now.timeIntervalSince($0.value) < 3600 }
-        }
-        prewarmedSelectionPids[pid] = now
-        return true
+    func prewarmSelection(pid: pid_t, bundleId: String) {
+        wakeController.prewarmSelection(pid: pid, bundleId: bundleId)
     }
 
-    func prewarmSelection(pid: pid_t, bundleId: String) {
-        guard let attr = AXExtractionRules.accessibilityWakeAttribute(for: bundleId),
-              recordPrewarmIfNeeded(pid: pid) else { return }
-        selectionQueue.async {
-            let app = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(app, 0.08)
-            AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanTrue)
-        }
+    func rewakeIfNeeded(pid: pid_t, bundleId: String) {
+        wakeController.scheduleRuntimeRewake(pid: pid, bundleId: bundleId)
     }
 
     struct ToolbarSource {
@@ -1212,11 +1193,13 @@ public final class AXExtractor {
 
     func captureToolbarSelection(source: ToolbarSource, press: ToolbarPress?, keyboardWindow: AXUIElement?,
                                  pointer: ToolbarPointer, gesture: SelectionGesture, menuHint: SelectionMenuState?,
+                                 allowWarmupRetry: Bool = false,
                                  completion: @escaping (ToolbarVerification) -> Void) -> DispatchWorkItem {
         let deadline = Date().addingTimeInterval(0.35)
         return enqueueToolbarCapture({
             self.verifyToolbarSelection(source: source, press: press, keyboardWindow: keyboardWindow,
-                                        pointer: pointer, gesture: gesture, menuHint: menuHint, deadline: deadline)
+                                        pointer: pointer, gesture: gesture, menuHint: menuHint,
+                                        allowWarmupRetry: allowWarmupRetry, deadline: deadline)
         }, completion: completion)
     }
 
@@ -1232,7 +1215,8 @@ public final class AXExtractor {
 
     private func verifyToolbarSelection(source: ToolbarSource, press: ToolbarPress?, keyboardWindow: AXUIElement?,
                                         pointer: ToolbarPointer, gesture: SelectionGesture,
-                                        menuHint: SelectionMenuState?, deadline: Date) -> ToolbarVerification {
+                                        menuHint: SelectionMenuState?, allowWarmupRetry: Bool,
+                                        deadline: Date) -> ToolbarVerification {
         let none = ToolbarVerification(snapshot: nil, menu: .closed)
         guard Date() < deadline else { return none }
         let app = toolbarApp(source)
@@ -1273,7 +1257,8 @@ public final class AXExtractor {
         }
         let startHitPath = press.map { toolbarPath($0.hit, deadline: deadline) } ?? []
         let result = readToolbarSelection(app: app, source: source, window: window, hit: hitPath, focus: focusPath,
-            pointer: pointer, gesture: gesture, menu: menu, deadline: deadline, press: press, startHit: startHitPath)
+            pointer: pointer, gesture: gesture, menu: menu, deadline: deadline,
+            allowWarmupRetry: allowWarmupRetry, press: press, startHit: startHitPath)
         return ToolbarVerification(snapshot: result.snapshot, menu: menu, needsWarmupRetry: result.needsWarmupRetry)
     }
 
@@ -1282,27 +1267,25 @@ public final class AXExtractor {
     private func toolbarApp(_ source: ToolbarSource) -> AXUIElement {
         let app = AXUIElementCreateApplication(source.pid)
         AXUIElementSetMessagingTimeout(app, 0.035)
-        if let attr = AXExtractionRules.accessibilityWakeAttribute(for: source.bundleId),
-           recordPrewarmIfNeeded(pid: source.pid) {
-            AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanTrue)
-        }
+        wakeController.toolbarOnAccess(pid: source.pid, bundleId: source.bundleId)
         return app
     }
 
-    private func requestWebBoundsWarmupRetry(app: AXUIElement, pid: pid_t) -> Bool {
-        wokenLock.lock()
-        let warmedAt = prewarmedSelectionPids[pid]
-        wokenLock.unlock()
-        if let warmedAt {
-            return Date().timeIntervalSince(warmedAt) < 2.0
-        }
-        if (axRawAttr(app, "AXEnhancedUserInterface") as? Bool) == false {
-            if recordPrewarmIfNeeded(pid: pid) {
-                AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-            }
-            return true
-        }
-        return false
+    private func requestWebBoundsWarmupRetry(app: AXUIElement, source: ToolbarSource, allowWarmupRetry: Bool) -> Bool {
+        let backend = makeLiveWakeBackend(pid: source.pid, existingApp: app)
+        let clampedBackend = AXWakeBackend(
+            setMessagingTimeout: { backend.setMessagingTimeout($0, min($1, 0.035)) },
+            setAttribute: { backend.setAttribute($0, $1, $2, min($3, 0.035)) },
+            readBoolAttribute: { backend.readBoolAttribute($0, $1, min($2, 0.035)) },
+            hasWebAreaChildren: { backend.hasWebAreaChildren($0, min($1, 0.035)) },
+            sleep: { _ in }
+        )
+        return wakeController.evaluateWebBoundsWarmupRetry(
+            pid: source.pid,
+            bundleId: source.bundleId,
+            allowWarmupRetry: allowWarmupRetry,
+            backend: clampedBackend
+        )
     }
 
     private func toolbarHit(_ pointer: ToolbarPointer, pid: pid_t) -> AXUIElement? {
@@ -1372,7 +1355,7 @@ public final class AXExtractor {
 
     private func readToolbarSelection(app: AXUIElement, source: ToolbarSource, window: AXUIElement, hit: RolePath, focus: RolePath,
                                       pointer: ToolbarPointer, gesture: SelectionGesture, menu: SelectionMenuState,
-                                      deadline: Date, press: ToolbarPress? = nil, startHit: RolePath = []) -> (snapshot: SelectionActionSnapshot?, needsWarmupRetry: Bool) {
+                                      deadline: Date, allowWarmupRetry: Bool = false, press: ToolbarPress? = nil, startHit: RolePath = []) -> (snapshot: SelectionActionSnapshot?, needsWarmupRetry: Bool) {
         let windowFrame = axFrame(window).map(pointer.coordinates.rect)
         var needsWarmupRetry = false
         for element in toolbarCandidates(hit: hit, focused: focus, window: window, deadline: deadline) {
@@ -1399,7 +1382,7 @@ public final class AXExtractor {
             let hasNoBounds = geometry.selection == nil && geometry.lines.isEmpty
             if gesture.isMouse && !mouseBounds && roles.first?.role == "AXWebArea" &&
                 hasNoBounds &&
-                requestWebBoundsWarmupRetry(app: app, pid: source.pid) {
+                requestWebBoundsWarmupRetry(app: app, source: source, allowWarmupRetry: allowWarmupRetry) {
                 needsWarmupRetry = true
             }
             let rangeDelta = press?.initial.contains { fingerprint.hasRangeDelta(from: $0) } == true
@@ -1430,9 +1413,9 @@ public final class AXExtractor {
     }
 
     private func menuBarCopyEnabled(app: AXUIElement, pid: pid_t, deadline: Date) -> Bool? {
-        wokenLock.lock()
+        copyMenuLock.lock()
         let cached = cachedCopyMenuItems[pid]
-        wokenLock.unlock()
+        copyMenuLock.unlock()
         if let cached {
             AXUIElementSetMessagingTimeout(cached, 0.025)
             let cmdChar = axString(cached, "AXMenuItemCmdChar")
@@ -1440,9 +1423,9 @@ public final class AXExtractor {
             if AXExtractionRules.isMenuBarCopyItem(cmdChar: cmdChar, cmdModifiers: cmdMods, title: axString(cached, kAXTitleAttribute)) {
                 return axRawAttr(cached, kAXEnabledAttribute) as? Bool
             }
-            wokenLock.lock()
+            copyMenuLock.lock()
             cachedCopyMenuItems.removeValue(forKey: pid)
-            wokenLock.unlock()
+            copyMenuLock.unlock()
         }
         guard Date() < deadline, let bar = axElement(app, kAXMenuBarAttribute),
               let barItems = axChildren(bar) else { return nil }
@@ -1459,10 +1442,10 @@ public final class AXExtractor {
                 let cmdChar = axString(entry, "AXMenuItemCmdChar")
                 let cmdMods = axRawAttr(entry, "AXMenuItemCmdModifiers") as? Int
                 if AXExtractionRules.isMenuBarCopyItem(cmdChar: cmdChar, cmdModifiers: cmdMods, title: axString(entry, kAXTitleAttribute)) {
-                    wokenLock.lock()
+                    copyMenuLock.lock()
                     if cachedCopyMenuItems.count > 64 { cachedCopyMenuItems.removeAll() }
                     cachedCopyMenuItems[pid] = entry
-                    wokenLock.unlock()
+                    copyMenuLock.unlock()
                     return axRawAttr(entry, kAXEnabledAttribute) as? Bool
                 }
             }
@@ -1720,6 +1703,16 @@ public final class AXExtractor {
                                  completion: @escaping (QuickReadTriggerPayload) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
+            if !AXExtractionRules.accessibilityWakeAttributes(for: selection.bundleId).isEmpty, selection.pid > 0 {
+                let axApp = AXUIElementCreateApplication(selection.pid)
+                _ = self.ensureAccessibilityAwake(
+                    axApp: axApp,
+                    pid: selection.pid,
+                    bundleId: selection.bundleId,
+                    deadline: Date().addingTimeInterval(0.6),
+                    restoreTimeout: 0
+                )
+            }
             var payload = payload
             let result = self.selectionSource(text: selection.text, element: selection.anchor, window: selection.window,
                                               pid: selection.pid, range: selection.selectedRange,
@@ -2112,8 +2105,14 @@ public final class AXExtractor {
         }
 
         // Step 1: Safe Electron / Browser AX wake-up if needed
-        if let wakeAttr = AXExtractionRules.accessibilityWakeAttribute(for: snapshot.bundleId) {
-            ensureElectronAXAwake(axApp: axApp, pid: snapshot.pid, attribute: wakeAttr, budgetSec: 1.5)
+        if !AXExtractionRules.accessibilityWakeAttributes(for: snapshot.bundleId).isEmpty {
+            _ = ensureAccessibilityAwake(
+                axApp: axApp,
+                pid: snapshot.pid,
+                bundleId: snapshot.bundleId,
+                deadline: deadline,
+                restoreTimeout: 0.8
+            )
         }
 
         // Re-check selection on AXWebArea after waking Electron AX
@@ -2402,53 +2401,58 @@ public final class AXExtractor {
 
     // MARK: - Electron & Browser AX Wake-Up
 
-    private func ensureElectronAXAwake(axApp: AXUIElement, pid: pid_t, attribute: String, budgetSec: TimeInterval) {
-        wokenLock.lock()
-        let alreadyWoken = wokenPids.contains(pid)
-        wokenLock.unlock()
-        if alreadyWoken { return }
+    private func makeLiveWakeBackend(pid: pid_t, existingApp: AXUIElement? = nil) -> AXWakeBackend {
+        let app = existingApp ?? AXUIElementCreateApplication(pid)
+        return AXWakeBackend(
+            setMessagingTimeout: { _, timeout in
+                AXUIElementSetMessagingTimeout(app, timeout)
+            },
+            setAttribute: { _, attr, value, timeout in
+                AXUIElementSetMessagingTimeout(app, timeout)
+                let err = AXUIElementSetAttributeValue(app, attr as CFString, value ? kCFBooleanTrue : kCFBooleanFalse)
+                switch err {
+                case .success:
+                    return .success
+                case .attributeUnsupported, .notImplemented, .noValue:
+                    return .unsupported
+                default:
+                    return .failed
+                }
+            },
+            readBoolAttribute: { _, attr, timeout in
+                AXUIElementSetMessagingTimeout(app, timeout)
+                return self.axRawAttr(app, attr) as? Bool
+            },
+            hasWebAreaChildren: { _, timeout in
+                AXUIElementSetMessagingTimeout(app, timeout)
+                guard let win = self.axElement(app, kAXFocusedWindowAttribute) else { return nil }
+                let deadline = Date().addingTimeInterval(TimeInterval(timeout))
+                guard let web = self.findShallowWebArea(win, maxDepth: 10, budget: 150, deadline: deadline) else { return nil }
+                AXUIElementSetMessagingTimeout(web, timeout)
+                return !(self.axChildren(web) ?? []).isEmpty
+            },
+            sleep: { Thread.sleep(forTimeInterval: $0) }
+        )
+    }
 
-        if attribute == "AXEnhancedUserInterface" {
-            if (axRawAttr(axApp, attribute) as? Bool) == true {
-                wokenLock.lock()
-                wokenPids.insert(pid)
-                prewarmedSelectionPids[pid] = Date()
-                wokenLock.unlock()
-                return
-            }
-            _ = AXUIElementSetAttributeValue(axApp, attribute as CFString, kCFBooleanTrue)
-            wokenLock.lock()
-            wokenPids.insert(pid)
-            prewarmedSelectionPids[pid] = Date()
-            wokenLock.unlock()
-            usleep(min(50_000, useconds_t(max(0, budgetSec * 1_000_000))))
-            return
-        }
-
-        if let win = axElement(axApp, kAXFocusedWindowAttribute),
-           let web = findShallowWebArea(win, maxDepth: 10, budget: 100),
-           let ch = axChildren(web), !ch.isEmpty {
-            wokenLock.lock()
-            wokenPids.insert(pid)
-            wokenLock.unlock()
-            return
-        }
-
-        _ = AXUIElementSetAttributeValue(axApp, attribute as CFString, kCFBooleanTrue)
-        let intervals: [useconds_t] = [50_000, 100_000, 150_000, 200_000, 300_000, 400_000]
-        let end = Date().addingTimeInterval(budgetSec)
-        for us in intervals {
-            if Date() >= end { break }
-            usleep(us)
-            if let win = axElement(axApp, kAXFocusedWindowAttribute),
-               let web = findShallowWebArea(win, maxDepth: 10, budget: 150),
-               let ch = axChildren(web), !ch.isEmpty {
-                wokenLock.lock()
-                wokenPids.insert(pid)
-                wokenLock.unlock()
-                return
-            }
-        }
+    @discardableResult
+    private func ensureAccessibilityAwake(
+        axApp: AXUIElement,
+        pid: pid_t,
+        bundleId: String,
+        deadline: Date,
+        restoreTimeout: Float
+    ) -> Bool {
+        let remaining = max(0, deadline.timeIntervalSinceNow)
+        let deadlineUptime = ProcessInfo.processInfo.systemUptime + remaining
+        let backend = makeLiveWakeBackend(pid: pid, existingApp: axApp)
+        return wakeController.ensureAccessibilityAwake(
+            pid: pid,
+            bundleId: bundleId,
+            deadlineUptime: deadlineUptime,
+            restoreTimeout: restoreTimeout,
+            backend: backend
+        )
     }
 
     // MARK: - Chat App Extraction (Antigravity / Codex / DeepSeek Harness)

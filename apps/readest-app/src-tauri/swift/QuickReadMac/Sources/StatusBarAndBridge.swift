@@ -326,6 +326,10 @@ private final class QuickReadMacRuntime: NSObject {
         monitor.start()
         audioSleepMonitor = monitor
 
+        highlight.onVisibleBoundsMissing = { [weak self] pid, bundleId in
+            self?.axExtractor.rewakeIfNeeded(pid: pid, bundleId: bundleId)
+        }
+
         selectionBubbleMonitor = SelectionBubbleMonitor(
             extractor: axExtractor,
             show: { [weak self] in self?.panelController.showSelectionBubble(snapshot: $0, unknownRetries: $1) ?? .hide },
@@ -558,7 +562,7 @@ private final class QuickReadMacRuntime: NSObject {
     private func deliverExtracted(_ payload: QuickReadTriggerPayload) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.acceptsRequest(payload.requestId) else { return }
-            self.highlight.install(payload.followSource, for: payload.requestId)
+            self.highlight.install(payload.followSource, for: payload.requestId, bundleId: payload.sourceBundleId)
             self.emit(QuickReadNativeEvent(event: "extracted", payload: payload))
         }
     }

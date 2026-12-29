@@ -602,7 +602,8 @@ final class SelectionBubbleMonitor {
             gesture.selectionNotification = false
             gesture.verifying = true
             self.capture = self.extractor.captureToolbarSelection(source: gesture.source, press: gesture.down?.capture,
-                keyboardWindow: gesture.window, pointer: gesture.pointer, gesture: gesture.gesture, menuHint: self.menuHint
+                keyboardWindow: gesture.window, pointer: gesture.pointer, gesture: gesture.gesture,
+                menuHint: self.menuHint, allowWarmupRetry: gesture.warmupRetries > 0
             ) { [weak self, weak gesture] result in
                 guard let self, let gesture, self.active === gesture, self.generation == gesture.generation,
                       self.currentSource()?.pid == gesture.source.pid else { return }
