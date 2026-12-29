@@ -96,6 +96,21 @@ const QuickReadBridge: React.FC = () => {
     const preReadyTriggers: QuickReadTriggerPayload[] = [];
     const handledTriggers = new Set<string>();
     const ackedTriggers = new Set<string>();
+    const retryWaiters = new Set<() => void>();
+    const waitRetryDelay = (ms: number) =>
+      new Promise<void>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const finish = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          retryWaiters.delete(finish);
+          resolve();
+        };
+        retryWaiters.add(finish);
+        timer = setTimeout(finish, ms);
+      });
     const unlisteners: Array<() => void> = [];
     let controller: QuickReadController;
     let unsubController: (() => void) | undefined;
@@ -320,10 +335,34 @@ const QuickReadBridge: React.FC = () => {
       unlisteners.push(() => window.removeEventListener('pagehide', markUnready));
 
       const inFlightTriggers = new Set<string>();
+      const ackTriggerWithRetry = async (requestId: string, epoch: number): Promise<boolean> => {
+        const delays = [0, 50, 150, 400];
+        for (const delay of delays) {
+          if (delay > 0) await waitRetryDelay(delay);
+          if (cancelled || registeredMountEpoch !== epoch || epoch <= 0) return false;
+          try {
+            const acked = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
+              requestId,
+              action: 'ack',
+              mountEpoch: epoch,
+            });
+            if (acked) {
+              ackedTriggers.add(requestId);
+              return true;
+            }
+            return false;
+          } catch {
+            // Transient IPC throw: keep retrying with bounded backoff.
+          }
+        }
+        return false;
+      };
+
       const deliverTriggerPayload = async (payload: QuickReadTriggerPayload) => {
         const epoch = registeredMountEpoch;
         if (
           epoch === null ||
+          epoch <= 0 ||
           ackedTriggers.has(payload.requestId) ||
           inFlightTriggers.has(payload.requestId)
         ) {
@@ -336,16 +375,7 @@ const QuickReadBridge: React.FC = () => {
           // If this mount already accepted playback for the request, only retry the native ACK
           // instead of re-executing controller playback or charging cloud synthesis again.
           if (handledTriggers.has(payload.requestId)) {
-            if (epoch > 0) {
-              const acked = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
-                requestId: payload.requestId,
-                action: 'ack',
-                mountEpoch: epoch,
-              }).catch(() => null);
-              if (acked) ackedTriggers.add(payload.requestId);
-            } else {
-              ackedTriggers.add(payload.requestId);
-            }
+            await ackTriggerWithRetry(payload.requestId, epoch);
             return;
           }
           // Query native state before acking so an unmounted/cancelled bridge or IPC error
@@ -370,20 +400,7 @@ const QuickReadBridge: React.FC = () => {
             return;
           }
           handledTriggers.add(payload.requestId);
-          if (epoch > 0) {
-            const acked = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
-              requestId: payload.requestId,
-              action: 'ack',
-              mountEpoch: epoch,
-            }).catch(() => null);
-            if (acked) ackedTriggers.add(payload.requestId);
-          } else {
-            void invoke('quick_read_request_state', {
-              requestId: payload.requestId,
-              action: 'ack',
-            }).catch(() => {});
-            ackedTriggers.add(payload.requestId);
-          }
+          void ackTriggerWithRetry(payload.requestId, epoch);
           void execution.catch(() => {});
         } finally {
           inFlightTriggers.delete(payload.requestId);
@@ -521,28 +538,40 @@ const QuickReadBridge: React.FC = () => {
       pushPanelState();
       // Signal Rust that JS listeners are mounted and let Rust allocate the monotonic mountEpoch.
       await pushSettings();
-      const ready = await invoke<
-        | { mountEpoch?: number; pending?: QuickReadTriggerPayload[] }
-        | QuickReadTriggerPayload[]
-        | null
-        | undefined
-      >('quick_read_ready', {}).catch(() => null);
-      const assignedEpoch =
-        !Array.isArray(ready) && ready && typeof ready.mountEpoch === 'number'
-          ? ready.mountEpoch
-          : 0;
-      if (cancelled) {
-        if (assignedEpoch > 0) {
-          void invoke('quick_read_ready', {
-            mountEpoch: assignedEpoch,
-            unready: true,
-          }).catch(() => {});
+      const readyDelays = [0, 50, 150, 400];
+      let readyResponse: { mountEpoch: number; pending: QuickReadTriggerPayload[] } | null = null;
+      for (const delay of readyDelays) {
+        if (delay > 0) await waitRetryDelay(delay);
+        if (cancelled) return;
+        try {
+          const ready = await invoke<
+            { mountEpoch?: number; pending?: QuickReadTriggerPayload[] } | null | undefined
+          >('quick_read_ready', {});
+          const assignedEpoch =
+            ready && typeof ready.mountEpoch === 'number' ? ready.mountEpoch : 0;
+          if (cancelled) {
+            if (assignedEpoch > 0) {
+              void invoke('quick_read_ready', {
+                mountEpoch: assignedEpoch,
+                unready: true,
+              }).catch(() => {});
+            }
+            return;
+          }
+          if (assignedEpoch > 0) {
+            readyResponse = {
+              mountEpoch: assignedEpoch,
+              pending: Array.isArray(ready?.pending) ? ready.pending : [],
+            };
+            break;
+          }
+        } catch {
+          // Retain preReadyTriggers and retry registration before dispatching any triggers.
         }
-        return;
       }
-      registeredMountEpoch = assignedEpoch;
-      const pending = Array.isArray(ready) ? ready : (ready?.pending ?? []);
-      for (const payload of [...pending, ...preReadyTriggers.splice(0)]) {
+      if (!readyResponse || cancelled) return;
+      registeredMountEpoch = readyResponse.mountEpoch;
+      for (const payload of [...readyResponse.pending, ...preReadyTriggers.splice(0)]) {
         void deliverTriggerPayload(payload);
       }
       consumeNavigation();
@@ -550,6 +579,7 @@ const QuickReadBridge: React.FC = () => {
 
     return () => {
       cancelled = true;
+      for (const finish of [...retryWaiters]) finish();
       if (registeredMountEpoch !== null && registeredMountEpoch > 0) {
         void import('@tauri-apps/api/core')
           .then(({ invoke }) =>

@@ -50,7 +50,7 @@ const mock = vi.hoisted(() => {
           return '[{"id":"test.mac.voice","name":"系统测试音色","lang":"zh-CN","version":"test"}]';
         case 'quick_read_ready':
           ready = true;
-          return undefined;
+          return { mountEpoch: 1, pending: [] };
         case 'quick_read_settings_navigation': {
           if (args?.destination) {
             queue(args.destination);
@@ -301,6 +301,8 @@ it('buffers pre-ready triggers until Rust assigns monotonic mountEpoch, acks onc
   let unackedPayload: Record<string, unknown> | null = null;
   let releaseSystemVoices!: () => void;
   let holdSystemVoices = true;
+  let readyFailuresRemaining = 1;
+  let ackFailuresRemaining = 1;
   let synthesizeCount = 0;
   const readyCalls: number[] = [];
   const ackCalls: Array<{ requestId?: string; mountEpoch?: number }> = [];
@@ -357,6 +359,10 @@ it('buffers pre-ready triggers until Rust assigns monotonic mountEpoch, acks onc
           return '[{"id":"test.mac.voice","name":"系统测试音色","lang":"zh-CN","version":"test"}]';
         case 'quick_read_ready':
           if (args?.unready) return { mountEpoch: args.mountEpoch ?? 0, pending: [] };
+          if (readyFailuresRemaining > 0) {
+            readyFailuresRemaining -= 1;
+            throw new Error('transient quick_read_ready failure');
+          }
           frontendEpoch += 1;
           readyCalls.push(frontendEpoch);
           return {
@@ -374,6 +380,10 @@ it('buffers pre-ready triggers until Rust assigns monotonic mountEpoch, acks onc
           };
           if (args?.action === 'ack') {
             ackCalls.push({ requestId: args.requestId, mountEpoch: args.mountEpoch });
+            if (ackFailuresRemaining > 0) {
+              ackFailuresRemaining -= 1;
+              throw new Error('transient ack failure');
+            }
             if (
               args.mountEpoch === frontendEpoch &&
               unackedPayload?.['requestId'] === args.requestId
@@ -437,7 +447,12 @@ it('buffers pre-ready triggers until Rust assigns monotonic mountEpoch, acks onc
   });
 
   await waitFor(() => expect(readyCalls).toEqual([2]));
-  await waitFor(() => expect(ackCalls).toEqual([{ requestId: 'req-pre-ready', mountEpoch: 2 }]));
+  await waitFor(() =>
+    expect(ackCalls).toEqual([
+      { requestId: 'req-pre-ready', mountEpoch: 2 },
+      { requestId: 'req-pre-ready', mountEpoch: 2 },
+    ]),
+  );
   await waitFor(() => expect(synthesizeCount).toBe(1));
   expect(unackedPayload).toBeNull();
 
@@ -446,6 +461,6 @@ it('buffers pre-ready triggers until Rust assigns monotonic mountEpoch, acks onc
   await waitFor(() => expect(readyCalls).toEqual([2, 3]));
   await act(async () => {});
   expect(synthesizeCount).toBe(1);
-  expect(ackCalls).toHaveLength(1);
+  expect(ackCalls).toHaveLength(2);
   second.unmount();
 });
