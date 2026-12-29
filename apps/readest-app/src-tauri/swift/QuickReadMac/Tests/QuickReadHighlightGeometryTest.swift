@@ -112,16 +112,16 @@ struct QuickReadHighlightGeometryTest {
 
     private static func palette() {
         let values: [[Double]] = [
-            [253,224,71,0.24,217,119,6,0.55,250,204,21,0.20,251,191,36,0.50],
-            [147,197,253,0.26,37,99,235,0.52,96,165,250,0.22,147,197,253,0.50],
-            [134,239,172,0.24,22,163,74,0.50,74,222,128,0.20,134,239,172,0.48],
-            [249,168,212,0.24,219,39,119,0.48,244,114,182,0.20,249,168,212,0.48],
-            [196,181,253,0.26,124,58,237,0.50,167,139,250,0.22,196,181,253,0.50],
+            [59,130,246,0.20,96,165,250,0.24],
+            [250,204,21,0.22,250,204,21,0.20],
+            [74,222,128,0.22,74,222,128,0.22],
+            [244,114,182,0.20,244,114,182,0.22],
+            [167,139,250,0.22,167,139,250,0.24],
         ]
         for (index, color) in QuickReadHighlightColor.allCases.enumerated() {
-            let light = color.palette(dark: false)
-            let dark = color.palette(dark: true)
-            let unwrapped = [light.fill, light.border, dark.fill, dark.border].flatMap { value in
+            let light = color.fill(dark: false)
+            let dark = color.fill(dark: true)
+            let unwrapped = [light, dark].flatMap { value in
                 [Double(value.red), Double(value.green), Double(value.blue), Double(value.alpha)]
             }
             precondition(unwrapped == values[index])

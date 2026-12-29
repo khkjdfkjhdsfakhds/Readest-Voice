@@ -180,7 +180,7 @@ public final class QuickReadFloatingPanelController: NSObject {
         }
         let decision = SelectionToolbarPlacement.resolve(geometry: snapshot.geometry, window: snapshot.windowFrame,
             cursor: snapshot.cursor, gesture: snapshot.gesture, menu: snapshot.menu, screens: screens,
-            sizes: sizes, unknownRetriesRemaining: unknownRetries)
+            sizes: sizes, unknownRetriesRemaining: unknownRetries, allowCursorFallback: snapshot.allowCursorFallback)
         if case let .show(card, count) = decision {
             visibleToolbarActions = count
             bubbleContainer.limitVisibleActions(to: count)

@@ -295,6 +295,16 @@ struct AXRulesTestRunner {
         assertEq(nonEditBlocks.count, 1, "Non-editable leaf AXTextArea must be collected")
         assertEq(nonEditBlocks[0].text, "单页只读文档正文", "Non-editable AXTextArea text preserved")
 
-        print("ALL 15 QuickReadMac AXExtractionRules tests PASSED!")
+        // 16. Menu bar Edit title & Copy shortcut detection
+        assertTrue(AXExtractionRules.isEditMenuTitle("Edit"), "Edit menu recognized")
+        assertTrue(AXExtractionRules.isEditMenuTitle("编辑"), "Simplified Chinese Edit menu recognized")
+        assertTrue(AXExtractionRules.isEditMenuTitle("編輯"), "Traditional Chinese Edit menu recognized")
+        assertTrue(!AXExtractionRules.isEditMenuTitle("File"), "File is not Edit menu")
+        assertTrue(AXExtractionRules.isMenuBarCopyItem(cmdChar: "C", cmdModifiers: 0, title: "Copy"), "Cmd+C recognized")
+        assertTrue(AXExtractionRules.isMenuBarCopyItem(cmdChar: "c", cmdModifiers: nil, title: "复制"), "Lowercase c recognized")
+        assertTrue(!AXExtractionRules.isMenuBarCopyItem(cmdChar: "C", cmdModifiers: 1, title: "Copy Style"), "Shift+Cmd+C rejected")
+        assertTrue(!AXExtractionRules.isMenuBarCopyItem(cmdChar: "V", cmdModifiers: 0, title: "Paste"), "Cmd+V rejected")
+
+        print("ALL 16 QuickReadMac AXExtractionRules tests PASSED!")
     }
 }

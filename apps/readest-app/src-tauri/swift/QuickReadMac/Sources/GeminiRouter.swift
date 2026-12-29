@@ -18,6 +18,10 @@ final class PasteboardTransaction {
     private var temporaryCount: Int?
     private let originalCount: Int
 
+    private static func shouldSkipOfficeOLE(_ identifier: String) -> Bool {
+        identifier.hasPrefix("com.microsoft.ole.source.")
+    }
+
     init?(_ pasteboard: PasteboardAccess = NSPasteboard.general) {
         self.pasteboard = pasteboard
         originalCount = pasteboard.changeCount
@@ -25,12 +29,16 @@ final class PasteboardTransaction {
         for source in pasteboard.pasteboardItems ?? [] {
             let item = NSPasteboardItem()
             guard !source.types.isEmpty else { return nil }
+            var copiedAny = false
             for type in source.types {
                 let identifier = type.rawValue.lowercased()
+                if Self.shouldSkipOfficeOLE(identifier) { continue }
                 guard !identifier.contains("concealed"), !identifier.contains("transient"),
                       !identifier.contains("promised"), !identifier.contains("filepromise"),
                       let data = source.data(forType: type), item.setData(data, forType: type) else { return nil }
+                copiedAny = true
             }
+            guard copiedAny else { return nil }
             copied.append(item)
         }
         guard pasteboard.changeCount == originalCount else { return nil }

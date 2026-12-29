@@ -24,6 +24,39 @@ import Carbon
         precondition(!verifies(.rightClick, prior: false) && verifies(.rightClick))
         precondition(!verifies(.drag(.down), insideWeb: false) && verifies(.keyboard, bounds: false, insideWeb: false))
         precondition(!verifies(.keyboard, text: false))
+        // TextAreaEmpty cursor-fallback gating
+        precondition(SelectionGesture.drag(.down).verifies(
+            hasText: true, hasMouseBounds: false, hasRangeDelta: true, hasPriorSelection: false,
+            mouseInsideWebFallback: true, hasNoBounds: true, menuBarCopyEnabled: true, cursorInsideWindow: true
+        ))
+        precondition(SelectionGesture.multipleClick.verifies(
+            hasText: true, hasMouseBounds: false, hasRangeDelta: true, hasPriorSelection: false,
+            mouseInsideWebFallback: true, hasNoBounds: true, menuBarCopyEnabled: nil, cursorInsideWindow: true
+        ))
+        precondition(!SelectionGesture.drag(.down).verifies(
+            hasText: true, hasMouseBounds: false, hasRangeDelta: true, hasPriorSelection: false,
+            mouseInsideWebFallback: true, hasNoBounds: false, menuBarCopyEnabled: true, cursorInsideWindow: true
+        ))
+        precondition(!SelectionGesture.drag(.down).verifies(
+            hasText: true, hasMouseBounds: false, hasRangeDelta: false, hasPriorSelection: false,
+            mouseInsideWebFallback: true, hasNoBounds: true, menuBarCopyEnabled: true, cursorInsideWindow: true
+        ))
+        precondition(!SelectionGesture.drag(.down).verifies(
+            hasText: true, hasMouseBounds: false, hasRangeDelta: true, hasPriorSelection: false,
+            mouseInsideWebFallback: true, hasNoBounds: true, menuBarCopyEnabled: false, cursorInsideWindow: true
+        ))
+        precondition(!SelectionGesture.drag(.down).verifies(
+            hasText: true, hasMouseBounds: false, hasRangeDelta: true, hasPriorSelection: false,
+            mouseInsideWebFallback: true, hasNoBounds: true, menuBarCopyEnabled: true, cursorInsideWindow: false
+        ))
+        precondition(!SelectionGesture.rightClick.verifies(
+            hasText: true, hasMouseBounds: false, hasRangeDelta: true, hasPriorSelection: false,
+            mouseInsideWebFallback: true, hasNoBounds: true, menuBarCopyEnabled: true, cursorInsideWindow: true
+        ))
+        precondition(SelectionGesture.rightClick.verifies(
+            hasText: true, hasMouseBounds: false, hasRangeDelta: false, hasPriorSelection: true,
+            mouseInsideWebFallback: true, hasNoBounds: true, menuBarCopyEnabled: true, cursorInsideWindow: true
+        ))
         precondition(SelectionGesture.isKeyboardSelection(keyCode: UInt16(kVK_ANSI_A), modifiers: [.command]))
         for arrow in [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow] {
             precondition(SelectionGesture.isKeyboardSelection(keyCode: UInt16(arrow), modifiers: [.shift]))

@@ -86,5 +86,27 @@ struct PasteboardTransactionTest {
         sensitive.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
         precondition(board.writeObjects([sensitive]))
         precondition(PasteboardTransaction(board) == nil)
+
+        // Microsoft Office OLE types are skipped without blocking plain-text restoration
+        board.clearContents()
+        let officeMixed = NSPasteboardItem()
+        officeMixed.setData(Data([1, 2, 3]), forType: .init("com.microsoft.ole.source.2026"))
+        officeMixed.setString("Word 选中文本", forType: .string)
+        precondition(board.writeObjects([officeMixed]))
+        let officeTx = PasteboardTransaction(board)!
+        precondition(officeTx.write("prompt"))
+        precondition(currentText() == "prompt")
+        precondition(officeTx.restore())
+        let restoredOffice = board.pasteboardItems!
+        precondition(restoredOffice.count == 1)
+        precondition(restoredOffice[0].string(forType: .string) == "Word 选中文本")
+        precondition(restoredOffice[0].data(forType: .init("com.microsoft.ole.source.2026")) == nil)
+
+        // An item carrying ONLY Office OLE data fails closed instead of losing clipboard contents
+        board.clearContents()
+        let oleOnly = NSPasteboardItem()
+        oleOnly.setData(Data([4, 5]), forType: .init("com.microsoft.ole.source.2026"))
+        precondition(board.writeObjects([oleOnly]))
+        precondition(PasteboardTransaction(board) == nil)
     }
 }

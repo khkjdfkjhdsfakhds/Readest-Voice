@@ -400,6 +400,7 @@ struct SelectionFingerprint {
     let selectedRange: CFRange?
     let markers: AnyObject?
     let contentRevision: Int
+    var hasBaselineText: Bool = false
 
     func hasRangeDelta(from previous: Self) -> Bool {
         guard CFEqual(anchor, previous.anchor) else { return false }
@@ -407,6 +408,9 @@ struct SelectionFingerprint {
             return selectedRange.location != before.location || selectedRange.length != before.length
         }
         if let markers, let before = previous.markers { return !CFEqual(markers, before) }
+        if hasBaselineText && previous.hasBaselineText {
+            return contentRevision != previous.contentRevision
+        }
         return false
     }
 
@@ -430,6 +434,7 @@ struct SelectionActionSnapshot {
     let gesture: SelectionGesture
     let menu: SelectionMenuState
     let sourcePrivacy: QuickReadSourcePrivacy
+    var allowCursorFallback: Bool = false
 
     var anchor: AXUIElement { fingerprint.anchor }
     var selectedRange: CFRange? { fingerprint.selectedRange }
@@ -504,7 +509,7 @@ struct QuickReadSettings: Codable {
     var selectionBubbleMode: String = "all_apps"
     var selectionBubbleActions: [String] = QuickReadSettings.defaultSelectionBubbleActions
     var diskCacheEnabled: Bool = true
-    var quickReadHighlightColor: QuickReadHighlightColor = .amber
+    var quickReadHighlightColor: QuickReadHighlightColor = .blue
     var skipCodeBlocks: Bool = true
     var earconEnabled: Bool = true
     var cloudConfirmThreshold: Int = 2000
@@ -525,7 +530,7 @@ struct QuickReadSettings: Codable {
             try? data.decodeIfPresent([String].self, forKey: .selectionBubbleActions)
         )
         diskCacheEnabled = (try? data.decode(Bool.self, forKey: .diskCacheEnabled)) ?? true
-        quickReadHighlightColor = (try? data.decode(QuickReadHighlightColor.self, forKey: .quickReadHighlightColor)) ?? .amber
+        quickReadHighlightColor = (try? data.decode(QuickReadHighlightColor.self, forKey: .quickReadHighlightColor)) ?? .blue
         skipCodeBlocks = try data.decodeIfPresent(Bool.self, forKey: .skipCodeBlocks) ?? skipCodeBlocks
         earconEnabled = try data.decodeIfPresent(Bool.self, forKey: .earconEnabled) ?? earconEnabled
         cloudConfirmThreshold = try data.decodeIfPresent(Int.self, forKey: .cloudConfirmThreshold) ?? cloudConfirmThreshold

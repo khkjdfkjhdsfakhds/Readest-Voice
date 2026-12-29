@@ -71,6 +71,42 @@ import CoreGraphics
         let edge = SelectionToolbarGeometry(selection: CGRect(x: 5, y: 865, width: 80, height: 15), lineHeight: 15, multiline: false)
         guard case let .show(clamped, _) = resolve(edge, cursor: .zero) else { fatalError() }
         precondition(clamped.minX == 8 && clamped.maxY == 856)
+
+        // Cursor-fallback placement when text bounds are completely missing (TextAreaEmpty)
+        let cursorPt = CGPoint(x: 420, y: 400)
+        precondition(SelectionToolbarPlacement.resolve(
+            geometry: missing, window: sourceWindow, cursor: cursorPt, gesture: .drag(.down),
+            menu: .closed, screens: screens, sizes: sizes, unknownRetriesRemaining: 0,
+            allowCursorFallback: false
+        ) == .hide)
+        guard case let .show(fbDown, _) = SelectionToolbarPlacement.resolve(
+            geometry: missing, window: sourceWindow, cursor: cursorPt, gesture: .drag(.down),
+            menu: .closed, screens: screens, sizes: sizes, unknownRetriesRemaining: 0,
+            allowCursorFallback: true
+        ) else { fatalError() }
+        precondition(fbDown.maxY < cursorPt.y)
+        guard case let .show(fbUp, _) = SelectionToolbarPlacement.resolve(
+            geometry: missing, window: sourceWindow, cursor: cursorPt, gesture: .drag(.up),
+            menu: .closed, screens: screens, sizes: sizes, unknownRetriesRemaining: 0,
+            allowCursorFallback: true
+        ) else { fatalError() }
+        precondition(fbUp.minY > cursorPt.y)
+        guard case let .show(fbMulti, _) = SelectionToolbarPlacement.resolve(
+            geometry: missing, window: sourceWindow, cursor: cursorPt, gesture: .multipleClick,
+            menu: .closed, screens: screens, sizes: sizes, unknownRetriesRemaining: 0,
+            allowCursorFallback: true
+        ) else { fatalError() }
+        precondition(fbMulti.minY > cursorPt.y)
+        precondition(SelectionToolbarPlacement.resolve(
+            geometry: missing, window: sourceWindow, cursor: CGPoint(x: 900, y: 400), gesture: .drag(.down),
+            menu: .closed, screens: screens, sizes: sizes, unknownRetriesRemaining: 0,
+            allowCursorFallback: true
+        ) == .hide)
+        precondition(SelectionToolbarPlacement.resolve(
+            geometry: oneLine, window: sourceWindow, cursor: cursor, gesture: .drag(.level),
+            menu: .closed, screens: screens, sizes: sizes, unknownRetriesRemaining: 0,
+            allowCursorFallback: true
+        ) == .hide)
         print("PASS primary coordinates, distance, drag directions, keyboard fallback, menu states and overflow")
     }
 }

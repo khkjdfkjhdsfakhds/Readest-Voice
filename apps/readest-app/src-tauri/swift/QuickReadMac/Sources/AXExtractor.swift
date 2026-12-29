@@ -1062,6 +1062,15 @@ public enum AXExtractionRules {
         return best?.node
     }
 
+    public static func isEditMenuTitle(_ title: String) -> Bool {
+        ["edit", "编辑", "編輯"].contains(title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    public static func isMenuBarCopyItem(cmdChar: String?, cmdModifiers: Int?, title: String? = nil) -> Bool {
+        _ = title
+        return cmdChar?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "C" && (cmdModifiers ?? 0) == 0
+    }
+
     /// Slices the exact UTF-16 range inside `text` safely (handling reverse drag ranges).
     public static func safeSubstringUtf16(_ text: String, location: Int, length: Int) -> String {
         let ns = text as NSString
@@ -1098,6 +1107,7 @@ public final class AXExtractor {
     private let queue = DispatchQueue(label: "com.readest.voice.quickread.ax", qos: .userInitiated)
     private var wokenPids = Set<pid_t>()
     private var prewarmedSelectionPids: [pid_t: Date] = [:]
+    private var cachedCopyMenuItems: [pid_t: AXUIElement] = [:]
     private let wokenLock = NSLock()
     /// Stores the last transcript turns bound to a random snapshot UUID for `[继续读下一条回复]`.
     private var lastTranscriptLock = NSLock()
@@ -1180,7 +1190,7 @@ public final class AXExtractor {
             guard Date() < deadline, !(hitPath + focusPath).contains(where: { $0.role.secure }) else { return nil }
             let initial = self.toolbarCandidates(hit: hitPath, focused: focusPath, window: window, deadline: deadline,
                                                  searchWeb: false).prefix(8).compactMap { element in
-                Date() < deadline ? self.selectionFingerprint(element, text: "") : nil
+                Date() < deadline ? self.selectionFingerprint(element, text: "", readBaselineIfNeeded: true) : nil
             }
             let selection = right ? self.readToolbarSelection(app: app, source: source, window: window, hit: hitPath, focus: focusPath,
                                                               pointer: pointer, gesture: .rightClick, menu: .closed,
@@ -1386,8 +1396,9 @@ public final class AXExtractor {
             let mouseBounds = tail.map {
                 SelectionToolbarPlacement.nearSelection(pointer.logical, tail: $0, lineHeight: geometry.lineHeight)
             } ?? false
+            let hasNoBounds = geometry.selection == nil && geometry.lines.isEmpty
             if gesture.isMouse && !mouseBounds && roles.first?.role == "AXWebArea" &&
-                geometry.selection == nil && geometry.lines.isEmpty &&
+                hasNoBounds &&
                 requestWebBoundsWarmupRetry(app: app, pid: source.pid) {
                 needsWarmupRetry = true
             }
@@ -1395,11 +1406,17 @@ public final class AXExtractor {
             let prior = press?.rightSelection?.fingerprint
             // A right-down baseline itself must be verified before it can authorize right-up.
             let hasPrior = prior.map { !fingerprint.differs(from: $0) } ?? (press == nil)
+            let fallbackEligible = gesture.isMouse && !mouseBounds && hasNoBounds && !needsWarmupRetry
+            let cursorInsideWindow = windowFrame.map { $0.insetBy(dx: -8, dy: -8).contains(pointer.logical) } ?? true
+            let copyEnabled = fallbackEligible ? menuBarCopyEnabled(app: app, pid: source.pid, deadline: deadline) : nil
             guard gesture.verifies(hasText: true, hasMouseBounds: mouseBounds, hasRangeDelta: rangeDelta,
-                                   hasPriorSelection: hasPrior, mouseInsideWebFallback: insideWeb) else { continue }
+                                   hasPriorSelection: hasPrior, mouseInsideWebFallback: insideWeb,
+                                   hasNoBounds: hasNoBounds && !needsWarmupRetry,
+                                   menuBarCopyEnabled: copyEnabled, cursorInsideWindow: cursorInsideWindow) else { continue }
             let snapshot = SelectionActionSnapshot(pid: source.pid, bundleId: source.bundleId, appName: source.name, text: text,
                 window: window, fingerprint: fingerprint, geometry: geometry, windowFrame: windowFrame,
-                cursor: pointer.logical, gesture: gesture, menu: menu, sourcePrivacy: QuickReadSourcePrivacy(.axSelection))
+                cursor: pointer.logical, gesture: gesture, menu: menu, sourcePrivacy: QuickReadSourcePrivacy(.axSelection),
+                allowCursorFallback: fallbackEligible)
             return (snapshot, false)
         }
         return (nil, needsWarmupRetry)
@@ -1412,9 +1429,57 @@ public final class AXExtractor {
         return (isStart ? axTextMarkerRangeCopyStartMarker(markers) : axTextMarkerRangeCopyEndMarker(markers))?.takeRetainedValue()
     }
 
-    private func selectionFingerprint(_ element: AXUIElement, text: String) -> SelectionFingerprint {
-        SelectionFingerprint(anchor: element, selectedRange: selectedRange(from: element),
-                             markers: axRawAttr(element, "AXSelectedTextMarkerRange"), contentRevision: text.hashValue)
+    private func menuBarCopyEnabled(app: AXUIElement, pid: pid_t, deadline: Date) -> Bool? {
+        wokenLock.lock()
+        let cached = cachedCopyMenuItems[pid]
+        wokenLock.unlock()
+        if let cached {
+            AXUIElementSetMessagingTimeout(cached, 0.025)
+            let cmdChar = axString(cached, "AXMenuItemCmdChar")
+            let cmdMods = axRawAttr(cached, "AXMenuItemCmdModifiers") as? Int
+            if AXExtractionRules.isMenuBarCopyItem(cmdChar: cmdChar, cmdModifiers: cmdMods, title: axString(cached, kAXTitleAttribute)) {
+                return axRawAttr(cached, kAXEnabledAttribute) as? Bool
+            }
+            wokenLock.lock()
+            cachedCopyMenuItems.removeValue(forKey: pid)
+            wokenLock.unlock()
+        }
+        guard Date() < deadline, let bar = axElement(app, kAXMenuBarAttribute),
+              let barItems = axChildren(bar) else { return nil }
+        let ordered = barItems.sorted { lhs, rhs in
+            let lt = AXExtractionRules.isEditMenuTitle(axString(lhs, kAXTitleAttribute) ?? "") ? 0 : 1
+            let rt = AXExtractionRules.isEditMenuTitle(axString(rhs, kAXTitleAttribute) ?? "") ? 0 : 1
+            return lt < rt
+        }
+        for topItem in ordered.prefix(5) {
+            if Date() >= deadline { break }
+            guard let menu = axChildren(topItem)?.first, let entries = axChildren(menu) else { continue }
+            for entry in entries {
+                if Date() >= deadline { break }
+                let cmdChar = axString(entry, "AXMenuItemCmdChar")
+                let cmdMods = axRawAttr(entry, "AXMenuItemCmdModifiers") as? Int
+                if AXExtractionRules.isMenuBarCopyItem(cmdChar: cmdChar, cmdModifiers: cmdMods, title: axString(entry, kAXTitleAttribute)) {
+                    wokenLock.lock()
+                    if cachedCopyMenuItems.count > 64 { cachedCopyMenuItems.removeAll() }
+                    cachedCopyMenuItems[pid] = entry
+                    wokenLock.unlock()
+                    return axRawAttr(entry, kAXEnabledAttribute) as? Bool
+                }
+            }
+        }
+        return nil
+    }
+
+    private func selectionFingerprint(_ element: AXUIElement, text: String, readBaselineIfNeeded: Bool = false) -> SelectionFingerprint {
+        let range = selectedRange(from: element)
+        let markers = axRawAttr(element, "AXSelectedTextMarkerRange")
+        if range == nil && markers == nil {
+            let revisionText = readBaselineIfNeeded ? (readSelectedText(from: element) ?? "") : text
+            return SelectionFingerprint(anchor: element, selectedRange: nil, markers: nil,
+                                        contentRevision: revisionText.hashValue, hasBaselineText: true)
+        }
+        return SelectionFingerprint(anchor: element, selectedRange: range,
+                                    markers: markers, contentRevision: text.hashValue, hasBaselineText: false)
     }
 
     private func toolbarGeometry(_ selection: SelectionFingerprint, windowFrame: CGRect?,

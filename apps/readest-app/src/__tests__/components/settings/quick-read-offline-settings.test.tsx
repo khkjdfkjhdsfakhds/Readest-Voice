@@ -214,7 +214,7 @@ it('mounts Auth, Quick Read, Settings and the full TTS/custom service pages with
   expect(screen.getByRole('option', { name: /跟随电子书全局默认/ })).toBeTruthy();
   expect(await screen.findByText('缓存占用 · 0.00 MB')).toBeTruthy();
   const highlight = screen.getByRole('combobox', { name: '外部跟读高亮颜色' }) as HTMLSelectElement;
-  expect(highlight.value).toBe('amber');
+  expect(highlight.value).toBe('blue');
   fireEvent.change(highlight, { target: { value: 'purple' } });
   expect(highlight.value).toBe('purple');
   fireEvent.click(screen.getByRole('button', { name: '立即清空' }));

@@ -35,9 +35,15 @@ enum SelectionGesture: Equatable {
     }
 
     func verifies(hasText: Bool, hasMouseBounds: Bool, hasRangeDelta: Bool, hasPriorSelection: Bool,
-                  mouseInsideWebFallback: Bool) -> Bool {
+                  mouseInsideWebFallback: Bool, hasNoBounds: Bool = false,
+                  menuBarCopyEnabled: Bool? = nil, cursorInsideWindow: Bool = true) -> Bool {
         guard hasText else { return false }
-        if isMouse && (!hasMouseBounds || !mouseInsideWebFallback) { return false }
+        if isMouse && !mouseInsideWebFallback { return false }
+        if isMouse && !hasMouseBounds {
+            let canUseCursorFallback = hasNoBounds && cursorInsideWindow && menuBarCopyEnabled != false &&
+                (self == .rightClick ? hasPriorSelection : hasRangeDelta)
+            guard canUseCursorFallback else { return false }
+        }
         if self == .shiftClick { return hasRangeDelta }
         if self == .rightClick { return hasPriorSelection }
         return true

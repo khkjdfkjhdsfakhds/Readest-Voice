@@ -4,7 +4,7 @@ import CoreGraphics
 import Foundation
 
 enum QuickReadHighlightColor: String, Codable, CaseIterable {
-    case amber, blue, green, pink, purple
+    case blue, amber, green, pink, purple
 
     struct RGBA: Equatable {
         let red, green, blue: Int
@@ -13,18 +13,18 @@ enum QuickReadHighlightColor: String, Codable, CaseIterable {
         var color: NSColor { NSColor(srgbRed: CGFloat(red) / 255, green: CGFloat(green) / 255, blue: CGFloat(blue) / 255, alpha: alpha) }
     }
 
-    func palette(dark: Bool) -> (fill: RGBA, border: RGBA) {
+    func fill(dark: Bool) -> RGBA {
         switch (self, dark) {
-        case (.amber, false): return (RGBA(253, 224, 71, 0.24), RGBA(217, 119, 6, 0.55))
-        case (.amber, true): return (RGBA(250, 204, 21, 0.20), RGBA(251, 191, 36, 0.50))
-        case (.blue, false): return (RGBA(147, 197, 253, 0.26), RGBA(37, 99, 235, 0.52))
-        case (.blue, true): return (RGBA(96, 165, 250, 0.22), RGBA(147, 197, 253, 0.50))
-        case (.green, false): return (RGBA(134, 239, 172, 0.24), RGBA(22, 163, 74, 0.50))
-        case (.green, true): return (RGBA(74, 222, 128, 0.20), RGBA(134, 239, 172, 0.48))
-        case (.pink, false): return (RGBA(249, 168, 212, 0.24), RGBA(219, 39, 119, 0.48))
-        case (.pink, true): return (RGBA(244, 114, 182, 0.20), RGBA(249, 168, 212, 0.48))
-        case (.purple, false): return (RGBA(196, 181, 253, 0.26), RGBA(124, 58, 237, 0.50))
-        case (.purple, true): return (RGBA(167, 139, 250, 0.22), RGBA(196, 181, 253, 0.50))
+        case (.blue, false): return RGBA(59, 130, 246, 0.20)
+        case (.blue, true): return RGBA(96, 165, 250, 0.24)
+        case (.amber, false): return RGBA(250, 204, 21, 0.22)
+        case (.amber, true): return RGBA(250, 204, 21, 0.20)
+        case (.green, false): return RGBA(74, 222, 128, 0.22)
+        case (.green, true): return RGBA(74, 222, 128, 0.22)
+        case (.pink, false): return RGBA(244, 114, 182, 0.20)
+        case (.pink, true): return RGBA(244, 114, 182, 0.22)
+        case (.purple, false): return RGBA(167, 139, 250, 0.22)
+        case (.purple, true): return RGBA(167, 139, 250, 0.24)
         }
     }
 }
@@ -320,14 +320,12 @@ private final class HighlightPanel: NSPanel {
 }
 
 private final class HighlightView: NSView {
-    var palette: (fill: QuickReadHighlightColor.RGBA, border: QuickReadHighlightColor.RGBA) = QuickReadHighlightColor.amber.palette(dark: false)
+    var fill: QuickReadHighlightColor.RGBA = QuickReadHighlightColor.blue.fill(dark: false)
     override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 2, yRadius: 2)
-        palette.fill.color.setFill()
+        let radius = min(4, bounds.height * 0.25)
+        let path = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
+        fill.color.setFill()
         path.fill()
-        palette.border.color.setStroke()
-        path.lineWidth = 1
-        path.stroke()
     }
 }
 
@@ -350,7 +348,7 @@ final class QuickReadHighlightCoordinator {
     private(set) var settleUntil: TimeInterval = 0
     private var visibleFrame: CGRect?
     private var sourceChanged = false
-    private var color: QuickReadHighlightColor = .amber
+    private var color: QuickReadHighlightColor = .blue
 
     func setRequest(_ id: String, active: Bool) {
         if requestId == id, self.active == active { return }
@@ -638,12 +636,13 @@ final class QuickReadHighlightCoordinator {
         guard let main = NSScreen.screens.first else { return }
         let screens = NSScreen.screens.map(\.visibleFrame)
         let frames = rects.flatMap { rect -> [CGRect] in
-            let appKit = CGRect(x: rect.minX, y: main.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
+            let padded = rect.insetBy(dx: -3, dy: 0)
+            let appKit = CGRect(x: padded.minX, y: main.frame.maxY - padded.maxY, width: padded.width, height: padded.height)
             return screens.map { appKit.intersection($0) }.filter(QuickReadHighlightGeometry.usable)
         }
         guard frames.count <= QuickReadHighlightGeometry.maxRects else { invalidate(); return }
         let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let palette = color.palette(dark: dark)
+        let fill = color.fill(dark: dark)
         for (index, frame) in frames.enumerated() {
             let panel: HighlightPanel
             if index < panels.count { panel = panels[index] }
@@ -661,7 +660,7 @@ final class QuickReadHighlightCoordinator {
                 panels.append(panel)
             }
             let view = panel.contentView as! HighlightView
-            if view.palette != palette { view.palette = palette; view.needsDisplay = true }
+            if view.fill != fill { view.fill = fill; view.needsDisplay = true }
             if panel.frame != frame { panel.setFrame(frame, display: true) }
             if !panel.isVisible { panel.order(.above, relativeTo: Int(window)) }
         }

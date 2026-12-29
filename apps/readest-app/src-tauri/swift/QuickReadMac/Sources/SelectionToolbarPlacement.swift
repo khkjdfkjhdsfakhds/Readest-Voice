@@ -65,7 +65,8 @@ struct SelectionToolbarPlacement {
 
     static func resolve(geometry: SelectionToolbarGeometry, window: CGRect?, cursor: CGPoint,
                         gesture: SelectionGesture, menu: SelectionMenuState, screens: [CGRect],
-                        sizes: [CGSize], unknownRetriesRemaining: Int) -> Decision {
+                        sizes: [CGSize], unknownRetriesRemaining: Int,
+                        allowCursorFallback: Bool = false) -> Decision {
         let excluded: CGRect?
         switch menu {
         case .closed: excluded = nil
@@ -76,22 +77,32 @@ struct SelectionToolbarPlacement {
         }
 
         let mouseTail = gesture.isMouse ? tail(geometry: geometry, cursor: cursor, direction: gesture.direction) : nil
+        var usingCursorFallback = false
         if gesture.isMouse {
-            guard let mouseTail, nearSelection(cursor, tail: mouseTail, lineHeight: geometry.lineHeight) else { return .hide }
+            if let mouseTail {
+                guard nearSelection(cursor, tail: mouseTail, lineHeight: geometry.lineHeight) else { return .hide }
+            } else {
+                guard allowCursorFallback else { return .hide }
+                if let window, !window.insetBy(dx: -8, dy: -8).contains(cursor) { return .hide }
+                usingCursorFallback = true
+            }
         }
-        let target = mouseTail ?? geometry.selection ?? geometry.lines.first ?? window
+        let target = mouseTail ?? (usingCursorFallback ? nil : (geometry.selection ?? geometry.lines.first ?? window))
         guard let screen = bestScreen(for: target, point: cursor, window: window, keyboard: !gesture.isMouse,
                                       screens: screens) else { return .hide }
         let safe = screen.insetBy(dx: 8, dy: 8)
         guard isRectUsable(safe) else { return .hide }
-        let text = geometry.selection?.intersection(screen)
+        let text = usingCursorFallback ? nil : geometry.selection?.intersection(screen)
         let visibleText = text.flatMap { isRectUsable($0) ? $0 : nil }
-        let visibleLine = mouseTail ?? geometry.lines.first { screen.intersects($0) }
+        let visibleLine = usingCursorFallback ? nil : (mouseTail ?? geometry.lines.first { screen.intersects($0) })
         let visibleWindow = window.map { $0.intersection(screen) }.flatMap { isRectUsable($0) ? $0 : nil }
         let fallback = visibleWindow.map { CGPoint(x: $0.midX, y: max($0.midY, $0.maxY - 64)) } ?? cursor
-        let reference = (geometry.multiline ? visibleLine ?? visibleText : visibleText ?? visibleLine)
-            ?? CGRect(origin: fallback, size: .zero)
-        let preferBelow = geometry.multiline && gesture.direction == .down
+        let cursorAnchor = CGRect(x: cursor.x, y: cursor.y - geometry.lineHeight / 2, width: 0, height: geometry.lineHeight)
+        let reference = usingCursorFallback
+            ? cursorAnchor
+            : ((geometry.multiline ? visibleLine ?? visibleText : visibleText ?? visibleLine)
+                ?? CGRect(origin: fallback, size: .zero))
+        let preferBelow = (geometry.multiline || usingCursorFallback) && gesture.direction == .down
         if let fit = fittingCard(sizes: sizes, safe: safe, reference: reference, text: visibleText,
                                  excluded: excluded, preferBelow: preferBelow) { return fit }
         // Select All can fill the viewport. Keep its verified boundary line clear.

@@ -20,14 +20,14 @@ const contrast = (text: RGB, background: RGB) => {
 };
 
 describe('Quick Read external highlight presets', () => {
-  it('defaults to amber and accepts only the five spec colors', () => {
+  it('defaults to blue and accepts only the five spec colors', () => {
     expect(normalizeQuickReadSettings(null)).toMatchObject({
       diskCacheEnabled: true,
-      quickReadHighlightColor: 'amber',
+      quickReadHighlightColor: 'blue',
     });
     expect(Object.keys(QUICK_READ_HIGHLIGHT_COLORS)).toEqual([
-      'amber',
       'blue',
+      'amber',
       'green',
       'pink',
       'purple',
@@ -40,7 +40,7 @@ describe('Quick Read external highlight presets', () => {
     expect(
       normalizeQuickReadSettings({ quickReadHighlightColor: 'constructor' })
         .quickReadHighlightColor,
-    ).toBe('amber');
+    ).toBe('blue');
   });
   it.each(
     Object.entries(QUICK_READ_HIGHLIGHT_COLORS),
@@ -54,9 +54,8 @@ describe('Quick Read external highlight presets', () => {
       { mode: 'dark', text: [224, 224, 224], bg: [41, 42, 45] },
     ];
     for (const { mode, text, bg } of reference) {
-      const [fill, border] = palette[mode];
-      expect(fill[3]).toBeLessThanOrEqual(0.26);
-      expect(border[3]).toBeGreaterThan(fill[3]);
+      const fill = palette[mode];
+      expect(fill[3]).toBeLessThanOrEqual(0.24);
       expect(contrast(composited(text, fill), composited(bg, fill))).toBeGreaterThanOrEqual(4.5);
     }
   });

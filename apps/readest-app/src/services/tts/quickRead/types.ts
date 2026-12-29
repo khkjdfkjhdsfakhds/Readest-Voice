@@ -207,7 +207,7 @@ export interface QuickReadSettings {
 
 export const DEFAULT_QUICK_READ_SETTINGS: QuickReadSettings = {
   diskCacheEnabled: true,
-  quickReadHighlightColor: 'amber',
+  quickReadHighlightColor: 'blue',
   selectionBubbleMode: 'all_apps',
   selectionBubbleActions: [...DEFAULT_SELECTION_BUBBLE_ACTIONS],
   disabledBubbleBundleIds: [],
