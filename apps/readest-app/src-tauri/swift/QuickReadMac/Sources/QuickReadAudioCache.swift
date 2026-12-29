@@ -70,7 +70,17 @@ final class QuickReadAudioCache {
         }
     }
 
+    private static let keychainUiLock = NSLock()
+
     private static func loginKey() throws -> SymmetricKey {
+        keychainUiLock.lock()
+        defer { keychainUiLock.unlock() }
+        var previousUiAllowed: DarwinBoolean = true
+        let hasPreviousUi = SecKeychainGetUserInteractionAllowed(&previousUiAllowed) == errSecSuccess
+        _ = SecKeychainSetUserInteractionAllowed(false)
+        defer {
+            _ = SecKeychainSetUserInteractionAllowed(hasPreviousUi ? previousUiAllowed.boolValue : true)
+        }
         var keychain: SecKeychain?
         let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db").path
         guard SecKeychainOpen(path, &keychain) == errSecSuccess, let keychain else { throw Failure.protection }
