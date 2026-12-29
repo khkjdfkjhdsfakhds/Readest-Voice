@@ -139,4 +139,39 @@ describe('QuickReadVoiceCatalog', () => {
     restarted.sync();
     expect(restarted.getSnapshot().groups[0]?.voices).toEqual([]);
   });
+
+  it('R03/R04: corrupted or unreadable selection fails closed without cloud inheritance and sync reloads cross-window changes', () => {
+    const services = presets();
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:same', 'zh-CN');
+    localStorage.setItem('readest-quick-read-selected-voice-v2', '{corrupt-json');
+    const corrupted = new QuickReadVoiceCatalog(() => services);
+    corrupted.sync();
+    expect(corrupted.getSnapshot().independent).toBe(true);
+    expect(corrupted.getSnapshot().selected).toBeNull();
+    expect(() => corrupted.resolve()).toThrow('随手朗读独立音色偏好无法读取或已损坏');
+
+    // Unreadable storage getItem must also fail closed, not inherit cloud default.
+    const spy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation((key: string) => {
+      if (key === 'readest-quick-read-selected-voice-v2') throw new Error('storage IO error');
+      return null;
+    });
+    try {
+      const unreadable = new QuickReadVoiceCatalog(() => services);
+      expect(() => unreadable.resolve()).toThrow('随手朗读独立音色偏好无法读取或已损坏');
+    } finally {
+      spy.mockRestore();
+    }
+
+    // R04: Cross-window localStorage change propagates via sync().
+    localStorage.clear();
+    const winA = new QuickReadVoiceCatalog(() => services);
+    const winB = new QuickReadVoiceCatalog(() => services);
+    winA.sync();
+    winB.sync();
+    winA.select(voice(winA, qwen));
+    expect(winB.getSnapshot().independent).toBe(false);
+    winB.sync();
+    expect(winB.getSnapshot().independent).toBe(true);
+    expect(winB.resolve()?.serviceId).toBe(qwen);
+  });
 });

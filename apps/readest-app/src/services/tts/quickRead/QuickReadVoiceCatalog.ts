@@ -102,6 +102,47 @@ export class QuickReadVoiceError extends Error {
   }
 }
 
+type SelectionReadState =
+  | { status: 'unset' }
+  | { status: 'corrupted' }
+  | { status: 'selected'; selection: SavedSelection };
+
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0;
+
+const isValidSavedSelection = (value: unknown): value is SavedSelection => {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    isNonEmptyString(candidate['engine']) &&
+    isNonEmptyString(candidate['serviceId']) &&
+    isNonEmptyString(candidate['modelId']) &&
+    isNonEmptyString(candidate['voiceId']) &&
+    isNonEmptyString(candidate['voiceVersion']) &&
+    isNonEmptyString(candidate['serviceRevision']) &&
+    typeof candidate['label'] === 'string' &&
+    typeof candidate['lang'] === 'string'
+  );
+};
+
+const readSelectionState = (): SelectionReadState => {
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(SELECTION_KEY);
+  } catch {
+    return { status: 'corrupted' };
+  }
+  if (raw === null) return { status: 'unset' };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isValidSavedSelection(parsed)
+      ? { status: 'selected', selection: parsed }
+      : { status: 'corrupted' };
+  } catch {
+    return { status: 'corrupted' };
+  }
+};
+
 const read = <T>(key: string, fallback: T): T => {
   try {
     return (JSON.parse(localStorage.getItem(key) ?? 'null') as T | null) ?? fallback;
@@ -214,7 +255,7 @@ interface RefreshRecord {
 type CatalogRequest = (serviceId: string, url: string) => Promise<unknown>;
 
 export class QuickReadVoiceCatalog {
-  #selection = read<SavedSelection | null>(SELECTION_KEY, null);
+  #selectionState: SelectionReadState = readSelectionState();
   #local = read<Record<string, RefreshRecord>>(LOCAL_CATALOG_KEY, {});
   #system: CatalogVoice[] = [];
   #messages = new Map<string, string>();
@@ -256,6 +297,10 @@ export class QuickReadVoiceCatalog {
   }
 
   sync(forceRevision = false) {
+    this.#selectionState = readSelectionState();
+    this.#local = read<Record<string, RefreshRecord>>(LOCAL_CATALOG_KEY, {});
+    const selectionState = this.#selectionState;
+    const selection = selectionState.status === 'selected' ? selectionState.selection : null;
     const services = this.#services();
     const inherited = resolveVoiceTarget(services);
     const ebookVoiceId = inheritedVoiceId(inherited);
@@ -318,7 +363,7 @@ export class QuickReadVoiceCatalog {
       ) {
         voices.push({ id: ebookVoiceId, name: ebookVoiceId, lang: inherited.lang });
       }
-      const savedSelection = this.#selection;
+      const savedSelection = selection;
       if (
         !hasDynamic &&
         savedSelection?.serviceId === service.id &&
@@ -347,6 +392,8 @@ export class QuickReadVoiceCatalog {
     const signature = JSON.stringify([
       drafts,
       services.map((service) => [service.id, serviceRevision(service)]),
+      selectionState.status,
+      selection,
     ]);
     const revision =
       forceRevision || this.#signature !== signature
@@ -359,7 +406,6 @@ export class QuickReadVoiceCatalog {
     ]);
     for (const voice of allVoices) voice.catalogRevision = revision;
     for (const group of drafts) group.refreshMessage = this.#messages.get(group.id);
-    const selection = this.#selection;
     const selected = selection
       ? allVoices.find(
           (voice) =>
@@ -367,23 +413,25 @@ export class QuickReadVoiceCatalog {
             serviceRevision(services.find((service) => service.id === voice.serviceId)) ===
               selection.serviceRevision,
         )
-      : allVoices.find(
-          (voice) =>
-            ((voice.engine === inherited?.engine &&
-              voice.serviceId ===
-                (inherited.engine === CUSTOM_TTS_PROVIDER_ID
-                  ? inherited.serviceId
-                  : inherited.engine)) ||
-              (voice.engine === MAC_SYSTEM_SPEECH &&
-                ['web-speech', 'native-tts'].includes(inherited?.engine ?? ''))) &&
-            voice.voiceId === ebookVoiceId,
-        );
+      : selectionState.status === 'corrupted'
+        ? undefined
+        : allVoices.find(
+            (voice) =>
+              ((voice.engine === inherited?.engine &&
+                voice.serviceId ===
+                  (inherited.engine === CUSTOM_TTS_PROVIDER_ID
+                    ? inherited.serviceId
+                    : inherited.engine)) ||
+                (voice.engine === MAC_SYSTEM_SPEECH &&
+                  ['web-speech', 'native-tts'].includes(inherited?.engine ?? ''))) &&
+              voice.voiceId === ebookVoiceId,
+          );
     const catalog: QuickReadVoiceCatalogPayload = {
       version: 2,
       catalogRevision: revision,
       groups: drafts,
       selected: selected ?? null,
-      independent: !!selection,
+      independent: selectionState.status !== 'unset',
     };
     if (JSON.stringify(catalog) === JSON.stringify(this.#catalog)) return;
     this.#catalog = catalog;
@@ -417,7 +465,7 @@ export class QuickReadVoiceCatalog {
         '无法保存随手朗读音色，请检查应用的本地存储。',
       );
     }
-    this.#selection = saved;
+    this.#selectionState = { status: 'selected', selection: saved };
     this.sync();
     return target;
   }
@@ -425,7 +473,14 @@ export class QuickReadVoiceCatalog {
   resolve(): FrozenQuickReadTarget | null {
     this.sync();
     const services = this.#services();
-    const inherited = this.#selection ? null : resolveVoiceTarget(services);
+    const selectionState = this.#selectionState;
+    if (selectionState.status === 'corrupted') {
+      throw new QuickReadVoiceError(
+        'selected_voice_unavailable',
+        '随手朗读独立音色偏好无法读取或已损坏，请重新选择音色。',
+      );
+    }
+    const inherited = selectionState.status === 'selected' ? null : resolveVoiceTarget(services);
     const selected = this.#catalog.selected;
     if (inherited?.localOnly && inherited.engine === CUSTOM_TTS_PROVIDER_ID) {
       assertQuickReadPrivacy(inherited, services);
@@ -435,7 +490,7 @@ export class QuickReadVoiceCatalog {
         selected,
         services.find((entry) => entry.id === selected.serviceId),
       );
-    if (this.#selection) {
+    if (selectionState.status === 'selected') {
       throw new QuickReadVoiceError(
         'selected_voice_unavailable',
         '随手朗读所选音色已不可用或服务有变更。请检查服务、刷新本地音色，或重新选择。',

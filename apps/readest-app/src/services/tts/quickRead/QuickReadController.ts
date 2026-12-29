@@ -177,6 +177,8 @@ export class QuickReadController {
   #catalog: QuickReadVoiceCatalog;
   #systemSpeech: MacSystemSpeechAdapter;
   #unsubscribePreferences: () => void;
+  #unsubscribeCatalog: () => void;
+  #selectingVoice = false;
   #isCustomAllowed: () => boolean;
   #customProvider: OpenAICompatibleSpeechProvider;
   #edgeProvider: EdgeSpeechProvider;
@@ -256,6 +258,7 @@ export class QuickReadController {
   #pcmCache = new Map<string, DecodedCacheEntry>();
   #pcmCacheBytes = 0;
   #taskAudio = new Map<string, DecodedCacheEntry>();
+  #taskAudioKeysByClause = new Map<number, string>();
   #playbackPosition?: () => { index: number; offset: number } | undefined;
   #resumeOffset = 0;
   #synthesisFlights = new Map<string, SynthesisFlight>();
@@ -292,11 +295,60 @@ export class QuickReadController {
       this.#audio.setVolume(TTSUtils.getVolume?.() ?? 1);
       if (this.#status === 'idle') this.#emit();
     });
+    this.#unsubscribeCatalog = this.#catalog.subscribe(() => {
+      if (this.#selectingVoice) return;
+      this.#syncWithCatalogChange();
+    });
   }
 
   dispose(): void {
     this.#unsubscribePreferences();
+    this.#unsubscribeCatalog();
     void this.stop();
+  }
+
+  #syncWithCatalogChange(): void {
+    if (!this.#activeTarget || this.#status === 'idle' || this.#status === 'finished_reply') {
+      if (this.#status === 'idle') this.#emit();
+      return;
+    }
+    let resolved: FrozenQuickReadTarget | null;
+    try {
+      resolved = this.#catalog.resolve();
+    } catch (error) {
+      this.#invalidateSynthesis();
+      this.#activeTarget = null;
+      this.#confirmedCloudKey = null;
+      this.#surfaceError(error, false, this.#clauseIndex);
+      return;
+    }
+    const prev = this.#activeTarget;
+    if (
+      !resolved ||
+      prev.serviceId !== resolved.serviceId ||
+      prev.voiceId !== resolved.voiceId ||
+      prev.modelId !== resolved.modelId ||
+      prev.voiceVersion !== resolved.voiceVersion ||
+      prev.configScopeHash !== resolved.configScopeHash ||
+      prev.localOnly !== resolved.localOnly
+    ) {
+      const wasActive =
+        this.#status === 'playing' ||
+        this.#status === 'loading_model' ||
+        (this.#status === 'extracting' && this.#clauses.length > 0);
+      this.#invalidateSynthesis();
+      this.#cancelActivePipeline();
+      this.#activeTarget = resolved;
+      this.#confirmedCloudKey = null;
+      this.#resumeOffset = 0;
+      if (wasActive && resolved && this.#lifecycle === 'active') {
+        void this.#startPlaybackFrom(this.#clauseIndex, ++this.#playbackGeneration);
+      } else if (!resolved) {
+        this.#surfaceError(null, false, this.#clauseIndex, 'no_voice');
+      } else {
+        this.#emit();
+      }
+    }
   }
 
   #previewTarget(): FrozenQuickReadTarget | null {
@@ -569,6 +621,7 @@ export class QuickReadController {
         .catch(() => {});
     }
     this.#lifecycle = 'frozen';
+    this.#confirmedCloudKey = null;
     this.#cancelActivePipeline();
     this.#releaseOwnership();
     this.#status = 'paused';
@@ -768,7 +821,13 @@ export class QuickReadController {
   }
 
   async selectVoice(selection: QuickReadVoiceSelection): Promise<void> {
-    const target = this.#catalog.select(selection);
+    this.#selectingVoice = true;
+    let target: FrozenQuickReadTarget;
+    try {
+      target = this.#catalog.select(selection);
+    } finally {
+      this.#selectingVoice = false;
+    }
     const prevStatus = this.#status;
     // ALWAYS invalidate any in-flight synthesis immediately when switching voices
     // (critical so switching from cloud MiniMax -> local VoxCPM2 mid-request NEVER
@@ -894,13 +953,21 @@ export class QuickReadController {
     if (!current()) return;
     const claimOwnership = this.#onClaimOwnership;
     if (claimOwnership && this.#ownerGeneration === null) {
+      let claimFailed = false;
       const claim = this.#ownershipQueue
         .then(() => (current() ? claimOwnership(requestId) : null))
-        .catch(() => null);
+        .catch(() => {
+          claimFailed = true;
+          return null;
+        });
       this.#ownershipQueue = claim;
       const owner = await claim;
       if (!current()) {
         if (owner !== null) this.#onReleaseOwnership?.(owner);
+        return;
+      }
+      if (claimFailed) {
+        this.#surfaceError(null, false, firstIndex, 'native_bridge_unavailable');
         return;
       }
       if (owner === null) return;
@@ -930,7 +997,16 @@ export class QuickReadController {
       return;
     }
     if (!current()) return;
-    if (this.#isRequestActive && !(await this.#isRequestActive(requestId))) return;
+    if (this.#isRequestActive) {
+      let active = false;
+      try {
+        active = await this.#isRequestActive(requestId);
+      } catch {
+        if (current()) this.#surfaceError(null, false, firstIndex, 'native_bridge_unavailable');
+        return;
+      }
+      if (!active) return;
+    }
     if (!current()) return;
     if (prepared.diskHit && !prepared.diskHit.valid(prepared.buffer.duration * 1000 + 250)) {
       try {
@@ -980,11 +1056,13 @@ export class QuickReadController {
           const chunk = scheduled[event.chunkIndex];
           if (!chunk || chunk.index !== naturalEnd + 1) return;
           naturalEnd = chunk.index;
+          this.#releaseFinishedTaskAudio(naturalEnd);
           if (this.#audibleClause === chunk.index) this.#updateHighlight();
           kick();
         } else if (event.type === 'session-end') {
           this.#detachPlayback();
           this.#taskAudio.clear();
+          this.#taskAudioKeysByClause.clear();
           this.#resumeOffset = 0;
           this.#releaseOwnership();
           this.#status = 'finished_reply';
@@ -1231,7 +1309,18 @@ export class QuickReadController {
     };
     const flight = this.#synthesisFlights.get(key);
     if (flight) return joinFlight(flight);
-    if (this.#isRequestActive && !(await this.#isRequestActive(requestId))) throw quickReadAbort();
+    if (this.#isRequestActive) {
+      let active = false;
+      try {
+        active = await this.#isRequestActive(requestId);
+      } catch {
+        throw new QuickReadVoiceError(
+          'native_bridge_unavailable',
+          '语音控制通道暂时不可用，请重试。',
+        );
+      }
+      if (!active) throw quickReadAbort();
+    }
     if (playback.aborted || epoch !== this.#synthesisEpoch || !eligible()) throw quickReadAbort();
     const diskToken = await diskEpoch;
     if (disk && allowDiskRead) {
@@ -1286,7 +1375,6 @@ export class QuickReadController {
       );
     }
     const abort = new AbortController();
-    const synthDiskToken = disk?.captureCurrent(privacy.allowDiskCache);
     const usage = this.#usageFor(target);
     const billing: { state: QuickReadBillingState } = { state: 'not_sent' };
     let gate: QuickReadDispatchGate | undefined;
@@ -1437,8 +1525,10 @@ export class QuickReadController {
           privacy,
         };
         if (epoch === this.#synthesisEpoch && this.#requestId === requestId) {
-          this.#insertMemoryCache(key, entry);
-          if (privacy.allowDiskCache) void disk?.write(synthDiskToken, requestId, key, raw);
+          this.#insertMemoryCache(key, entry, index);
+          if (privacy.allowDiskCache && disk?.isCurrent(diskToken)) {
+            void disk.write(diskToken, requestId, key, raw);
+          }
         }
         return entry;
       } catch (error) {
@@ -1580,9 +1670,32 @@ export class QuickReadController {
     };
   }
 
-  #insertMemoryCache(key: string, entry: DecodedCacheEntry): void {
+  #releaseFinishedTaskAudio(upToClauseIndex: number): void {
+    const expiredKeys = new Set<string>();
+    for (const [clauseIndex, key] of this.#taskAudioKeysByClause.entries()) {
+      if (clauseIndex <= upToClauseIndex) {
+        this.#taskAudioKeysByClause.delete(clauseIndex);
+        expiredKeys.add(key);
+      }
+    }
+    for (const key of expiredKeys) {
+      let stillReferenced = false;
+      for (const remainingKey of this.#taskAudioKeysByClause.values()) {
+        if (remainingKey === key) {
+          stillReferenced = true;
+          break;
+        }
+      }
+      if (!stillReferenced) this.#taskAudio.delete(key);
+    }
+  }
+
+  #insertMemoryCache(key: string, entry: DecodedCacheEntry, clauseIndex?: number): void {
     if (entry.byteLength > MAX_MEMORY_AUDIO_BYTES) {
-      if (this.#status !== 'finished_reply') this.#taskAudio.set(key, entry);
+      if (this.#status !== 'finished_reply') {
+        this.#taskAudio.set(key, entry);
+        if (typeof clauseIndex === 'number') this.#taskAudioKeysByClause.set(clauseIndex, key);
+      }
       return;
     }
     const previous = this.#pcmCache.get(key);
@@ -1607,6 +1720,7 @@ export class QuickReadController {
   #clearMemoryCache(): void {
     this.#pcmCache.clear();
     this.#taskAudio.clear();
+    this.#taskAudioKeysByClause.clear();
     this.#pcmCacheBytes = 0;
   }
 
@@ -1790,6 +1904,7 @@ export class QuickReadController {
       this.#errorCode = explicitCode ?? 'synthesis_error';
       const messages: Record<string, string> = {
         no_voice: '未找到可用音色，请先在主窗口设置音色。',
+        native_bridge_unavailable: '语音控制通道暂时不可用，请重试。',
         audio_context_failed: '音频输出未能就绪，请检查系统声音设备后重试。',
         audio_clock_stalled: '音频播放未能推进，已停止后续云端请求以避免浪费额度。',
         audio_interrupted: '音频输出被中断，已暂停朗读。',

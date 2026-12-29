@@ -8,13 +8,13 @@ import { FileSystem, BaseDir, OsPlatform, ResolvedPath, FileItem, FileInfo } fro
 import { DatabaseOpts, DatabaseService } from '@/types/database';
 import { SchemaType } from '@/services/database/migrate';
 import { BaseAppService } from './appService';
-import {
-  DATA_SUBDIR,
-  LOCAL_BOOKS_SUBDIR,
-  LOCAL_DICTIONARIES_SUBDIR,
-  LOCAL_FONTS_SUBDIR,
-  LOCAL_IMAGES_SUBDIR,
-} from './constants';
+import { getAppDataSubdir } from '@/utils/voiceApp';
+
+const APP_DATA_SUBDIR = getAppDataSubdir(process.platform);
+const APP_BOOKS_SUBDIR = `${APP_DATA_SUBDIR}/Books`;
+const APP_FONTS_SUBDIR = `${APP_DATA_SUBDIR}/Fonts`;
+const APP_IMAGES_SUBDIR = `${APP_DATA_SUBDIR}/Images`;
+const APP_DICTIONARIES_SUBDIR = `${APP_DATA_SUBDIR}/Dictionaries`;
 
 const APP_NAME = 'Readest';
 
@@ -141,7 +141,9 @@ const getPathResolver = ({ customRootDir }: { customRootDir?: string } = {}) => 
         return {
           baseDir: 0,
           basePrefix: async () => custom ?? getAppDataDir(),
-          fp: custom ? nodePath.join(custom, DATA_SUBDIR, fp) : nodePath.join(DATA_SUBDIR, fp),
+          fp: custom
+            ? nodePath.join(custom, APP_DATA_SUBDIR, fp)
+            : nodePath.join(APP_DATA_SUBDIR, fp),
           base,
         };
       case 'Books':
@@ -149,8 +151,8 @@ const getPathResolver = ({ customRootDir }: { customRootDir?: string } = {}) => 
           baseDir: 0,
           basePrefix: async () => custom ?? getAppDataDir(),
           fp: custom
-            ? nodePath.join(custom, LOCAL_BOOKS_SUBDIR, fp)
-            : nodePath.join(LOCAL_BOOKS_SUBDIR, fp),
+            ? nodePath.join(custom, APP_BOOKS_SUBDIR, fp)
+            : nodePath.join(APP_BOOKS_SUBDIR, fp),
           base,
         };
       case 'Fonts':
@@ -158,8 +160,8 @@ const getPathResolver = ({ customRootDir }: { customRootDir?: string } = {}) => 
           baseDir: 0,
           basePrefix: async () => custom ?? getAppDataDir(),
           fp: custom
-            ? nodePath.join(custom, LOCAL_FONTS_SUBDIR, fp)
-            : nodePath.join(LOCAL_FONTS_SUBDIR, fp),
+            ? nodePath.join(custom, APP_FONTS_SUBDIR, fp)
+            : nodePath.join(APP_FONTS_SUBDIR, fp),
           base,
         };
       case 'Images':
@@ -167,8 +169,8 @@ const getPathResolver = ({ customRootDir }: { customRootDir?: string } = {}) => 
           baseDir: 0,
           basePrefix: async () => custom ?? getAppDataDir(),
           fp: custom
-            ? nodePath.join(custom, LOCAL_IMAGES_SUBDIR, fp)
-            : nodePath.join(LOCAL_IMAGES_SUBDIR, fp),
+            ? nodePath.join(custom, APP_IMAGES_SUBDIR, fp)
+            : nodePath.join(APP_IMAGES_SUBDIR, fp),
           base,
         };
       case 'Dictionaries':
@@ -176,8 +178,8 @@ const getPathResolver = ({ customRootDir }: { customRootDir?: string } = {}) => 
           baseDir: 0,
           basePrefix: async () => custom ?? getAppDataDir(),
           fp: custom
-            ? nodePath.join(custom, LOCAL_DICTIONARIES_SUBDIR, fp)
-            : nodePath.join(LOCAL_DICTIONARIES_SUBDIR, fp),
+            ? nodePath.join(custom, APP_DICTIONARIES_SUBDIR, fp)
+            : nodePath.join(APP_DICTIONARIES_SUBDIR, fp),
           base,
         };
       case 'None':

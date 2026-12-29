@@ -12,7 +12,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::future::{poll_fn, Future};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -277,11 +278,13 @@ impl RequestState {
 struct BridgeInner {
     initialized: bool,
     frontend_ready: bool,
+    frontend_epoch: u64,
     next_seq: u64,
     #[cfg(readest_voice_local)]
     panel_revision: u64,
     request: Option<RequestState>,
     pending_payload: Option<QuickReadTriggerPayload>,
+    unacked_payload: Option<QuickReadTriggerPayload>,
     allow_disk_cache: Option<bool>,
     pending_navigation: Option<SettingsDestination>,
     #[cfg(readest_voice_local)]
@@ -297,7 +300,7 @@ struct BridgeInner {
 
 #[derive(Default)]
 pub struct QuickReadBridgeState {
-    inner: Mutex<BridgeInner>,
+    inner: Arc<Mutex<BridgeInner>>,
 }
 
 impl QuickReadBridgeState {
@@ -317,6 +320,7 @@ impl QuickReadBridgeState {
         inner.confirmed_key = None;
         inner.cancelled_before_dispatch.clear();
         inner.pending_payload = None;
+        inner.unacked_payload = None;
         state
     }
 
@@ -355,10 +359,13 @@ impl QuickReadBridgeState {
             actual_dispatched_chars,
         };
         inner.request = Some(after.clone());
-        if lifecycle == RequestLifecycle::Cancelled {
+        if lifecycle == RequestLifecycle::Frozen {
+            inner.confirmed_key = None;
+        } else if lifecycle == RequestLifecycle::Cancelled {
             #[cfg(readest_voice_local)]
             inner.cancel_system_speech();
             inner.pending_payload = None;
+            inner.unacked_payload = None;
         }
         Some(after)
     }
@@ -377,6 +384,7 @@ impl QuickReadBridgeState {
         let mut payload = request.stamp(payload);
         payload.source_privacy.allow_disk_cache &= inner.allow_disk_cache != Some(false);
         inner.allow_disk_cache = Some(payload.source_privacy.allow_disk_cache);
+        inner.unacked_payload = Some(payload.clone());
         if inner.frontend_ready {
             Some(payload)
         } else {
@@ -385,6 +393,7 @@ impl QuickReadBridgeState {
         }
     }
 
+    #[cfg(test)]
     pub fn mark_ready_and_drain(&self) -> Vec<QuickReadTriggerPayload> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.frontend_ready = true;
@@ -397,6 +406,48 @@ impl QuickReadBridgeState {
                 vec![state.stamp(payload)]
             }
             _ => Vec::new(),
+        }
+    }
+
+    pub fn mark_ready_with_epoch(&self, mount_epoch: Option<u64>) -> Vec<QuickReadTriggerPayload> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.frontend_ready = true;
+        if let Some(ep) = mount_epoch {
+            inner.frontend_epoch = ep;
+        }
+        let candidate = inner
+            .pending_payload
+            .take()
+            .or_else(|| inner.unacked_payload.clone());
+        match (inner.request.as_ref(), candidate) {
+            (Some(state), Some(payload))
+                if state.request_id == payload.request_id
+                    && state.lifecycle != RequestLifecycle::Cancelled =>
+            {
+                vec![state.stamp(payload)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn mark_unready(&self, mount_epoch: Option<u64>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if mount_epoch.is_none_or(|ep| ep == inner.frontend_epoch) {
+            inner.frontend_ready = false;
+        }
+    }
+
+    pub fn ack_trigger(&self, request_id: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .unacked_payload
+            .as_ref()
+            .is_some_and(|payload| payload.request_id == request_id)
+        {
+            inner.unacked_payload = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -706,9 +757,17 @@ pub fn shutdown() {
 // MARK: - Tauri Commands (registered in lib.rs, build.rs, capabilities/default.json)
 
 #[tauri::command]
-pub fn quick_read_ready(app: AppHandle) -> Result<(), String> {
+pub fn quick_read_ready(
+    app: AppHandle,
+    mount_epoch: Option<u64>,
+    unready: Option<bool>,
+) -> Result<Vec<QuickReadTriggerPayload>, String> {
     let state = app.state::<QuickReadBridgeState>();
-    let pending = state.mark_ready_and_drain();
+    if unready == Some(true) {
+        state.mark_unready(mount_epoch);
+        return Ok(Vec::new());
+    }
+    let pending = state.mark_ready_with_epoch(mount_epoch);
     let (navigation, settings) = {
         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
@@ -731,10 +790,7 @@ pub fn quick_read_ready(app: AppHandle) -> Result<(), String> {
             emit_control(&app, "begin_extract", None, Some(request));
         }
     }
-    for payload in pending {
-        let _ = app.emit_to("main", QUICK_READ_TRIGGER_EVENT, payload);
-    }
-    Ok(())
+    Ok(pending)
 }
 
 #[tauri::command]
@@ -769,6 +825,10 @@ pub fn quick_read_request_state(
             )?;
             publish_request_state(&state);
             Some(state)
+        }
+        Some("ack") => {
+            bridge.ack_trigger(&request_id);
+            bridge.current(Some(&request_id))
         }
         None => bridge.current(Some(&request_id)),
         _ => None,
@@ -807,7 +867,7 @@ struct BillingRecord {
     attempt_id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchGate {
     request_id: String,
@@ -879,9 +939,68 @@ struct DispatchAttempt<'a> {
     gate: DispatchGate,
     cancel: CancellationToken,
     submitted: tauri::ipc::Channel<usize>,
+    committed: Arc<AtomicBool>,
 }
 
 impl DispatchAttempt<'_> {
+    fn authorize_preflight(&self) -> Result<(), &'static str> {
+        let inner = self.bridge.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.authorize_dispatch(&self.gate)
+    }
+
+    fn commit_on_body_write(
+        inner: &Arc<Mutex<BridgeInner>>,
+        gate: &DispatchGate,
+        cancel: &CancellationToken,
+        submitted: &tauri::ipc::Channel<usize>,
+        committed: &AtomicBool,
+    ) -> Result<(), &'static str> {
+        if cancel.is_cancelled() {
+            return Err("dispatch_cancelled");
+        }
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.authorize_dispatch(gate)?;
+        guard.billing.insert(
+            gate.key.clone(),
+            BillingRecord {
+                state: BillingState::InFlight,
+                attempt_id: gate.attempt_id.clone(),
+            },
+        );
+        if let Some(state) = guard.request.as_mut() {
+            state.actual_dispatched_chars += gate.chars;
+        }
+        committed.store(true, Ordering::SeqCst);
+        drop(guard);
+        let _ = submitted.send(gate.chars);
+        Ok(())
+    }
+
+    fn body_stream(
+        &self,
+        body: Vec<u8>,
+        rejection: Arc<Mutex<Option<&'static str>>>,
+    ) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static {
+        let mut payload = Some(body);
+        let inner = self.bridge.inner.clone();
+        let gate = self.gate.clone();
+        let cancel = self.cancel.clone();
+        let submitted = self.submitted.clone();
+        let committed = self.committed.clone();
+        futures_util::stream::poll_fn(move |_| {
+            let Some(bytes) = payload.take() else {
+                return Poll::Ready(None);
+            };
+            match Self::commit_on_body_write(&inner, &gate, &cancel, &submitted, &committed) {
+                Ok(()) => Poll::Ready(Some(Ok(bytes))),
+                Err(code) => {
+                    *rejection.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
+                    Poll::Ready(Some(Err(std::io::Error::other(code))))
+                }
+            }
+        })
+    }
+
     // The lifecycle, billing state and first transport poll share the same lock.
     // Later polls perform I/O without blocking lifecycle transitions.
     async fn send<F: Future>(
@@ -910,6 +1029,7 @@ impl DispatchAttempt<'_> {
                 if let Some(state) = inner.request.as_mut() {
                     state.actual_dispatched_chars += self.gate.chars;
                 }
+                self.committed.store(true, Ordering::SeqCst);
             }
             checked = true;
             let result = transport.as_mut().poll(cx);
@@ -1073,6 +1193,7 @@ pub async fn quick_read_dispatch(
         gate,
         cancel,
         submitted,
+        committed: Arc::new(AtomicBool::new(false)),
     };
     let response = tokio::time::timeout(Duration::from_secs(90), async {
         tokio::select! {
@@ -1112,15 +1233,32 @@ async fn dispatch_http(
     {
         return Err("speech_transport_failed");
     }
-    let mut request = client.post(url).body(body);
+    attempt.authorize_preflight()?;
+    let body_bytes = body.into_bytes();
+    let body_len = body_bytes.len();
+    let rejection = Arc::new(Mutex::new(None));
+    let mut request = client
+        .post(url)
+        .header(reqwest::header::CONTENT_LENGTH, body_len)
+        .body(reqwest::Body::wrap_stream(
+            attempt.body_stream(body_bytes, rejection.clone()),
+        ));
     for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
     }
     let request = request.build().map_err(|_| "speech_transport_failed")?;
-    let response = attempt
-        .send(async { client.execute(request).await }, true)
-        .await?
-        .map_err(|_| "speech_transport_failed")?;
+    let response = match client.execute(request).await {
+        Ok(response) => response,
+        Err(_) => {
+            if let Some(code) = *rejection.lock().unwrap_or_else(|e| e.into_inner()) {
+                return Err(code);
+            }
+            if attempt.cancel.is_cancelled() && !attempt.committed.load(Ordering::SeqCst) {
+                return Err("dispatch_cancelled");
+            }
+            return Err("speech_transport_failed");
+        }
+    };
     let status = response.status();
     if matches!(
         status.as_u16(),
@@ -1944,6 +2082,7 @@ mod tests {
             gate,
             cancel: CancellationToken::new(),
             submitted: tauri::ipc::Channel::new(|_| Ok(())),
+            committed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         assert_eq!(
             attempt
@@ -1993,6 +2132,7 @@ mod tests {
             gate: resumed,
             cancel: CancellationToken::new(),
             submitted: tauri::ipc::Channel::new(|_| Ok(())),
+            committed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         assert_eq!(
             attempt
@@ -2194,5 +2334,210 @@ mod tests {
         assert!(state
             .enqueue_or_deliver(make_payload(&id1, "late"))
             .is_none());
+    }
+
+    #[test]
+    fn reload_recovers_unacked_trigger_and_ack_clears_it() {
+        let state = QuickReadBridgeState::default();
+        let req = state.allocate();
+        let _ = state.mark_ready_with_epoch(Some(1));
+        assert!(state
+            .enqueue_or_deliver(make_payload(&req.request_id, "during-reload"))
+            .is_some());
+        state.mark_unready(Some(1));
+        let recovered = state.mark_ready_with_epoch(Some(2));
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].request_id, req.request_id);
+        assert_eq!(recovered[0].text, "during-reload");
+        assert!(state.ack_trigger(&req.request_id));
+        assert!(state.mark_ready_with_epoch(Some(3)).is_empty());
+    }
+
+    #[test]
+    fn transition_to_frozen_clears_cloud_confirmation_key() {
+        let state = QuickReadBridgeState::default();
+        let req = state.allocate();
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.confirmed_key = Some("confirm-key".into());
+        }
+        assert!(state
+            .transition(
+                Some(&req.request_id),
+                Some(req.state_seq),
+                super::RequestLifecycle::Frozen,
+            )
+            .is_some());
+        assert!(state.inner.lock().unwrap().confirmed_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn dispatch_http_cancel_before_connect_sends_zero_body_bytes_and_no_billing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let received_body = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let received_clone = received_body.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let mut buf = vec![0u8; 4096];
+            if let Ok(n) = sock.read(&mut buf).await {
+                received_clone.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+            let _ = sock.shutdown().await;
+        });
+
+        let bridge = QuickReadBridgeState::default();
+        let active = bridge.allocate();
+        let gate = make_gate(&active, 200);
+        let cancel = CancellationToken::new();
+        let submitted_chars = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sc = submitted_chars.clone();
+        let attempt = DispatchAttempt {
+            bridge: &bridge,
+            gate: gate.clone(),
+            cancel: cancel.clone(),
+            submitted: tauri::ipc::Channel::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                    if let Ok(n) = s.trim().parse::<usize>() {
+                        sc.fetch_add(n, Ordering::SeqCst);
+                    }
+                }
+                Ok(())
+            }),
+            committed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+
+        // Cancel cleanly during transport execution before body bytes commit.
+        let url = format!("http://{}/v1/audio/speech", addr);
+        let res = {
+            let exec_fut = super::dispatch_http(&attempt, url, HashMap::new(), "secret-text".into());
+            tokio::pin!(exec_fut);
+            cancel.cancel();
+            exec_fut.await
+        };
+        assert_eq!(res, Err("dispatch_cancelled"));
+        assert_eq!(submitted_chars.load(Ordering::SeqCst), 0);
+        assert_eq!(bridge.current(None).unwrap().actual_dispatched_chars, 0);
+        assert!(bridge.inner.lock().unwrap().billing.get(&gate.key).is_none());
+        drop(attempt);
+        assert!(bridge.inner.lock().unwrap().billing.get(&gate.key).is_none());
+        drop(accepted_rx);
+        server.abort();
+
+        // Also verify async connect stalling before body commit drops 0 body bytes when cancelled via tokio::select!.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let body_received2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let br2 = body_received2.clone();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            while let Ok(n) = sock.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(b"never-sent-body".len()).any(|w| w == b"never-sent-body") {
+                    br2.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+        let active2 = bridge.allocate();
+        let gate2 = make_gate(&active2, 15);
+        let attempt2 = DispatchAttempt {
+            bridge: &bridge,
+            gate: gate2.clone(),
+            cancel: CancellationToken::new(),
+            submitted: tauri::ipc::Channel::new(|_| Ok(())),
+            committed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        // Freeze lifecycle BEFORE request executes poll_next on the body stream.
+        let _ = bridge.transition(
+            Some(&active2.request_id),
+            Some(active2.state_seq),
+            super::RequestLifecycle::Frozen,
+        );
+        let res2 = super::dispatch_http(
+            &attempt2,
+            format!("http://{}/v1/audio/speech", addr2),
+            HashMap::new(),
+            "never-sent-body".into(),
+        )
+        .await;
+        assert_eq!(res2, Err("dispatch_cancelled"));
+        assert!(!body_received2.load(Ordering::SeqCst));
+        assert!(bridge.inner.lock().unwrap().billing.get(&gate2.key).is_none());
+        server2.abort();
+    }
+
+    #[tokio::test]
+    async fn dispatch_http_normal_path_delivers_body_and_marks_decode_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(b"hello-tts".len()).any(|w| w == b"hello-tts") {
+                    break;
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nRIFF")
+                .await;
+            let _ = sock.shutdown().await;
+            String::from_utf8_lossy(&req).to_string()
+        });
+
+        let bridge = QuickReadBridgeState::default();
+        let active = bridge.allocate();
+        let gate = make_gate(&active, 9);
+        let submitted_chars = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sc = submitted_chars.clone();
+        let attempt = DispatchAttempt {
+            bridge: &bridge,
+            gate: gate.clone(),
+            cancel: CancellationToken::new(),
+            submitted: tauri::ipc::Channel::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                    if let Ok(n) = s.trim().parse::<usize>() {
+                        sc.fetch_add(n, Ordering::SeqCst);
+                    }
+                }
+                Ok(())
+            }),
+            committed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+
+        let url = format!("http://{}/v1/audio/speech", addr);
+        let pkt = super::dispatch_http(&attempt, url, HashMap::new(), "hello-tts".into())
+            .await
+            .unwrap();
+        let raw_req = server.await.unwrap();
+        assert!(raw_req.contains("hello-tts"));
+        assert_eq!(&pkt[..2], &200u16.to_be_bytes());
+        assert_eq!(&pkt[2..], b"RIFF");
+        assert_eq!(submitted_chars.load(Ordering::SeqCst), 9);
+        assert_eq!(bridge.current(None).unwrap().actual_dispatched_chars, 9);
+        assert_eq!(
+            bridge.inner.lock().unwrap().billing.get(&gate.key).unwrap().state,
+            super::BillingState::SucceededButDecodeFailed
+        );
     }
 }

@@ -103,7 +103,7 @@ export type WebAudioPlayerEvent =
 
 interface ScheduledChunk {
   index: number;
-  buffer: TTSAudioBuffer;
+  buffer: TTSAudioBuffer | null;
   // Null when scheduled while paused: it starts on Play.
   output: {
     source: TTSAudioBufferSourceNode;
@@ -783,6 +783,8 @@ export class WebAudioPlayer implements TTSAudioPlayer {
   #handleChunkEnded(session: PlayerSession, chunk: ScheduledChunk): void {
     if (this.#session !== session || chunk.ended) return;
     chunk.ended = true;
+    chunk.buffer = null;
+    chunk.output = null;
     const waiters = session.waiters;
     session.waiters = [];
     for (const waiter of waiters) waiter(true);

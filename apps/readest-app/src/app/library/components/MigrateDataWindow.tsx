@@ -12,8 +12,8 @@ import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useSettingsStore } from '@/store/settingsStore';
 import { invoke } from '@tauri-apps/api/core';
-import { DATA_SUBDIR } from '@/services/constants';
 import { FileItem } from '@/types/system';
+import { getAppDataSubdir, VOICE_WINDOWS_DATA_SUBDIR } from '@/utils/voiceApp';
 import { getDirPath } from '@/utils/path';
 import { formatBytes } from '@/utils/book';
 import { getOSPlatform } from '@/utils/misc';
@@ -131,6 +131,33 @@ export const MigrateDataWindow = () => {
     }
   };
 
+  const appDataSubdir = getAppDataSubdir(getOSPlatform());
+
+  const validateAndSetNewDir = async (baseDir: string) => {
+    const normalized = baseDir.replace(/[\\/]+$/, '');
+    if (appDataSubdir === VOICE_WINDOWS_DATA_SUBDIR && /[\\/]Readest$/i.test(normalized)) {
+      setErrorMessage(
+        _('Cannot migrate into an upstream Readest folder. Choose its parent directory instead.'),
+      );
+      setMigrationStatus('error');
+      return;
+    }
+    const newDataDir = await join(baseDir, appDataSubdir);
+    if (appDataSubdir === VOICE_WINDOWS_DATA_SUBDIR) {
+      const existing = await appService?.readDirectory(newDataDir, 'None').catch(() => []);
+      if (existing && existing.length > 0 && newDataDir !== currentDataDir) {
+        setErrorMessage(
+          _('Target ReadestVoice folder already contains files. Choose an empty directory.'),
+        );
+        setMigrationStatus('error');
+        return;
+      }
+    }
+    await appService?.createDir(newDataDir, 'None', true);
+    setNewDataDir(newDataDir);
+    setMigrationStatus('idle');
+  };
+
   const handleSelectNewDir = async () => {
     setMigrationStatus('selecting');
     setErrorMessage('');
@@ -138,10 +165,7 @@ export const MigrateDataWindow = () => {
     try {
       const selectedDir = await appService?.selectDirectory?.('write');
       if (selectedDir) {
-        const newDataDir = await join(selectedDir, DATA_SUBDIR);
-        await appService?.createDir(newDataDir, 'None', true);
-        setNewDataDir(newDataDir);
-        setMigrationStatus('idle');
+        await validateAndSetNewDir(selectedDir);
       } else {
         setMigrationStatus('idle');
       }
@@ -160,10 +184,7 @@ export const MigrateDataWindow = () => {
     }
 
     try {
-      const newDataDir = await join(dir, DATA_SUBDIR);
-      await appService?.createDir(newDataDir, 'None', true);
-      setNewDataDir(newDataDir);
-      setMigrationStatus('idle');
+      await validateAndSetNewDir(dir);
     } catch (error) {
       console.error('Error selecting directory:', error);
       setErrorMessage(_('Failed to select directory'));
@@ -366,7 +387,7 @@ export const MigrateDataWindow = () => {
                   {androidNewDirs.map((dir) => (
                     <MenuItem
                       key={dir.path}
-                      toggled={newDataDir.split(`/${DATA_SUBDIR}`)[0] === dir.path}
+                      toggled={newDataDir.split(`/${appDataSubdir}`)[0] === dir.path}
                       transient
                       label={dir.label}
                       onClick={() => handleSelectedNewDir(dir.path)}

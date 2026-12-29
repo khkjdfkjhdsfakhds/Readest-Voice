@@ -72,14 +72,8 @@ import {
 } from './coverThumbnailService';
 import { DatabaseOpts, DatabaseService } from '@/types/database';
 import { SchemaType } from '@/services/database/migrate';
-import {
-  DATA_SUBDIR,
-  LOCAL_BOOKS_SUBDIR,
-  LOCAL_DICTIONARIES_SUBDIR,
-  LOCAL_FONTS_SUBDIR,
-  LOCAL_IMAGES_SUBDIR,
-  SETTINGS_FILENAME,
-} from './constants';
+import { SETTINGS_FILENAME } from './constants';
+import { getAppDataSubdir } from '@/utils/voiceApp';
 
 declare global {
   interface Window {
@@ -94,6 +88,11 @@ declare global {
 }
 
 const OS_TYPE = osType();
+const APP_DATA_SUBDIR = getAppDataSubdir(OS_TYPE);
+const APP_BOOKS_SUBDIR = `${APP_DATA_SUBDIR}/Books`;
+const APP_FONTS_SUBDIR = `${APP_DATA_SUBDIR}/Fonts`;
+const APP_IMAGES_SUBDIR = `${APP_DATA_SUBDIR}/Images`;
+const APP_DICTIONARIES_SUBDIR = `${APP_DATA_SUBDIR}/Dictionaries`;
 
 // Temp folder the iOS file picks are copied into (see `stagePickedFiles`).
 const PICKED_FILES_DIR = 'picked-files';
@@ -202,8 +201,8 @@ const getPathResolver = ({
           baseDir: customBaseDir ?? BaseDirectory.AppData,
           basePrefix: customBasePrefix ?? appDataDir,
           fp: customBasePrefixSync
-            ? `${customBasePrefixSync()}/${DATA_SUBDIR}${path ? `/${path}` : ''}`
-            : `${DATA_SUBDIR}${path ? `/${path}` : ''}`,
+            ? `${customBasePrefixSync()}/${APP_DATA_SUBDIR}${path ? `/${path}` : ''}`
+            : `${APP_DATA_SUBDIR}${path ? `/${path}` : ''}`,
           base,
         };
       case 'Books':
@@ -211,8 +210,8 @@ const getPathResolver = ({
           baseDir: customBaseDir ?? BaseDirectory.AppData,
           basePrefix: customBasePrefix || appDataDir,
           fp: customBasePrefixSync
-            ? `${customBasePrefixSync()}/${LOCAL_BOOKS_SUBDIR}${path ? `/${path}` : ''}`
-            : `${LOCAL_BOOKS_SUBDIR}${path ? `/${path}` : ''}`,
+            ? `${customBasePrefixSync()}/${APP_BOOKS_SUBDIR}${path ? `/${path}` : ''}`
+            : `${APP_BOOKS_SUBDIR}${path ? `/${path}` : ''}`,
           base,
         };
       case 'Fonts':
@@ -220,8 +219,8 @@ const getPathResolver = ({
           baseDir: customBaseDir ?? BaseDirectory.AppData,
           basePrefix: customBasePrefix || appDataDir,
           fp: customBasePrefixSync
-            ? `${customBasePrefixSync()}/${LOCAL_FONTS_SUBDIR}${path ? `/${path}` : ''}`
-            : `${LOCAL_FONTS_SUBDIR}${path ? `/${path}` : ''}`,
+            ? `${customBasePrefixSync()}/${APP_FONTS_SUBDIR}${path ? `/${path}` : ''}`
+            : `${APP_FONTS_SUBDIR}${path ? `/${path}` : ''}`,
           base,
         };
       case 'Images':
@@ -229,8 +228,8 @@ const getPathResolver = ({
           baseDir: customBaseDir ?? BaseDirectory.AppData,
           basePrefix: customBasePrefix || appDataDir,
           fp: customBasePrefixSync
-            ? `${customBasePrefixSync()}/${LOCAL_IMAGES_SUBDIR}${path ? `/${path}` : ''}`
-            : `${LOCAL_IMAGES_SUBDIR}${path ? `/${path}` : ''}`,
+            ? `${customBasePrefixSync()}/${APP_IMAGES_SUBDIR}${path ? `/${path}` : ''}`
+            : `${APP_IMAGES_SUBDIR}${path ? `/${path}` : ''}`,
           base,
         };
       case 'Dictionaries':
@@ -238,8 +237,8 @@ const getPathResolver = ({
           baseDir: customBaseDir ?? BaseDirectory.AppData,
           basePrefix: customBasePrefix || appDataDir,
           fp: customBasePrefixSync
-            ? `${customBasePrefixSync()}/${LOCAL_DICTIONARIES_SUBDIR}${path ? `/${path}` : ''}`
-            : `${LOCAL_DICTIONARIES_SUBDIR}${path ? `/${path}` : ''}`,
+            ? `${customBasePrefixSync()}/${APP_DICTIONARIES_SUBDIR}${path ? `/${path}` : ''}`
+            : `${APP_DICTIONARIES_SUBDIR}${path ? `/${path}` : ''}`,
           base,
         };
       case 'None':

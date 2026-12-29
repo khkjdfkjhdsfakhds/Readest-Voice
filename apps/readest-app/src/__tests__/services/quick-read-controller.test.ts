@@ -1224,4 +1224,102 @@ describe('Quick Read disk playback and external highlighting', () => {
     });
     ctrl.dispose();
   });
+
+  it('R07: clear during cache read prevents post-synthesis write using a fresh epoch', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN');
+    let epoch = 0;
+    const write = vi.fn(async () => ({ ...status, clearEpoch: epoch }));
+    let resolveRead!: (buf: ArrayBuffer) => void;
+    const disk = new QuickReadAudioCache({
+      control: async (action) => ({
+        ...status,
+        clearEpoch: action === 'clear' ? ++epoch : epoch,
+      }),
+      read: () =>
+        new Promise<ArrayBuffer>((r) => {
+          resolveRead = r;
+        }),
+      write,
+    });
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => [LOCAL_SERVICE],
+      audioDriver: makeFakeAudio().driver,
+      synthesize,
+      diskCache: disk,
+    });
+    ctrl.updateSettings({});
+    const play = ctrl.handleTrigger(makePayload({ ...allowed, text: '清空窗口期缓存。' }));
+    await vi.waitFor(() => expect(resolveRead).toBeTypeOf('function'));
+    await disk.clear();
+    resolveRead(new ArrayBuffer(0));
+    await play;
+    expect(synthesize).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+    ctrl.dispose();
+  });
+
+  it('R08: manual pause clears cloud confirmation so resuming unconfirmed cloud content prompts again', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'cloud-minimax-turbo:demo', 'zh-CN');
+    const fake = makeFakeAudio();
+    const synthesize = vi.fn(async () => new ArrayBuffer(16));
+    const ctrl = new QuickReadController({
+      getServices: () => [CLOUD_MINIMAX],
+      audioDriver: fake.driver,
+      synthesize,
+    });
+    ctrl.updateSettings({ cloudConfirmThreshold: 1000, cloudPrefetchMode: 'zero_prefetch' });
+    const longText = `${'第一句足够触发确认门槛的测试内容，'.repeat(55)}。${'第二句在暂停恢复后需要再次确认，'.repeat(55)}。`;
+    await ctrl.handleTrigger(makePayload({ text: longText }));
+    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
+    await ctrl.confirmCloud();
+    expect(ctrl.getSnapshot().status).toBe('playing');
+    await ctrl.pause();
+    expect(ctrl.getSnapshot().status).toBe('paused');
+    await ctrl.resume();
+    expect(ctrl.getSnapshot().status).toBe('awaiting_cloud_confirm');
+    ctrl.dispose();
+  });
+
+  it('R09: ownership IPC failure surfaces recoverable error instead of stalling on extracting', async () => {
+    TTSUtils.setGlobalDefaultVoice('custom-tts', 'local-voxcpm2:demo', 'zh-CN');
+    const ctrl = new QuickReadController({
+      getServices: () => [LOCAL_SERVICE],
+      audioDriver: makeFakeAudio().driver,
+      synthesize: vi.fn(async () => new ArrayBuffer(16)),
+      onClaimOwnership: async () => {
+        throw new Error('ipc_lost');
+      },
+    });
+    await ctrl.handleTrigger(makePayload({ text: '测试通道失败恢复。' }));
+    expect(ctrl.getSnapshot()).toMatchObject({
+      status: 'error',
+      errorCode: 'native_bridge_unavailable',
+      canRetry: true,
+    });
+    ctrl.dispose();
+  });
+
+  it('R04: external voice catalog corruption during active session surfaces error without cloud fallback', async () => {
+    const services = [LOCAL_SERVICE, CLOUD_MINIMAX];
+    const catalog = new QuickReadVoiceCatalog(() => services);
+    catalog.sync();
+    const localVoice = catalog.getSnapshot().groups[0]!.voices[0]!;
+    catalog.select(localVoice);
+    const ctrl = new QuickReadController({
+      getServices: () => services,
+      voiceCatalog: catalog,
+      audioDriver: makeFakeAudio().driver,
+      synthesize: vi.fn(async () => new ArrayBuffer(16)),
+    });
+    await ctrl.handleTrigger(makePayload({ text: '保持本地。' }));
+    expect(ctrl.getSnapshot().status).toBe('playing');
+    localStorage.setItem('readest-quick-read-selected-voice-v2', '{bad');
+    catalog.sync();
+    expect(ctrl.getSnapshot()).toMatchObject({
+      status: 'error',
+      errorCode: 'selected_voice_unavailable',
+    });
+    ctrl.dispose();
+  });
 });

@@ -139,11 +139,21 @@ fn is_within_app_storage(file_path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| file_path.starts_with(root))
 }
 
-/// A custom data location keeps every file beneath a folder named `Readest`,
-/// which the `**/Readest/**/*` fs capability already grants to the fs plugin.
-/// Match a whole path component so `Readest-agent.plist` stays foreign.
+fn expected_data_dir_name() -> &'static str {
+    if cfg!(all(target_os = "windows", readest_voice_local)) {
+        "ReadestVoice"
+    } else {
+        "Readest"
+    }
+}
+
+/// A custom data location keeps every file beneath the platform app data folder
+/// (`Readest`, or `ReadestVoice` on standalone Windows Readest Voice), which the
+/// fs capability grants to the fs plugin. Match a whole path component so
+/// `Readest-agent.plist` or cross-edition dirs stay foreign.
 fn is_within_data_dir(file_path: &Path) -> bool {
-    file_path.components().any(|c| c.as_os_str() == "Readest")
+    let dir_name = expected_data_dir_name();
+    file_path.components().any(|c| c.as_os_str() == dir_name)
 }
 
 /// Refuse `..` before resolving, so neither traversal nor a symlink can carry
@@ -824,13 +834,26 @@ mod tests {
     fn data_dir_authorizes_custom_library_locations() {
         // Custom data locations always keep their files beneath a `Readest`
         // folder (#6383): iCloud Drive, Android shared storage, portable Windows.
+        let dir_name = super::expected_data_dir_name();
+        let apple_path = format!(
+            "/Users/x/Library/Mobile Documents/com~apple~CloudDocs/Resources/{dir_name}/{dir_name}/Books/h/book.epub"
+        );
+        let android_path =
+            format!("/storage/emulated/0/Books/{dir_name}/{dir_name}/Books/h/book.epub");
+        let windows_path = format!("/Users/x/Apps/Readest-portable/{dir_name}/Books/h/book.epub");
+        let root_path = format!("/Users/x/{dir_name}");
         for path in [
-            "/Users/x/Library/Mobile Documents/com~apple~CloudDocs/Resources/Readest/Readest/Books/h/book.epub",
-            "/storage/emulated/0/Books/Readest/Readest/Books/h/book.epub",
-            "/Users/x/Apps/Readest-portable/Readest/Books/h/book.epub",
-            "/Users/x/Readest",
+            apple_path.as_str(),
+            android_path.as_str(),
+            windows_path.as_str(),
+            root_path.as_str(),
         ] {
             assert!(is_within_data_dir(Path::new(path)), "{path}");
+        }
+        if dir_name == "ReadestVoice" {
+            assert!(!is_within_data_dir(Path::new(
+                "/Users/x/Apps/Readest-portable/Readest/Books/h/book.epub"
+            )));
         }
         for path in [
             "/Users/x/Library/LaunchAgents/Readest-agent.plist",

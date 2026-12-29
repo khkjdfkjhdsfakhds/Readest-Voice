@@ -92,6 +92,8 @@ const QuickReadBridge: React.FC = () => {
     if (!active) return;
 
     let cancelled = false;
+    const mountEpoch = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+    const handledTriggers = new Set<string>();
     const unlisteners: Array<() => void> = [];
     let controller: QuickReadController;
     let unsubController: (() => void) | undefined;
@@ -140,7 +142,7 @@ const QuickReadBridge: React.FC = () => {
           const { invoke } = await import('@tauri-apps/api/core');
           const state = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
             requestId,
-          }).catch(() => null);
+          });
           return state?.lifecycle === 'active';
         },
         onStopRequest: async (requestId) => {
@@ -304,24 +306,37 @@ const QuickReadBridge: React.FC = () => {
       ]);
       if (cancelled) return;
 
-      const u1 = await listen<QuickReadTriggerPayload>(
-        'quick-read-trigger',
-        async ({ payload }) => {
-          await servicesLoadedPromise;
-          if (cancelled) return;
-          // A route change or stop can happen after Rust queued this event.
-          const state = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
-            requestId: payload.requestId,
-          }).catch(() => null);
-          if (!cancelled && state && state.lifecycle !== 'cancelled') {
-            void controller.handleTrigger({
-              ...payload,
-              ...state,
-              ...quickReadSourcePrivacy(payload),
-            });
-          }
-        },
-      );
+      const markUnready = () => {
+        void invoke('quick_read_ready', { mountEpoch, unready: true }).catch(() => {});
+      };
+      window.addEventListener('pagehide', markUnready);
+      unlisteners.push(() => window.removeEventListener('pagehide', markUnready));
+
+      const deliverTriggerPayload = async (payload: QuickReadTriggerPayload) => {
+        if (handledTriggers.has(payload.requestId)) return;
+        handledTriggers.add(payload.requestId);
+        await servicesLoadedPromise;
+        if (cancelled) return;
+        void invoke('quick_read_request_state', {
+          requestId: payload.requestId,
+          action: 'ack',
+        }).catch(() => {});
+        // A route change or stop can happen after Rust queued this event.
+        const state = await invoke<QuickReadRequestState | null>('quick_read_request_state', {
+          requestId: payload.requestId,
+        }).catch(() => null);
+        if (!cancelled && state && state.lifecycle !== 'cancelled') {
+          void controller.handleTrigger({
+            ...payload,
+            ...state,
+            ...quickReadSourcePrivacy(payload),
+          });
+        }
+      };
+
+      const u1 = await listen<QuickReadTriggerPayload>('quick-read-trigger', ({ payload }) => {
+        void deliverTriggerPayload(payload);
+      });
       const u2 = await listen<{ action: string; reason?: string; request?: QuickReadRequestState }>(
         'quick-read-control',
         (evt) => {
@@ -444,14 +459,24 @@ const QuickReadBridge: React.FC = () => {
       if (cancelled) return;
       quickReadVoiceCatalog.sync();
       pushPanelState();
-      // Signal Rust that JS listeners are mounted so any cold-start buffered triggers deliver now!
+      // Signal Rust that JS listeners are mounted so any cold-start/reload-window buffered triggers deliver now!
       await pushSettings();
-      await invoke('quick_read_ready').catch(() => {});
+      const pending = await invoke<QuickReadTriggerPayload[]>('quick_read_ready', {
+        mountEpoch,
+      }).catch(() => []);
+      if (Array.isArray(pending)) {
+        for (const payload of pending) {
+          void deliverTriggerPayload(payload);
+        }
+      }
       consumeNavigation();
     })();
 
     return () => {
       cancelled = true;
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke('quick_read_ready', { mountEpoch, unready: true }))
+        .catch(() => {});
       unsubSettings();
       clearInterval(cacheSweep);
       unsubscribeCache();

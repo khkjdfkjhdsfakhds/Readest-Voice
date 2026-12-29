@@ -60,12 +60,17 @@ struct QuickReadHighlightGeometryTest {
         let overlay = QuickReadHighlightWindow(id: 6, pid: 8, frame: rect, layer: 0)
         let floatingNonOverlapping = QuickReadHighlightWindow(id: 5, pid: 3, frame: CGRect(x: 200, y: 10, width: 90, height: 50), layer: 3)
         let floatingOverlapping = QuickReadHighlightWindow(id: 4, pid: 3, frame: rect, layer: 3)
+        let menuLayerThirdParty = QuickReadHighlightWindow(id: 3, pid: 99, frame: rect, layer: 24)
+        precondition(QuickReadHighlightWindow.isSystemChromeWindow(ownerName: "Window Server", bundleIdentifier: nil, layer: 24, dockLayer: 20))
+        precondition(QuickReadHighlightWindow.isSystemChromeWindow(ownerName: "Dock", bundleIdentifier: "com.apple.dock", layer: 20, dockLayer: 20))
+        precondition(!QuickReadHighlightWindow.isSystemChromeWindow(ownerName: "ThirdPartyHUD", bundleIdentifier: "com.example.hud", layer: 24, dockLayer: 20))
         let visible = { (windows: [QuickReadHighlightWindow], front: pid_t, overlays: Set<CGWindowID>) in
             QuickReadHighlightWindow.visibleFrame(windows: windows, source: 9, pid: 4, frontmost: front, ownPid: 8, excluding: overlays, rects: [rect])
         }
         precondition(visible([source], 4, []) == frame)
         precondition(visible([floatingNonOverlapping, source], 4, []) == frame)
         precondition(visible([floatingOverlapping, source], 4, []) == nil)
+        precondition(visible([menuLayerThirdParty, source], 4, []) == nil)
         precondition(visible([occluder, source], 4, []) == nil)
         precondition(visible([overlay, source], 4, []) == nil)
         precondition(visible([overlay, source], 4, [6]) == frame)

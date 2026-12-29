@@ -35,9 +35,24 @@ struct QuickReadHighlightWindow {
     let frame: CGRect
     let layer: Int
 
+    private static let systemChromeBundleIds: Set<String> = [
+        "com.apple.dock",
+        "com.apple.WindowManager",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.Spotlight",
+        "com.apple.systemuiserver",
+        "com.apple.SecurityAgent",
+    ]
+
+    static func isSystemChromeWindow(ownerName: String?, bundleIdentifier: String?, layer: Int, dockLayer: Int) -> Bool {
+        if ownerName == "Window Server" { return true }
+        guard layer >= dockLayer, let bundleIdentifier else { return false }
+        return systemChromeBundleIds.contains(bundleIdentifier)
+    }
+
     static func onScreen() -> [Self]? {
         let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
-        let menuLayer = Int(CGWindowLevelForKey(.mainMenuWindow))
         // Only public window metadata is used. No window image or screen permission.
         return (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]])?.compactMap { item in
             guard let number = item[kCGWindowNumber as String] as? NSNumber,
@@ -48,9 +63,10 @@ struct QuickReadHighlightWindow {
                   (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0 > 0.01 else { return nil }
             let layerValue = layer.intValue
             let ownerName = item[kCGWindowOwnerName as String] as? String
-            if ownerName == "Window Server" || layerValue == menuLayer { return nil }
-            if layerValue >= dockLayer,
-               NSRunningApplication(processIdentifier: owner.int32Value)?.bundleIdentifier == "com.apple.dock" {
+            let bundleId = layerValue >= dockLayer
+                ? NSRunningApplication(processIdentifier: owner.int32Value)?.bundleIdentifier
+                : nil
+            if isSystemChromeWindow(ownerName: ownerName, bundleIdentifier: bundleId, layer: layerValue, dockLayer: dockLayer) {
                 return nil
             }
             return Self(id: number.uint32Value, pid: owner.int32Value, frame: rect, layer: layerValue)

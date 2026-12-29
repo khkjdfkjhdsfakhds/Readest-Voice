@@ -14,6 +14,7 @@ import { useSettingsStore } from '@/store/settingsStore';
 import type { SystemSettings } from '@/types/settings';
 import type { FileSystem } from '@/types/system';
 import { mergeSyncedGlobalSettings } from '@/utils/settingsSync';
+import { getAppDataSubdir } from '@/utils/voiceApp';
 
 const makeFs = () => {
   const files = new Map<string, string>();
@@ -287,5 +288,14 @@ describe('Voice build custom TTS preset seeding and multi-window safety', () => 
     expect(
       freshSeesStaleDisk.customTTSServices?.find((s) => s.id === 'local-voxcpm2')?.disabled,
     ).toBe(true);
+  });
+
+  it('R12: isolates Windows custom data subdir under ReadestVoice while leaving macOS and upstream on Readest', () => {
+    expect(getAppDataSubdir('windows')).toBe('Readest');
+    window.__READEST_VOICE_APP_LOCAL = true;
+    expect(getAppDataSubdir('windows')).toBe('ReadestVoice');
+    expect(getAppDataSubdir('win32')).toBe('ReadestVoice');
+    expect(getAppDataSubdir('macos')).toBe('Readest');
+    expect(getAppDataSubdir('darwin')).toBe('Readest');
   });
 });
