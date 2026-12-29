@@ -26,6 +26,7 @@ struct AXWakeTestRunner {
         testElectronDoesNotShortCircuitWhileEnhancedFalse()
         testBrowserReversionAndDeadlineTimeoutRestoration()
         testT02CrossQueueStalePrewarmRace()
+        testAXExtractorConcurrentInitAccess()
         testT03ToolbarRetryExhaustionPreservesCursorFallback()
         testToolbarRetryDoesNotDuplicateInFlightWakeAndDeadlineClipped()
         testCoordinatorVisibleBoundsMissingHook()
@@ -473,6 +474,21 @@ struct AXWakeTestRunner {
         controller.wakeQueue.async { prewarmFinished.signal() }
         assertWakeEq(prewarmFinished.wait(timeout: .now() + 2.0), .success, "T02: Stale prewarm should finish cleanly")
         assertWakeTrue(controller.tracker.isVerified(pid: pid), "T02: Stale prewarm failure MUST NOT overwrite verified == true")
+    }
+
+    private static func testAXExtractorConcurrentInitAccess() {
+        let extractor = AXExtractor()
+        let group = DispatchGroup()
+        let q1 = DispatchQueue(label: "test.wake.concurrent.1", attributes: .concurrent)
+        for i in 0..<8 {
+            group.enter()
+            q1.async {
+                extractor.prewarmSelection(pid: pid_t(90_000 + i), bundleId: "com.apple.Safari")
+                extractor.rewakeIfNeeded(pid: pid_t(90_000 + i), bundleId: "com.apple.TextEdit")
+                group.leave()
+            }
+        }
+        assertWakeEq(group.wait(timeout: .now() + 2.0), .success, "P1-01: Concurrent first access to AXExtractor.wakeController must not race or deadlock")
     }
 
     // T03: Toolbar failed initial wakeup + 150ms / 300ms retries preserve retry budget and allow cursor fallback on final attempt

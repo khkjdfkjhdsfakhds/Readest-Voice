@@ -178,9 +178,15 @@ struct QuickReadHighlightGeometry {
                     lineEnd = found
                 }
             } else {
-                guard let baseline = bounds(first), usable(baseline),
-                      let found = searchLineEnd(text: text, first: first, end: end, box: baseline, bounds: bounds) else { return nil }
-                lineEnd = found
+                guard let baseline = bounds(first), usable(baseline) else { return nil }
+                let whole = NSRange(location: start, length: end - start)
+                if let wholeBox = bounds(whole), usable(wholeBox), sameLine(baseline, wholeBox),
+                   wholeBox.height <= baseline.height * 1.45 {
+                    lineEnd = end
+                } else {
+                    guard let found = searchLineEnd(text: text, first: first, end: end, box: baseline, bounds: bounds) else { return nil }
+                    lineEnd = found
+                }
             }
             // Keep the border around text rather than a trailing line break.
             var visibleEnd = lineEnd
@@ -200,13 +206,20 @@ struct QuickReadHighlightGeometry {
         return rects
     }
 
+    static func checkedGlobalOffset(_ localOffset: Int, indexOffset: Int) -> Int? {
+        guard localOffset >= 0, indexOffset >= 0, indexOffset < Int.max / 2 else { return nil }
+        let (sum, overflow) = localOffset.addingReportingOverflow(indexOffset)
+        return overflow ? nil : sum
+    }
+
     static func translateLineRange(_ globalLine: NSRange, offset: Int, textLength: Int) -> NSRange? {
-        guard offset >= 0, textLength > 0, globalLine.location != NSNotFound, globalLine.length > 0,
-              globalLine.location <= Int.max - globalLine.length else { return nil }
+        guard offset >= 0, offset < Int.max / 2, textLength > 0, globalLine.location != NSNotFound, globalLine.length > 0,
+              globalLine.location <= Int.max - globalLine.length,
+              let endBound = checkedGlobalOffset(textLength, indexOffset: offset) else { return nil }
         let lineStart = globalLine.location
         let lineEnd = globalLine.location + globalLine.length
         let start = max(lineStart, offset)
-        let end = min(lineEnd, offset + textLength)
+        let end = min(lineEnd, endBound)
         guard end > start else { return nil }
         return NSRange(location: start - offset, length: end - start)
     }
@@ -328,9 +341,11 @@ private func highlightAXTextMarkerRangeCopyEndMarker(_ range: CFTypeRef) -> Unma
 
 protocol HighlightAXQuerying: AnyObject {
     var withinBudget: Bool { get }
+    var budgetExhausted: Bool { get }
     func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef?
     func multiple(_ element: AXUIElement, _ attributes: CFArray) -> [Any]?
     func parameter(_ element: AXUIElement, _ attribute: String, _ parameter: CFTypeRef) -> CFTypeRef?
+    func targetAttributes(_ element: AXUIElement) -> (value: String?, window: AXUIElement?, rawBounds: CGRect?)
     func rawBounds(_ element: AXUIElement) -> CGRect?
     func frame(_ element: AXUIElement) -> CGRect?
     func bounds(_ element: AXUIElement, _ range: NSRange) -> CGRect?
@@ -340,8 +355,21 @@ protocol HighlightAXQuerying: AnyObject {
     func markerEdge(_ element: AXUIElement, markers: AnyObject, isStart: Bool) -> AnyObject?
 }
 
+extension HighlightAXQuerying {
+    var budgetExhausted: Bool { !withinBudget }
+
+    func targetAttributes(_ element: AXUIElement) -> (value: String?, window: AXUIElement?, rawBounds: CGRect?) {
+        (
+            value(element, kAXValueAttribute) as? String,
+            HighlightAX.element(value(element, kAXWindowAttribute)),
+            rawBounds(element)
+        )
+    }
+}
+
 class HighlightAXQuery: HighlightAXQuerying {
     private var count = 0
+    private var budgetExhaustedFlag = false
     private let started = ProcessInfo.processInfo.systemUptime
 
     var withinBudget: Bool {
@@ -349,15 +377,17 @@ class HighlightAXQuery: HighlightAXQuerying {
             (ProcessInfo.processInfo.systemUptime - started) * 1000 < QuickReadHighlightGeometry.queryMilliseconds
     }
 
+    var budgetExhausted: Bool { budgetExhaustedFlag }
+
     func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
-        guard withinBudget else { return nil }
+        guard withinBudget else { budgetExhaustedFlag = true; return nil }
         count += 1
         AXUIElementSetMessagingTimeout(element, QuickReadHighlightGeometry.messagingTimeout)
         return HighlightAX.value(element, attribute)
     }
 
     func multiple(_ element: AXUIElement, _ attributes: CFArray) -> [Any]? {
-        guard withinBudget else { return nil }
+        guard withinBudget else { budgetExhaustedFlag = true; return nil }
         count += 1
         AXUIElementSetMessagingTimeout(element, QuickReadHighlightGeometry.messagingTimeout)
         var values: CFArray?
@@ -365,11 +395,34 @@ class HighlightAXQuery: HighlightAXQuerying {
     }
 
     func parameter(_ element: AXUIElement, _ attribute: String, _ parameter: CFTypeRef) -> CFTypeRef? {
-        guard withinBudget else { return nil }
+        guard withinBudget else { budgetExhaustedFlag = true; return nil }
         count += 1
         AXUIElementSetMessagingTimeout(element, QuickReadHighlightGeometry.messagingTimeout)
         var value: CFTypeRef?
         return AXUIElementCopyParameterizedAttributeValue(element, attribute as CFString, parameter, &value) == .success ? value : nil
+    }
+
+    func targetAttributes(_ element: AXUIElement) -> (value: String?, window: AXUIElement?, rawBounds: CGRect?) {
+        guard withinBudget else { budgetExhaustedFlag = true; return (nil, nil, nil) }
+        if let arr = multiple(
+            element,
+            [kAXValueAttribute, kAXWindowAttribute, kAXPositionAttribute, kAXSizeAttribute] as CFArray
+        ), arr.count >= 4 {
+            let val = arr[0] as? String
+            let win = HighlightAX.element(arr[1] as CFTypeRef)
+            var position = CGPoint.zero
+            var size = CGSize.zero
+            let raw: CGRect? = (HighlightAX.unpack(arr[2] as CFTypeRef, .cgPoint, into: &position)
+                && HighlightAX.unpack(arr[3] as CFTypeRef, .cgSize, into: &size))
+                ? CGRect(origin: position, size: size)
+                : nil
+            return (val, win, raw)
+        }
+        return (
+            value(element, kAXValueAttribute) as? String,
+            HighlightAX.element(value(element, kAXWindowAttribute)),
+            rawBounds(element)
+        )
     }
 
     func rawBounds(_ element: AXUIElement) -> CGRect? {
@@ -496,6 +549,7 @@ final class QuickReadHighlightCoordinator {
     private var installedObserver: ObserverInstallation?
     private var activeObserverBinding: ObserverBinding?
     private(set) var observerGeneration: UInt64 = 0
+    private var hasPendingObserverInstall = false
     private var monitoredSourceMap: QuickReadSourceMap?
     private var monitoredObservedElements: [AXUIElement] = []
     private var currentObserverPlan: QuickReadObserverPlan?
@@ -700,7 +754,7 @@ final class QuickReadHighlightCoordinator {
             hasActiveMonitors: timer != nil,
             currentObserved: monitoredObservedElements,
             newObserved: newObserved,
-            hasObserverOrPending: observerGeneration > 0 && monitoredSourceMap == source.map
+            hasObserverOrPending: (activeObserverBinding != nil || hasPendingObserverInstall) && monitoredSourceMap == source.map
         )
         switch decision {
         case .reuseAll:
@@ -752,6 +806,7 @@ final class QuickReadHighlightCoordinator {
     private func scheduleObserverInstall(_ source: QuickReadHighlightSource, plan: QuickReadObserverPlan) {
         observerGeneration += 1
         let gen = observerGeneration
+        hasPendingObserverInstall = true
         work.async { [weak self] in
             guard let self else { return }
             let created = self.observe(source, plan: plan, generation: gen)
@@ -762,6 +817,7 @@ final class QuickReadHighlightCoordinator {
                       !self.sourceTerminated,
                       self.source?.map == source.map,
                       self.timer != nil else { return }
+                self.hasPendingObserverInstall = false
                 guard let (installation, binding) = created else {
                     if let installed = self.activeObserverBinding {
                         self.monitoredObservedElements = installed.observedTargets.map(\.element)
@@ -817,14 +873,21 @@ final class QuickReadHighlightCoordinator {
             )
         }, &observer) == .success, let observer else { return nil }
         let context = Unmanaged.passUnretained(binding).toOpaque()
+        var subscribedAny = false
         let subscribe: (AXUIElement, [String]) -> Void = { element, notifications in
             AXUIElementSetMessagingTimeout(element, QuickReadHighlightGeometry.messagingTimeout)
-            for name in notifications { AXObserverAddNotification(observer, element, name as CFString, context) }
+            for name in notifications {
+                let err = AXObserverAddNotification(observer, element, name as CFString, context)
+                if err == .success || err == .notificationAlreadyRegistered {
+                    subscribedAny = true
+                }
+            }
         }
         subscribe(source.window, plan.windowNotifications)
         for target in plan.spanTargets {
             subscribe(target.element, target.notifications)
         }
+        guard subscribedAny else { return nil }
         let installation = ObserverInstallation(
             activate: { CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) },
             deactivate: { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
@@ -841,6 +904,7 @@ final class QuickReadHighlightCoordinator {
     private func stopMonitoring() {
         timer?.invalidate()
         timer = nil
+        hasPendingObserverInstall = false
         monitoredSourceMap = nil
         monitoredObservedElements = []
         currentObserverPlan = nil
@@ -1048,25 +1112,29 @@ final class QuickReadHighlightCoordinator {
         for span in spans {
             guard !invalidatedBlockIds.contains(span.blockId),
                   let target = source.targets[span.blockId], let start = span.startUtf16, let end = span.endUtf16,
-                  start >= target.range.location, end <= NSMaxRange(target.range), end > start, query.withinBudget else {
+                  start >= target.range.location, end <= NSMaxRange(target.range), end > start, !query.budgetExhausted else {
                 return .unavailable(visibleUniformBounds: false)
             }
             let entry: VerifiedTargetEntry
             if let known = verified[span.blockId] {
                 entry = known
             } else {
-                guard let pid = query.elementPid(target.element), pid == source.map.pid,
-                      let actual = query.value(target.element, kAXValueAttribute) as? String else {
+                guard let pid = query.elementPid(target.element), pid == source.map.pid else {
+                    return .unavailable(visibleUniformBounds: false)
+                }
+                let attrs = query.targetAttributes(target.element)
+                guard let actual = attrs.value else {
                     return .unavailable(visibleUniformBounds: false)
                 }
                 guard actual.utf16.elementsEqual(target.value.utf16) else { return .blockChanged(span.blockId) }
-                var cachedRawTargetFrame: CGRect?
+                var cachedRawTargetFrame = attrs.rawBounds
                 guard let viewport = viewportFor(target, source: source, window: window, query: query,
                                                  documentWindow: documentWindow, clipFrame: cachedFrame,
+                                                 targetWindow: attrs.window,
                                                  targetRawFrame: &cachedRawTargetFrame) else {
                     return .unavailable(visibleUniformBounds: false)
                 }
-                let rawFrame = cachedRawTargetFrame ?? query.rawBounds(target.element)
+                let rawFrame = cachedRawTargetFrame
                 if let rf = rawFrame {
                     if rf.width <= 0 || rf.height <= 2 || !QuickReadHighlightGeometry.usable(rf.intersection(viewport)) {
                         return .unavailable(visibleUniformBounds: false)
@@ -1082,7 +1150,10 @@ final class QuickReadHighlightCoordinator {
             let directBounds: (NSRange) -> CGRect? = { localRange in
                 let key = HashableNSRange(localRange)
                 if let hit = directBoundsCache[span.blockId]?[key] { return hit }
-                let rect = query.bounds(target.element, NSRange(location: localRange.location + target.indexOffset, length: localRange.length))
+                guard let globalLoc = QuickReadHighlightGeometry.checkedGlobalOffset(localRange.location, indexOffset: target.indexOffset) else {
+                    return nil
+                }
+                let rect = query.bounds(target.element, NSRange(location: globalLoc, length: localRange.length))
                 var cache = directBoundsCache[span.blockId] ?? [:]
                 cache[key] = .some(rect)
                 directBoundsCache[span.blockId] = cache
@@ -1111,7 +1182,7 @@ final class QuickReadHighlightCoordinator {
                 guard let markerRes = resolveMarkerBounds(blockId: span.blockId, target: target, text: entry.text, localRange: range),
                       markerRes.distinct,
                       QuickReadHighlightGeometry.isPlausibleSingleGlyphBox(markerRes.rect, containerFrame: entry.enclosingContainer) else {
-                    return .unavailable(visibleUniformBounds: query.withinBudget && target.indexOffset == 0)
+                    return .unavailable(visibleUniformBounds: !query.budgetExhausted && target.indexOffset == 0)
                 }
                 let clipped = markerRes.rect.intersection(entry.viewport)
                 guard QuickReadHighlightGeometry.usable(clipped) else { return .unavailable(visibleUniformBounds: false) }
@@ -1128,16 +1199,19 @@ final class QuickReadHighlightCoordinator {
                     resolveMarkerBounds(blockId: span.blockId, target: target, text: entry.text, localRange: localRange)?.rect
                 }
                 guard QuickReadHighlightGeometry.hasVariance(text: entry.text, range: range, bounds: markerBoundsFn) else {
-                    return .unavailable(visibleUniformBounds: query.withinBudget && target.indexOffset == 0)
+                    return .unavailable(visibleUniformBounds: !query.budgetExhausted && target.indexOffset == 0)
                 }
                 activeBounds = markerBoundsFn
             } else {
-                return .unavailable(visibleUniformBounds: query.withinBudget && target.indexOffset == 0)
+                return .unavailable(visibleUniformBounds: !query.budgetExhausted && target.indexOffset == 0)
             }
 
             guard let pieces = QuickReadHighlightGeometry.split(text: entry.text, range: range,
                       line: { localIdx in
-                          query.line(target.element, localIdx + target.indexOffset).flatMap {
+                          guard let globalIdx = QuickReadHighlightGeometry.checkedGlobalOffset(localIdx, indexOffset: target.indexOffset) else {
+                              return nil
+                          }
+                          return query.line(target.element, globalIdx).flatMap {
                               QuickReadHighlightGeometry.translateLineRange($0, offset: target.indexOffset, textLength: entry.text.length)
                           }
                       }, bounds: activeBounds) else { return .unavailable(visibleUniformBounds: false) }
@@ -1159,7 +1233,8 @@ final class QuickReadHighlightCoordinator {
                         let otherNS = otherTarget.value as NSString
                         let safeLoc = min(max(0, otherTarget.range.location), max(0, otherNS.length - 1))
                         let sample = otherNS.rangeOfComposedCharacterSequence(at: safeLoc)
-                        if let otherBox = query.bounds(otherTarget.element, NSRange(location: sample.location + otherTarget.indexOffset, length: sample.length)),
+                        if let globalLoc = QuickReadHighlightGeometry.checkedGlobalOffset(sample.location, indexOffset: otherTarget.indexOffset),
+                           let otherBox = query.bounds(otherTarget.element, NSRange(location: globalLoc, length: sample.length)),
                            QuickReadHighlightGeometry.usable(otherBox),
                            !QuickReadHighlightGeometry.sameBox(otherBox, glyph.rawRect) {
                             hasDistinctSibling = true
@@ -1174,7 +1249,7 @@ final class QuickReadHighlightCoordinator {
                 guard let markerRes = resolveMarkerBounds(blockId: glyph.blockId, target: glyph.target, text: glyph.text, localRange: glyph.range),
                       markerRes.distinct,
                       QuickReadHighlightGeometry.isPlausibleSingleGlyphBox(markerRes.rect, containerFrame: glyph.enclosingContainer) else {
-                    return .unavailable(visibleUniformBounds: query.withinBudget && glyph.target.indexOffset == 0)
+                    return .unavailable(visibleUniformBounds: !query.budgetExhausted && glyph.target.indexOffset == 0)
                 }
                 let clipped = markerRes.rect.intersection(glyph.viewport)
                 guard QuickReadHighlightGeometry.usable(clipped) else { return .unavailable(visibleUniformBounds: false) }
@@ -1182,7 +1257,7 @@ final class QuickReadHighlightCoordinator {
             }
         }
 
-        guard query.withinBudget else { return .unavailable(visibleUniformBounds: false) }
+        guard !query.budgetExhausted else { return .unavailable(visibleUniformBounds: false) }
         let merged = QuickReadHighlightGeometry.merge(rects)
         guard !merged.isEmpty, merged.count <= QuickReadHighlightGeometry.maxRects else {
             return .unavailable(visibleUniformBounds: false)
@@ -1256,10 +1331,12 @@ final class QuickReadHighlightCoordinator {
                                     window: CGRect, query: HighlightAXQuerying,
                                     documentWindow: () -> AXUIElement?,
                                     clipFrame: (AXUIElement) -> CGRect?,
+                                    targetWindow: AXUIElement? = nil,
                                     targetRawFrame: inout CGRect?) -> CGRect? {
         var viewport = window
         if !target.clipElements.isEmpty,
-           let attached = HighlightAX.element(query.value(target.element, kAXWindowAttribute)), query.isSameElement(attached, source.window),
+           let attached = targetWindow ?? HighlightAX.element(query.value(target.element, kAXWindowAttribute)),
+           query.isSameElement(attached, source.window),
            let docWindow = documentWindow(), query.isSameElement(docWindow, source.window) {
             for clip in target.clipElements {
                 guard let frame = clipFrame(clip) else { return nil }
@@ -1269,7 +1346,7 @@ final class QuickReadHighlightCoordinator {
         }
         var cursor = target.element
         var matchedDocument = query.isSameElement(cursor, source.document)
-        if let rawFrame = query.rawBounds(target.element) {
+        if let rawFrame = targetRawFrame ?? query.rawBounds(target.element) {
             targetRawFrame = rawFrame
             guard QuickReadHighlightGeometry.usable(rawFrame) else { return nil }
             viewport = viewport.intersection(rawFrame)

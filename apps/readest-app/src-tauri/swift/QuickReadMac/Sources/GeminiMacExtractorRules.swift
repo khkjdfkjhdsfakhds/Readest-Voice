@@ -219,6 +219,7 @@ extension AXExtractionRules {
     public static func isGeminiTextBearingButton(_ node: AXNodeSnapshot) -> Bool {
         guard node.role == "AXButton", !node.isSecure else { return false }
         guard node.children.isEmpty && node.rawChildCount == 0 else { return false }
+        if isGeminiActionToolbarButton(node) { return false }
         let lowerId = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if geminiExcludedControlButtonPrefixes.contains(where: { lowerId.hasPrefix($0) }) {
             return false
@@ -505,30 +506,50 @@ extension AXExtractionRules {
             currentCursor = 0
         }
 
-        for row in rows where row.role == "AXRow" {
-            if isGeminiSpacerRow(row) || isGeminiDisclaimerRow(row) {
-                continue
-            }
-            if isGeminiUserPromptRow(row) {
-                flushAssistant()
-                var userBlocks: [ExtractedBlock] = []
-                var userCursor = 0
-                collectGeminiBlocks(from: row, into: &userBlocks, utf16Cursor: &userCursor)
-                let userText = userBlocks.map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !userText.isEmpty {
-                    let emittedTurnIdx = turnIndex
-                    turns.append(AXCollectedTurn(
-                        key: "turn-\(turnIndex)",
-                        role: "user",
-                        blocks: userBlocks,
-                        fullText: userText,
-                        partialWarning: false
-                    ))
-                    pendingRowProvenance = [(row, 0..<userBlocks.count)]
-                    recordTurnProvenance(turnIdx: emittedTurnIdx, blocks: userBlocks)
-                    turnIndex += 1
+        let activeRows = rows.filter { $0.role == "AXRow" && !isGeminiSpacerRow($0) && !isGeminiDisclaimerRow($0) }
+
+        func rowHasSubsequentAssistantSignal(after index: Int) -> Bool {
+            var cursor = index + 1
+            while cursor < activeRows.count {
+                let candidate = activeRows[cursor]
+                if rowContainsGeminiActionToolbar(candidate) {
+                    return true
                 }
-                continue
+                if !isGeminiUserPromptRow(candidate) && containsGeminiProseOrTextButton(candidate) {
+                    return true
+                }
+                if isGeminiUserPromptRow(candidate) {
+                    return false
+                }
+                cursor += 1
+            }
+            return false
+        }
+
+        for (rowIdx, row) in activeRows.enumerated() {
+            if isGeminiUserPromptRow(row) {
+                let continuesOpenAssistant = !currentBlocks.isEmpty && rowHasSubsequentAssistantSignal(after: rowIdx)
+                if !continuesOpenAssistant {
+                    flushAssistant()
+                    var userBlocks: [ExtractedBlock] = []
+                    var userCursor = 0
+                    collectGeminiBlocks(from: row, into: &userBlocks, utf16Cursor: &userCursor)
+                    let userText = userBlocks.map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !userText.isEmpty {
+                        let emittedTurnIdx = turnIndex
+                        turns.append(AXCollectedTurn(
+                            key: "turn-\(turnIndex)",
+                            role: "user",
+                            blocks: userBlocks,
+                            fullText: userText,
+                            partialWarning: false
+                        ))
+                        pendingRowProvenance = [(row, 0..<userBlocks.count)]
+                        recordTurnProvenance(turnIdx: emittedTurnIdx, blocks: userBlocks)
+                        turnIndex += 1
+                    }
+                    continue
+                }
             }
 
             let hasToolbar = rowContainsGeminiActionToolbar(row)
@@ -600,7 +621,7 @@ extension AXExtractionRules {
                 }
             }
 
-            var assistantMatches: [(turnIdx: Int, sliced: [ExtractedBlock])] = []
+            var scoredMatches: [(turnIdx: Int, blockIdx: Int, localOffset: Int, score: Int, sliced: [ExtractedBlock])] = []
             for idx in turns.indices where turns[idx].role == "assistant" {
                 let res = sliceFromAnchor(
                     blocks: turns[idx].blocks,
@@ -618,22 +639,50 @@ extension AXExtractionRules {
                     )
                 }
                 if !res.sliced.isEmpty {
-                    assistantMatches.append((idx, res.sliced))
+                    let blockMatches = findMatchesWithContextScores(
+                        blocks: turns[idx].blocks,
+                        selectedText: needle,
+                        precedingContext: precedingContext,
+                        followingContext: followingContext
+                    )
+                    let top = blockMatches.max(by: { $0.score < $1.score })
+                    scoredMatches.append((
+                        turnIdx: idx,
+                        blockIdx: top?.blockIdx ?? 0,
+                        localOffset: top?.localOffsetUtf16 ?? 0,
+                        score: top?.score ?? 0,
+                        sliced: res.sliced
+                    ))
                 }
             }
-            if assistantMatches.count == 1 {
+            if scoredMatches.count == 1 {
                 return GeminiMacTurnExtractionResult(
                     turns: turns,
-                    targetTurnIndex: assistantMatches[0].turnIdx,
-                    slicedBlocks: assistantMatches[0].sliced,
+                    targetTurnIndex: scoredMatches[0].turnIdx,
+                    slicedBlocks: scoredMatches[0].sliced,
                     candidates: nil,
                     resolvedAnchorNodeId: nil
                 )
             }
-            if assistantMatches.count > 1 {
-                let cands = assistantMatches.prefix(5).enumerated().map { i, m -> QuickReadCandidate in
+            if scoredMatches.count > 1 {
+                let byScore = scoredMatches.sorted { $0.score > $1.score }
+                if byScore[0].score > byScore[1].score && byScore[0].score > 0 {
+                    return GeminiMacTurnExtractionResult(
+                        turns: turns,
+                        targetTurnIndex: byScore[0].turnIdx,
+                        slicedBlocks: byScore[0].sliced,
+                        candidates: nil,
+                        resolvedAnchorNodeId: nil
+                    )
+                }
+                let cands = scoredMatches.prefix(5).enumerated().map { i, m -> QuickReadCandidate in
                     let preview = String(turns[m.turnIdx].fullText.prefix(48)).replacingOccurrences(of: "\n", with: " ")
-                    return QuickReadCandidate(id: "turn-cand-\(i)", preview: preview, blockIndex: 0, charOffsetUtf16: 0)
+                    return QuickReadCandidate(
+                        id: "turn-cand-\(i)",
+                        preview: preview,
+                        blockIndex: m.blockIdx,
+                        charOffsetUtf16: m.localOffset
+                    )
                 }
                 return GeminiMacTurnExtractionResult(
                     turns: turns,

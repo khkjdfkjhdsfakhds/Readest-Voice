@@ -418,6 +418,33 @@ struct WordTableFlowTest {
         assertTrue(twoColRes.matchedAnchor && twoColRes.partialWarning, "2-column non-monotonic page must degrade with partialWarning=true")
         assertEq(twoColRes.blocks.map(\.text), ["表A起读格", "表A第三格", "第3页续读正文。"],
                  "2-column non-monotonic fallback must not mis-slice or leak column text")
+
+        // P1-04: Preverified splits preserved even if body bounds callback expires during later page scanning
+        var laterPageExpired = false
+        let preverifiedBody = AXExtractionRules.WordSharedBodySegment(
+            id: "pre-body",
+            value: p0BodyText,
+            sharedLocation: p0SharedLoc,
+            frame: CGRect(x: 40, y: 40, width: 450, height: 420),
+            boundsForGlobalRange: { cfRange in
+                laterPageExpired ? nil : p0Bounds(cfRange)
+            }
+        )
+        let preSplits = AXExtractionRules.preverifyWordPageSplits(tables: [tableA, tableC], body: preverifiedBody)
+        laterPageExpired = true
+        let preverifiedPage0 = AXExtractionRules.WordPageLayout(
+            pageId: "pre-p0",
+            tables: [tableA, tableC],
+            body: preverifiedBody,
+            preverifiedSplits: preSplits
+        )
+        let preRes = AXExtractionRules.extractWordTableAndSharedFlow(
+            pages: [preverifiedPage0],
+            anchor: .tableCell(pageIndex: 0, tableIndex: 0, cellIndex: 1, selectedRange: nil, selectedText: "")
+        )
+        assertTrue(!preRes.partialWarning, "P1-04: Preverified page 0 splits avoid degradation even if closure expires later")
+        assertEq(preRes.blocks.map(\.text), ["表A起读格", "表A第三格", "正文B第一段。", "表C第一格", "表C第二格", "正文D末尾。"],
+                 "P1-04: Preverified splits preserve full interleaved reading order")
     }
 
     // Slice 4 (T12): Mid-cell emoji anchor, non-zero sharedLocation, 3 UTF-16 invariants, and 24_000-char UTF-16 cap including \n
@@ -570,6 +597,93 @@ struct WordTableFlowTest {
         assertEq(fullCapRes.targetSpecs[1].originalValue, tailBody, "Invariant 1: truncated block TargetSpec keeps full originalAXValue")
         assertEq(fullCapRes.targetSpecs[1].localRange, NSRange(location: 0, length: 3), "Invariant 2: localRange matches truncated slice")
         assertEq(fullCapRes.targetSpecs[1].indexOffset, 77_000, "Invariant 3: body TargetSpec keeps sharedLocation 77_000")
+
+        // P0-01: Binary search left boundary with multi-UTF-16 surrogate pair, combining mark, and ZWJ family emoji must terminate!
+        for prefixGlyph in ["👍", "e\u{0301}", "👨‍👩‍👧‍👦"] {
+            let p0Text = "\(prefixGlyph)甲乙"
+            let p0Ns = p0Text as NSString
+            let jiaLoc = p0Ns.range(of: "甲").location
+            var queries = 0
+            let status = AXExtractionRules.verifyMonotonicBodySplit(
+                in: p0Text,
+                sharedLocation: 500,
+                tableFrame: CGRect(x: 40, y: 120, width: 400, height: 80) // threshold = 198
+            ) { cfRange in
+                queries += 1
+                assertTrue(queries < 64, "P0-01: Binary search must never spin on \(prefixGlyph)")
+                let local = cfRange.location - 500
+                return local < jiaLoc
+                    ? CGRect(x: 40, y: 90, width: 14, height: 16)
+                    : CGRect(x: 40 + (local - jiaLoc) * 12, y: 210 + (local - jiaLoc) * 20, width: 12, height: 16)
+            }
+            assertEq(status, .split(offsetUtf16: jiaLoc), "P0-01: Split must land exactly on 甲 after \(prefixGlyph)")
+        }
+
+        // P1-02 + P1-03: Candidate priority rejects stale (0,0) table cell when non-empty selection matches body,
+        // and duplicate text inside same cell picks nearest to selectedRange instead of first occurrence!
+        assertEq(
+            AXExtractionRules.wordPageCandidatePriority(
+                querySelectionText: "目标正文",
+                elementSelectedText: nil,
+                hasValidSelectedRange: true,
+                valueMatchesSelection: false,
+                hasNonEmptyValue: true
+            ),
+            nil,
+            "P1-02: Unrelated table cell with stale (0,0) caret must NOT match non-empty selection"
+        )
+        assertEq(
+            AXExtractionRules.wordPageCandidatePriority(
+                querySelectionText: "目标正文",
+                elementSelectedText: nil,
+                hasValidSelectedRange: false,
+                valueMatchesSelection: true,
+                hasNonEmptyValue: true
+            ),
+            1,
+            "P1-02: Body containing selectionText wins over unrelated cell"
+        )
+
+        let dupRes = AXExtractionRules.extractWordTableAndSharedFlow(
+            pages: [AXExtractionRules.WordPageLayout(
+                pageId: "dup-p0",
+                tables: [AXExtractionRules.WordTableEntry(id: "dt", frame: CGRect(x: 0, y: 0, width: 100, height: 80), cells: [
+                    AXExtractionRules.WordTableCellEntry(id: "dc0", value: "确认确认完成", sharedLocation: 200, rowIndex: 0, columnIndex: 0),
+                ])],
+                body: nil
+            )],
+            anchor: .tableCell(pageIndex: 0, tableIndex: 0, cellIndex: 0, selectedRange: CFRange(location: 202, length: 2), selectedText: "确认")
+        )
+        assertEq(dupRes.blocks.map(\.text), ["确认完成"], "P1-03: Second 确认 at sharedLocation 200+2 must NOT fall back to index 0")
+
+        // Unmatching selectionText must NOT silently fall back to caret position
+        let mismatchRes = AXExtractionRules.extractWordTableAndSharedFlow(
+            pages: [AXExtractionRules.WordPageLayout(
+                pageId: "mis-p0",
+                tables: [AXExtractionRules.WordTableEntry(id: "mt", frame: CGRect(x: 0, y: 0, width: 100, height: 80), cells: [
+                    AXExtractionRules.WordTableCellEntry(id: "mc0", value: "表格无关文字", sharedLocation: 0, rowIndex: 0, columnIndex: 0),
+                ])],
+                body: nil
+            )],
+            anchor: .tableCell(pageIndex: 0, tableIndex: 0, cellIndex: 0, selectedRange: CFRange(location: 0, length: 0), selectedText: "正文目标")
+        )
+        assertTrue(!mismatchRes.matchedAnchor, "P1-02: Unmatching selectionText must never fall back to caret 0")
+
+        // P1-07: validatedSharedCharacterRange rejects Int.max, Int.max-1, and negative length;
+        // verifyMonotonicBodySplit rejects overflowing sharedLocation safely without crashing.
+        assertTrue(AXExtractionRules.validatedSharedCharacterRange(CFRange(location: Int.max, length: 0)) == nil, "Int.max rejected")
+        assertTrue(AXExtractionRules.validatedSharedCharacterRange(CFRange(location: Int.max - 1, length: 2)) == nil, "Int.max - 1 rejected")
+        assertTrue(AXExtractionRules.validatedSharedCharacterRange(CFRange(location: 10, length: -1)) == nil, "Negative length rejected")
+        assertTrue(AXExtractionRules.validatedSharedCharacterRange(CFRange(location: 46_653, length: 120)) != nil, "Valid shared range accepted")
+        assertEq(
+            AXExtractionRules.verifyMonotonicBodySplit(
+                in: "甲乙",
+                sharedLocation: Int.max - 1,
+                tableFrame: CGRect(x: 40, y: 120, width: 400, height: 80)
+            ) { _ in CGRect(x: 40, y: 210, width: 10, height: 16) },
+            .nonMonotonic,
+            "P1-07: Overflowing sharedLocation safely degrades to .nonMonotonic without crash"
+        )
     }
 
     // Slice 5: Table-cell vs body anchor priority and bounded 40ms + 60ms 1x1 retry helper

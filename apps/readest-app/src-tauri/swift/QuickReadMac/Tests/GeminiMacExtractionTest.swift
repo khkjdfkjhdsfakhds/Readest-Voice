@@ -216,6 +216,32 @@ struct GeminiMacExtractionTest {
         assertEq(turns[2].fullText, "第二个问题", "User turn 2 preserved")
         assertEq(turns[3].role, "assistant", "Turn 3 streaming tail must be assistant")
         assertEq(turns[3].fullText, "第二轮回复正文。", "Turn 3 isolated from Turn 1")
+
+        // P1-06: Standalone Markdown AXHeading row inside open assistant reply (before toolbar) must NOT split reply!
+        let splitHeadingRows: [AXNodeSnapshot] = [
+            makeRow([AXNodeSnapshot(role: "AXHeading", description: "用户问题")]),
+            makeRow([AXNodeSnapshot(role: "AXTextArea", value: "助手正文第一段。", isEditable: false)]),
+            makeRow([AXNodeSnapshot(role: "AXHeading", description: "Markdown 小节标题")]),
+            makeRow([AXNodeSnapshot(role: "AXTextArea", value: "助手正文第二段。", isEditable: false)]),
+            makeRow([makeToolbarGroup()]),
+            makeRow([AXNodeSnapshot(role: "AXHeading", description: "第二个用户问题")]),
+            makeRow([AXNodeSnapshot(role: "AXTextArea", value: "第二轮尚未结束的回复。", isEditable: false)]),
+            makeRow([AXNodeSnapshot(role: "AXHeading", description: "尾部新增用户追问")]),
+        ]
+        let splitTurns = AXExtractionRules.partitionGeminiMacRows(splitHeadingRows)
+        assertEq(splitTurns.count, 5, "Standalone Markdown AXHeading inside open assistant reply keeps 5 turns instead of false user turn")
+        assertEq(splitTurns[0].role, "user", "Turn 0 must be user")
+        assertEq(splitTurns[1].role, "assistant", "Turn 1 must be assistant")
+        assertEq(
+            splitTurns[1].blocks.map(\.text),
+            ["助手正文第一段。", "Markdown 小节标题", "助手正文第二段。"],
+            "P1-06: Standalone Markdown AXHeading row sandwiched in unclosed assistant reply stays in same assistant turn"
+        )
+        assertEq(splitTurns[2].role, "user", "Turn 2 must be user")
+        assertEq(splitTurns[2].fullText, "第二个用户问题", "Turn 2 fullText matches")
+        assertEq(splitTurns[3].role, "assistant", "Turn 3 must be assistant")
+        assertEq(splitTurns[4].role, "user", "Turn 4 must be user")
+        assertEq(splitTurns[4].fullText, "尾部新增用户追问", "Trailing standalone heading with no subsequent prose starts user turn")
     }
 
     private static func testT09MainAndMiniChatContainersDisclaimersAndButtons() {
@@ -276,6 +302,14 @@ struct GeminiMacExtractionTest {
                         role: "AXButton",
                         title: "Retry",
                         description: "Regenerate"
+                    ),
+                    // P2-03: Description-only action button WITHOUT identifier that happens to carry AXValue -> must be skipped
+                    AXNodeSnapshot(
+                        role: "AXButton",
+                        description: "Copy response",
+                        value: "复制按钮误带正文",
+                        identifier: "",
+                        rawChildCount: 0
                     ),
                     // Text-bearing Canvas leaf AXButton -> MUST read strictly from value (NEVER description!)
                     AXNodeSnapshot(
@@ -497,7 +531,20 @@ struct GeminiMacExtractionTest {
         assertEq(anchoredSelection.targetTurnIndex, 1, "Anchored selection picks Turn 1 instead of Turn 3")
         assertEq(anchoredSelection.slicedBlocks.map(\.text), ["重复短语。前文第一段。", "第二段前句。第二段起点继续。", "第三段结尾。"], "Anchored selection reads Turn 1 forward")
 
-        // 5. Duplicate selection WITHOUT anchorNodeId returns candidates rather than guessing.
+        // 5. Duplicate selection WITHOUT anchorNodeId uses preceding/following context across turns when unique;
+        //    only returns candidates with actual blockIndex/charOffsetUtf16 when still ambiguous.
+        let ctxDisambiguated = AXExtractionRules.resolveGeminiMacExtraction(
+            in: container,
+            selectionText: "重复短语",
+            anchorNodeId: nil,
+            anchorSelectedRange: nil,
+            precedingContext: nil,
+            followingContext: "。最新回复内容。"
+        )
+        assertTrue(ctxDisambiguated.candidates == nil, "P2-02: Unique followingContext disambiguates duplicate phrase across turns")
+        assertEq(ctxDisambiguated.targetTurnIndex, 3, "P2-02: Context picks Turn 3 matching followingContext")
+        assertEq(ctxDisambiguated.slicedBlocks.map(\.text), ["重复短语。最新回复内容。"], "P2-02: Slices from matched turn cleanly")
+
         let unanchoredSelection = AXExtractionRules.resolveGeminiMacExtraction(
             in: container,
             selectionText: "重复短语",
@@ -505,6 +552,7 @@ struct GeminiMacExtractionTest {
             anchorSelectedRange: nil
         )
         assertEq(unanchoredSelection.candidates?.count, 2, "Unanchored duplicate selection across turns must return candidates")
+        assertTrue(unanchoredSelection.candidates?.allSatisfy { $0.blockIndex >= 0 && $0.charOffsetUtf16 >= 0 } == true, "Candidates carry valid blockIndex and charOffsetUtf16")
     }
 
     private final class DeepChainHighlightQuery: HighlightAXQuerying {

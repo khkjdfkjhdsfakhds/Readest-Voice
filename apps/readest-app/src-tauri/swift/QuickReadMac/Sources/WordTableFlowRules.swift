@@ -166,7 +166,8 @@ extension AXExtractionRules {
         boundsForGlobalRange: (CFRange) -> CGRect?
     ) -> WordBodySplitStatus {
         guard tableFrame.minX.isFinite, tableFrame.minY.isFinite,
-              tableFrame.width > 4, tableFrame.height > 4 else {
+              tableFrame.width > 4, tableFrame.height > 4,
+              sharedLocation >= 0, sharedLocation < Int.max / 2 else {
             return .nonMonotonic
         }
         let ns = bodyValue as NSString
@@ -235,29 +236,40 @@ extension AXExtractionRules {
         var high = lastRange.location
         var highRect = lastRect
 
-        while true {
+        var steps = 0
+        let maxSteps = len + 4
+        while steps < maxSteps {
+            steps += 1
             let lowNextStart = NSMaxRange(ns.rangeOfComposedCharacterSequence(at: low))
-            guard let afterLow = nextMeasurableComposedRange(in: ns, from: lowNextStart, limit: len),
+            guard let afterLow = nextMeasurableComposedRange(in: ns, from: lowNextStart, limit: high),
                   afterLow.location < high else {
                 break
             }
-            let midRaw = low + (high - low) / 2
-            guard let midRange = nextMeasurableComposedRange(in: ns, from: midRaw, limit: high)
-                ?? prevMeasurableComposedRange(in: ns, before: midRaw, floor: lowNextStart) else {
-                break
+            let midRaw = lowNextStart + (high - lowNextStart) / 2
+            var midRange = nextMeasurableComposedRange(in: ns, from: midRaw, limit: high)
+                ?? prevMeasurableComposedRange(in: ns, before: midRaw, floor: lowNextStart)
+            if let mr = midRange, mr.location <= low || mr.location >= high {
+                midRange = afterLow
+            } else if midRange == nil {
+                midRange = afterLow
             }
-            guard let midRect = queryCharRect(midRange),
+            guard let chosenMid = midRange,
+                  chosenMid.location > low, chosenMid.location < high,
+                  let midRect = queryCharRect(chosenMid),
                   isMonotonicYProgression(lowRect, midRect),
                   isMonotonicYProgression(midRect, highRect) else {
                 return .nonMonotonic
             }
             if midRect.minY >= thresholdY {
-                high = midRange.location
+                high = chosenMid.location
                 highRect = midRect
             } else {
-                low = midRange.location
+                low = chosenMid.location
                 lowRect = midRect
             }
+        }
+        if steps >= maxSteps {
+            return .nonMonotonic
         }
 
         guard lowRect.minY < thresholdY,
@@ -344,15 +356,27 @@ extension AXExtractionRules {
         }
     }
 
+    public enum WordPreverifiedSplits: Equatable {
+        case verified([Int])
+        case nonMonotonic
+    }
+
     public struct WordPageLayout {
         public let pageId: String
         public let tables: [WordTableEntry]
         public let body: WordSharedBodySegment?
+        public let preverifiedSplits: WordPreverifiedSplits?
 
-        public init(pageId: String = UUID().uuidString, tables: [WordTableEntry], body: WordSharedBodySegment?) {
+        public init(
+            pageId: String = UUID().uuidString,
+            tables: [WordTableEntry],
+            body: WordSharedBodySegment?,
+            preverifiedSplits: WordPreverifiedSplits? = nil
+        ) {
             self.pageId = pageId
             self.tables = tables
             self.body = body
+            self.preverifiedSplits = preverifiedSplits
         }
     }
 
@@ -420,7 +444,36 @@ extension AXExtractionRules {
         return cut > 0 ? ns.substring(with: NSRange(location: 0, length: cut)) : ""
     }
 
-    private static func resolveWordAnchorOffset(
+    public static func validatedSharedCharacterRange(_ range: CFRange) -> CFRange? {
+        guard range.location >= 0, range.length >= 0,
+              range.location < Int.max / 2, range.length < Int.max / 2,
+              !range.location.addingReportingOverflow(range.length).overflow else {
+            return nil
+        }
+        return range
+    }
+
+    public static func wordPageCandidatePriority(
+        querySelectionText: String,
+        elementSelectedText: String?,
+        hasValidSelectedRange: Bool,
+        valueMatchesSelection: Bool,
+        hasNonEmptyValue: Bool
+    ) -> Int? {
+        let query = querySelectionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let elemSel = (elementSelectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !elemSel.isEmpty && (query.isEmpty || elemSel.contains(query) || query.contains(elemSel)) {
+            return 3
+        }
+        if !query.isEmpty {
+            guard valueMatchesSelection else { return nil }
+            return hasValidSelectedRange ? 2 : 1
+        }
+        if hasValidSelectedRange { return 2 }
+        return hasNonEmptyValue ? 0 : nil
+    }
+
+    public static func resolveWordAnchorOffset(
         in value: String,
         sharedLocation: Int,
         selectedRange: CFRange?,
@@ -439,6 +492,34 @@ extension AXExtractionRules {
             selectedRange: selectedRange,
             needle: needle
         )
+    }
+
+    public static func preverifyWordPageSplits(
+        tables: [WordTableEntry],
+        body: WordSharedBodySegment
+    ) -> WordPreverifiedSplits {
+        if let splits = verifiedTableSplits(tables: tables, body: body) {
+            return .verified(splits)
+        }
+        return .nonMonotonic
+    }
+
+    private static func resolvePageTableSplits(
+        _ page: WordPageLayout,
+        tables: [WordTableEntry],
+        body: WordSharedBodySegment
+    ) -> [Int]? {
+        if let pre = page.preverifiedSplits, tables.count == page.tables.count {
+            switch pre {
+            case .verified(let splits) where splits.count == tables.count:
+                return splits
+            case .nonMonotonic:
+                return nil
+            default:
+                break
+            }
+        }
+        return verifiedTableSplits(tables: tables, body: body)
     }
 
     private static func verifiedTableSplits(
@@ -557,7 +638,7 @@ extension AXExtractionRules {
                 return
             }
             guard let body else { return }
-            if let splits = verifiedTableSplits(tables: page.tables, body: body) {
+            if let splits = resolvePageTableSplits(page, tables: page.tables, body: body) {
                 let bodyLen = (body.value as NSString).length
                 var cursor = 0
                 for (idx, table) in page.tables.enumerated() {
@@ -609,7 +690,20 @@ extension AXExtractionRules {
                 }
             } else if let startBody {
                 let tablesFromStart = [startTable] + laterTables
-                if let splits = verifiedTableSplits(tables: tablesFromStart, body: startBody) {
+                let splitsFromPage: [Int]? = {
+                    if let pre = startPage.preverifiedSplits {
+                        switch pre {
+                        case .verified(let allSplits) where allSplits.count == startPage.tables.count:
+                            return Array(allSplits[tableIndex...])
+                        case .nonMonotonic:
+                            return nil
+                        default:
+                            break
+                        }
+                    }
+                    return verifiedTableSplits(tables: tablesFromStart, body: startBody)
+                }()
+                if let splits = splitsFromPage {
                     let bodyLen = (startBody.value as NSString).length
                     for idx in 0..<tablesFromStart.count {
                         let sliceStart = splits[idx]
@@ -642,7 +736,7 @@ extension AXExtractionRules {
             let bodyLen = (startBody.value as NSString).length
             if startPage.tables.isEmpty {
                 appendBodySliceIfNonEmpty(startBody, start: anchorOffset, end: bodyLen)
-            } else if let splits = verifiedTableSplits(tables: startPage.tables, body: startBody) {
+            } else if let splits = resolvePageTableSplits(startPage, tables: startPage.tables, body: startBody) {
                 var cursor = anchorOffset
                 for (idx, table) in startPage.tables.enumerated() {
                     let split = splits[idx]

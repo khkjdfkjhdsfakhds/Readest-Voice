@@ -484,22 +484,15 @@ public enum AXExtractionRules {
         utf16Cursor += text.utf16.count + 1
     }
 
-    /// Slices a turn's blocks strictly from the anchor position forward (BEFORE cleaning!).
-    /// Handles UTF-16 ranges accurately for CJK and emoji, and supports duplicate-phrase
-    /// disambiguation via `precedingContext`, `followingContext`, or `preferredBlockIndex`.
-    public static func sliceFromAnchor(
+    public static func findMatchesWithContextScores(
         blocks: [ExtractedBlock],
         selectedText: String,
         precedingContext: String? = nil,
         followingContext: String? = nil,
         preferredBlockIndex: Int? = nil
-    ) -> (sliced: [ExtractedBlock], ambiguousCandidates: [QuickReadCandidate]?) {
+    ) -> [(range: NSRange, blockIdx: Int, localOffsetUtf16: Int, score: Int)] {
         let needle = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else {
-            return (blocks, nil)
-        }
-
-        // Joined-snapshot offsets are independent of source-element offsets.
+        guard !needle.isEmpty else { return [] }
         let joined = blocks.map(\.text).joined(separator: "\n")
         let nsJoined = joined as NSString
 
@@ -520,6 +513,57 @@ public enum AXExtractionRules {
             let nextLoc = found.location + 1
             searchRange = NSRange(location: nextLoc, length: max(0, nsJoined.length - nextLoc))
         }
+        return matches.map { m in
+            var score = 0
+            if let pbi = preferredBlockIndex, m.blockIdx == pbi {
+                score += 100
+            }
+            if let pre = precedingContext?.trimmingCharacters(in: .whitespacesAndNewlines), !pre.isEmpty {
+                let preLen = min(m.range.location, (pre as NSString).length + 24)
+                let beforeRange = NSRange(location: m.range.location - preLen, length: preLen)
+                let beforeText = nsJoined.substring(with: beforeRange)
+                let tail = String(pre.suffix(min(16, pre.count)))
+                if beforeText.hasSuffix(pre) { score += 50 }
+                else if !tail.isEmpty && beforeText.contains(tail) { score += 25 }
+            }
+            if let post = followingContext?.trimmingCharacters(in: .whitespacesAndNewlines), !post.isEmpty {
+                let startAfter = m.range.location + m.range.length
+                let postLen = min(nsJoined.length - startAfter, (post as NSString).length + 24)
+                if postLen > 0 {
+                    let afterText = nsJoined.substring(with: NSRange(location: startAfter, length: postLen))
+                    let head = String(post.prefix(min(16, post.count)))
+                    if afterText.hasPrefix(post) { score += 50 }
+                    else if !head.isEmpty && afterText.contains(head) { score += 25 }
+                }
+            }
+            return (m.range, m.blockIdx, m.localOffsetUtf16, score)
+        }
+    }
+
+    /// Slices a turn's blocks strictly from the anchor position forward (BEFORE cleaning!).
+    /// Handles UTF-16 ranges accurately for CJK and emoji, and supports duplicate-phrase
+    /// disambiguation via `precedingContext`, `followingContext`, or `preferredBlockIndex`.
+    public static func sliceFromAnchor(
+        blocks: [ExtractedBlock],
+        selectedText: String,
+        precedingContext: String? = nil,
+        followingContext: String? = nil,
+        preferredBlockIndex: Int? = nil
+    ) -> (sliced: [ExtractedBlock], ambiguousCandidates: [QuickReadCandidate]?) {
+        let needle = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else {
+            return (blocks, nil)
+        }
+
+        let joined = blocks.map(\.text).joined(separator: "\n")
+        let nsJoined = joined as NSString
+        let matches = findMatchesWithContextScores(
+            blocks: blocks,
+            selectedText: needle,
+            precedingContext: precedingContext,
+            followingContext: followingContext,
+            preferredBlockIndex: preferredBlockIndex
+        )
 
         guard !matches.isEmpty else {
             // Try whitespace-normalized fallback match inside individual blocks
@@ -529,39 +573,13 @@ public enum AXExtractionRules {
             return ([], nil)
         }
 
-        let chosen: (range: NSRange, blockIdx: Int, localOffsetUtf16: Int)
+        let chosen: (range: NSRange, blockIdx: Int, localOffsetUtf16: Int, score: Int)
         if matches.count == 1 {
             chosen = matches[0]
         } else {
-            // Score matches using surrounding context and preferred block index
-            let scored = matches.map { m -> (score: Int, match: (range: NSRange, blockIdx: Int, localOffsetUtf16: Int)) in
-                var score = 0
-                if let pbi = preferredBlockIndex, m.blockIdx == pbi {
-                    score += 100
-                }
-                if let pre = precedingContext?.trimmingCharacters(in: .whitespacesAndNewlines), !pre.isEmpty {
-                    let preLen = min(m.range.location, (pre as NSString).length + 24)
-                    let beforeRange = NSRange(location: m.range.location - preLen, length: preLen)
-                    let beforeText = nsJoined.substring(with: beforeRange)
-                    let tail = String(pre.suffix(min(16, pre.count)))
-                    if beforeText.hasSuffix(pre) { score += 50 }
-                    else if !tail.isEmpty && beforeText.contains(tail) { score += 25 }
-                }
-                if let post = followingContext?.trimmingCharacters(in: .whitespacesAndNewlines), !post.isEmpty {
-                    let startAfter = m.range.location + m.range.length
-                    let postLen = min(nsJoined.length - startAfter, (post as NSString).length + 24)
-                    if postLen > 0 {
-                        let afterText = nsJoined.substring(with: NSRange(location: startAfter, length: postLen))
-                        let head = String(post.prefix(min(16, post.count)))
-                        if afterText.hasPrefix(post) { score += 50 }
-                        else if !head.isEmpty && afterText.contains(head) { score += 25 }
-                    }
-                }
-                return (score, m)
-            }.sorted { $0.score > $1.score }
-
+            let scored = matches.sorted { $0.score > $1.score }
             if scored[0].score > scored[1].score && scored[0].score > 0 {
-                chosen = scored[0].match
+                chosen = scored[0]
             } else {
                 // Truly ambiguous — return candidate previews so caller asks user instead of guessing blindly!
                 let candidates = matches.prefix(5).enumerated().map { idx, m -> QuickReadCandidate in
@@ -836,24 +854,23 @@ public enum AXExtractionRules {
     ) -> Int? {
         let ns = value as NSString
         let len = ns.length
+        let safeShared = (sharedLocation >= 0 && sharedLocation < Int.max / 2) ? sharedLocation : 0
         var candidate: Int?
         if let sr = selectedRange, sr.location >= 0, sr.location < Int.max / 2 {
-            let rel = sr.location - sharedLocation
+            let rel = sr.location - safeShared
             if rel >= 0 && rel <= len {
                 candidate = rel
-            } else if sr.location >= 0 && sr.location <= len && (sharedLocation == 0 || needle.isEmpty) {
+            } else if sr.location >= 0 && sr.location <= len && (safeShared == 0 || needle.isEmpty) {
                 candidate = sr.location
             }
         }
         if needle.isEmpty {
             return candidate
         }
-        if let cand = candidate, cand < len {
-            let windowLen = min(len - cand, max(selectedRange?.length ?? 0, needle.utf16.count) + 8)
-            let localStart = max(0, cand - 4)
-            let window = NSRange(location: localStart, length: min(len - localStart, cand - localStart + windowLen))
-            let hit = ns.range(of: needle, options: [], range: window)
-            if hit.location != NSNotFound { return hit.location }
+        let needleLen = needle.utf16.count
+        if let cand = candidate, cand >= 0, cand <= len - needleLen,
+           ns.substring(with: NSRange(location: cand, length: needleLen)).utf16.elementsEqual(needle.utf16) {
+            return cand
         }
         var search = NSRange(location: 0, length: len)
         var matches: [Int] = []
@@ -866,7 +883,12 @@ public enum AXExtractionRules {
         }
         if !matches.isEmpty {
             if let cand = candidate {
-                return matches.min(by: { abs($0 - cand) < abs($1 - cand) })
+                return matches.min { lhs, rhs in
+                    let dl = abs(lhs - cand)
+                    let dr = abs(rhs - cand)
+                    if dl != dr { return dl < dr }
+                    return lhs < rhs
+                }
             }
             return matches[0]
         }
@@ -877,9 +899,6 @@ public enum AXExtractionRules {
             if hit.location != NSNotFound && hit.location < mapped.origUtf16Indices.count {
                 return mapped.origUtf16Indices[hit.location]
             }
-        }
-        if let cand = candidate, cand < len {
-            return cand
         }
         return nil
     }
@@ -1356,12 +1375,14 @@ public struct SourceSnapshot {
 }
 
 public final class AXExtractor {
+    private final class WeakBox {
+        weak var value: AXExtractor?
+    }
+
     private let queue = DispatchQueue(label: "com.readest.voice.quickread.ax", qos: .userInitiated)
     private var cachedCopyMenuItems: [pid_t: AXUIElement] = [:]
     private let copyMenuLock = NSLock()
-    private lazy var wakeController = AXWakeController { [weak self] pid in
-        self?.makeLiveWakeBackend(pid: pid) ?? .noop
-    }
+    private let wakeController: AXWakeController
     /// Stores the last transcript turns bound to a random snapshot UUID for `[继续读下一条回复]`.
     private var lastTranscriptLock = NSLock()
     private var lastSnapshotId: String = ""
@@ -1370,7 +1391,13 @@ public final class AXExtractor {
     private var lastSourcePrivacy = QuickReadSourcePrivacy(.unknown)
     private var lastFollowSources: [String: QuickReadHighlightSource] = [:]
 
-    public init() {}
+    public init() {
+        let box = WeakBox()
+        self.wakeController = AXWakeController { pid in
+            box.value?.makeLiveWakeBackend(pid: pid) ?? .noop
+        }
+        box.value = self
+    }
 
     private let selectionQueue = DispatchQueue(label: "com.readest.voice.quickread.selection", qos: .userInteractive)
 
@@ -1995,7 +2022,8 @@ public final class AXExtractor {
     private func sharedCharacterRange(for el: AXUIElement) -> CFRange? {
         guard let raw = axRawAttr(el, "AXSharedCharacterRange"), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
-        return AXValueGetValue(raw as! AXValue, .cfRange, &range) && range.location >= 0 ? range : nil
+        guard AXValueGetValue(raw as! AXValue, .cfRange, &range) else { return nil }
+        return AXExtractionRules.validatedSharedCharacterRange(range)
     }
 
     private func enclosingClipElements(of element: AXUIElement, upTo window: AXUIElement?) -> [AXUIElement] {
@@ -2573,6 +2601,7 @@ public final class AXExtractor {
         )
         if explicitServiceText == nil, let follow = res.output.followSource {
             let firstTarget = res.output.blocks.first?.sourceSpans.first.flatMap { follow.targets[$0.blockId] }
+                ?? res.output.blocks.lazy.flatMap(\.sourceSpans).first.flatMap { follow.targets[$0.blockId] }
             let matchesAnchor: Bool = {
                 if selectionText.isEmpty { return true }
                 guard let target = firstTarget else { return false }
@@ -2580,6 +2609,11 @@ public final class AXExtractor {
                     if CFEqual(anchor, target.element) || CFEqual(anchor, follow.document) { return true }
                     if target.clipElements.contains(where: { CFEqual(anchor, $0) }) { return true }
                     if isAncestor(anchor, of: target.element, maxHops: 64) { return true }
+                    if res.output.blocks.first?.sourceSpans.isEmpty == true,
+                       isAncestor(follow.document, of: anchor, maxHops: 64),
+                       isAncestor(follow.document, of: target.element, maxHops: 64) {
+                        return true
+                    }
                     if let anchorRole = axString(anchor, kAXRoleAttribute),
                        AXExtractionRules.isGeminiDecorativeAnchorRole(anchorRole),
                        isAncestor(target.element, of: anchor, maxHops: 4) {
@@ -3257,19 +3291,15 @@ public final class AXExtractor {
 
         func evaluatePriority(for el: AXUIElement) -> Int? {
             let sel = (readSelectedText(from: el) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !sel.isEmpty && (selectionText.isEmpty || sel.contains(selectionText) || selectionText.contains(sel)) {
-                return 3
-            }
-            if let sr = selectedRange(from: el), sr.location >= 0, sr.location < Int.max / 2 {
-                return 2
-            }
-            if !selectionText.isEmpty, let val = axString(el, kAXValueAttribute), matchesWordSelectionText(val, needle: selectionText) {
-                return 1
-            }
-            if selectionText.isEmpty, let val = axString(el, kAXValueAttribute), !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return 0
-            }
-            return nil
+            let val = axString(el, kAXValueAttribute) ?? ""
+            let hasValidRange = selectedRange(from: el).map { $0.location >= 0 && $0.location < Int.max / 2 } ?? false
+            return AXExtractionRules.wordPageCandidatePriority(
+                querySelectionText: selectionText,
+                elementSelectedText: sel,
+                hasValidSelectedRange: hasValidRange,
+                valueMatchesSelection: !selectionText.isEmpty && matchesWordSelectionText(val, needle: selectionText),
+                hasNonEmptyValue: !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            )
         }
 
         while idx < queue.count && idx < nodeLimit && Date() < deadline {
@@ -3476,7 +3506,9 @@ public final class AXExtractor {
 
         if let anchor, !isWordHeaderOrFooterElement(anchor), axString(anchor, kAXRoleAttribute) == "AXTextArea" {
             let val = axString(anchor, kAXValueAttribute) ?? ""
-            let matchesSel = matchesWordSelectionText(val, needle: selectionText) || (readSelectedText(from: anchor)?.isEmpty == false)
+            let elemSel = (readSelectedText(from: anchor) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let selMatches = !elemSel.isEmpty && (selectionText.isEmpty || elemSel.contains(selectionText) || selectionText.contains(elemSel))
+            let matchesSel = selectionText.isEmpty || matchesWordSelectionText(val, needle: selectionText) || selMatches
             if matchesSel {
                 if let ancestry = wordTableAncestry(for: anchor) {
                     anchorEl = anchor
@@ -3592,7 +3624,8 @@ public final class AXExtractor {
                 let tablesReady = tablesToCheck.allSatisfy { (self.axFrame($0)?.height ?? 0) > 4 }
                 let bodyReady = pageBodyEl.map { (self.axFrame($0)?.height ?? 0) > 4 } ?? true
                 guard tablesReady && bodyReady else { return (false, false) }
-                if let bodyEl = pageBodyEl, let sr = sampleRange {
+                if let bodyEl = pageBodyEl, let sr = sampleRange,
+                   !bodyLocStart.addingReportingOverflow(sr.location).overflow {
                     let cf = CFRange(location: bodyLocStart + sr.location, length: sr.length)
                     let sampleOk = (self.boundsForRange(cf, in: bodyEl)?.height ?? 0) > 4
                     return (sampleOk, sampleOk)
@@ -3662,10 +3695,35 @@ public final class AXExtractor {
                   let cellIdx = builtTables[0].cells.firstIndex(where: { $0.element.map { CFEqual($0, resolvedAnchor) } ?? false }) else {
                 return nil
             }
-            pageLayouts.append(AXExtractionRules.WordPageLayout(pageId: "word-p0", tables: builtTables, body: startBodySegment))
-            let startCellChars = builtTables[0].cells[cellIdx...].reduce(0) { $0 + $1.value.utf16.count + 1 }
-                + builtTables.dropFirst().reduce(0) { sum, t in sum + t.cells.reduce(0) { $0 + $1.value.utf16.count + 1 } }
-            estimatedSubsequentChars += startCellChars
+            let anchorCell = builtTables[0].cells[cellIdx]
+            guard let cellAnchorOffset = AXExtractionRules.resolveWordAnchorOffset(
+                in: anchorCell.value,
+                sharedLocation: anchorCell.sharedLocation,
+                selectedRange: effectiveRange,
+                selectedText: effectiveSelection
+            ) else {
+                return nil
+            }
+            let preverified: AXExtractionRules.WordPreverifiedSplits? = startBodySegment.flatMap { bodySeg in
+                guard hasStartBody && !builtTables.isEmpty else { return nil }
+                return AXExtractionRules.preverifyWordPageSplits(tables: builtTables, body: bodySeg)
+            }
+            pageLayouts.append(AXExtractionRules.WordPageLayout(
+                pageId: "word-p0",
+                tables: builtTables,
+                body: startBodySegment,
+                preverifiedSplits: preverified
+            ))
+            let anchorTailLen = max(0, (anchorCell.value as NSString).length - cellAnchorOffset)
+            var pageChars = (anchorTailLen > 0 ? anchorTailLen + 1 : 0)
+                + builtTables[0].cells[(cellIdx + 1)...].reduce(0) { $0 + ($1.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : $1.value.utf16.count + 1) }
+                + builtTables.dropFirst().reduce(0) { sum, t in
+                    sum + t.cells.reduce(0) { $0 + ($1.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : $1.value.utf16.count + 1) }
+                }
+            if case .verified(let splits) = preverified, let firstSplit = splits.first, let bodySeg = startBodySegment {
+                pageChars += max(0, (bodySeg.value as NSString).length - firstSplit)
+            }
+            estimatedSubsequentChars += pageChars
             flowAnchor = .tableCell(
                 pageIndex: 0,
                 tableIndex: 0,
@@ -3677,7 +3735,31 @@ public final class AXExtractor {
             let builtTables = orderedTables.enumerated().map { idx, tEl in
                 collectLiveTable(tEl, id: "word-p0-t\(idx)")
             }
-            pageLayouts.append(AXExtractionRules.WordPageLayout(pageId: "word-p0", tables: builtTables, body: startBodySegment))
+            guard let bodySeg = startBodySegment,
+                  let bodyAnchorOffset = AXExtractionRules.resolveWordAnchorOffset(
+                      in: bodySeg.value,
+                      sharedLocation: bodySeg.sharedLocation,
+                      selectedRange: effectiveRange,
+                      selectedText: effectiveSelection
+                  ) else {
+                return nil
+            }
+            let preverified: AXExtractionRules.WordPreverifiedSplits? = !builtTables.isEmpty
+                ? AXExtractionRules.preverifyWordPageSplits(tables: builtTables, body: bodySeg)
+                : nil
+            pageLayouts.append(AXExtractionRules.WordPageLayout(
+                pageId: "word-p0",
+                tables: builtTables,
+                body: startBodySegment,
+                preverifiedSplits: preverified
+            ))
+            var pageChars = max(0, (bodySeg.value as NSString).length - bodyAnchorOffset)
+            if case .verified(let splits) = preverified {
+                for (tIdx, table) in builtTables.enumerated() where bodyAnchorOffset < splits[tIdx] {
+                    pageChars += table.cells.reduce(0) { $0 + ($1.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : $1.value.utf16.count + 1) }
+                }
+            }
+            estimatedSubsequentChars += pageChars
             flowAnchor = .body(pageIndex: 0, selectedRange: effectiveRange, selectedText: effectiveSelection)
         }
 
@@ -3715,10 +3797,17 @@ public final class AXExtractor {
                     collectLiveTable(tEl, id: "word-p\(pageLayouts.count)-t\(idx)")
                 }
                 if !builtSubTables.isEmpty || subBodySeg != nil {
+                    let subPreverified: AXExtractionRules.WordPreverifiedSplits? = {
+                        guard !builtSubTables.isEmpty,
+                              let bodySeg = subBodySeg,
+                              !bodySeg.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                        return AXExtractionRules.preverifyWordPageSplits(tables: builtSubTables, body: bodySeg)
+                    }()
                     pageLayouts.append(AXExtractionRules.WordPageLayout(
                         pageId: "word-p\(pageLayouts.count)",
                         tables: builtSubTables,
-                        body: subBodySeg
+                        body: subBodySeg,
+                        preverifiedSplits: subPreverified
                     ))
                     estimatedSubsequentChars += (subBodySeg?.value.utf16.count ?? 0)
                         + builtSubTables.reduce(0) { sum, t in sum + t.cells.reduce(0) { $0 + $1.value.utf16.count + 1 } }

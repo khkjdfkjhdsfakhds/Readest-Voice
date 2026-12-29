@@ -630,7 +630,9 @@ struct QuickReadHighlightResilienceTest {
     private final class MockHighlightAXQuery: HighlightAXQuerying {
         var queriesUsed = 0
         var maxQueries = QuickReadHighlightGeometry.maxQueries
+        var budgetExhaustedFlag = false
         var withinBudget: Bool { queriesUsed < maxQueries }
+        var budgetExhausted: Bool { budgetExhaustedFlag }
 
         var pidMap: [UInt: pid_t] = [:]
         var values: [String: [String: CFTypeRef]] = [:]
@@ -692,20 +694,20 @@ struct QuickReadHighlightResilienceTest {
         }
 
         func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
-            guard withinBudget else { return nil }
+            guard withinBudget else { budgetExhaustedFlag = true; return nil }
             queriesUsed += 1
             return values[key(element)]?[attribute]
         }
 
         func multiple(_ element: AXUIElement, _ attributes: CFArray) -> [Any]? {
-            guard withinBudget else { return nil }
+            guard withinBudget else { budgetExhaustedFlag = true; return nil }
             queriesUsed += 1
             let attrs = (attributes as? [String]) ?? []
             return attrs.compactMap { values[key(element)]?[$0] }
         }
 
         func parameter(_ element: AXUIElement, _ attribute: String, _ parameter: CFTypeRef) -> CFTypeRef? {
-            guard withinBudget else { return nil }
+            guard withinBudget else { budgetExhaustedFlag = true; return nil }
             queriesUsed += 1
             if attribute.contains("TextMarker") { textMarkerQueryCalls += 1 }
             switch attribute {
@@ -766,17 +768,39 @@ struct QuickReadHighlightResilienceTest {
             return rect
         }
 
+        func targetAttributes(_ element: AXUIElement) -> (value: String?, window: AXUIElement?, rawBounds: CGRect?) {
+            guard withinBudget else { budgetExhaustedFlag = true; return (nil, nil, nil) }
+            queriesUsed += 1
+            let map = values[key(element)]
+            let val = map?[kAXValueAttribute] as? String
+            let win: AXUIElement? = (map?[kAXWindowAttribute]).flatMap {
+                CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil
+            }
+            var rect: CGRect?
+            if let p = map?[kAXPositionAttribute], let s = map?[kAXSizeAttribute] {
+                var pt = CGPoint.zero
+                var sz = CGSize.zero
+                if CFGetTypeID(p) == AXValueGetTypeID(), AXValueGetValue(p as! AXValue, .cgPoint, &pt),
+                   CFGetTypeID(s) == AXValueGetTypeID(), AXValueGetValue(s as! AXValue, .cgSize, &sz) {
+                    rect = CGRect(origin: pt, size: sz)
+                }
+            }
+            return (val, win, rect)
+        }
+
         func bounds(_ element: AXUIElement, _ range: NSRange) -> CGRect? {
-            guard withinBudget else { return nil }
+            guard withinBudget else { budgetExhaustedFlag = true; return nil }
             queriesUsed += 1
             return boundsHandler?(element, range)
         }
 
         func line(_ element: AXUIElement, _ index: Int) -> NSRange? {
-            guard withinBudget else { return nil }
+            guard withinBudget else { budgetExhaustedFlag = true; return nil }
             queriesUsed += 1
             guard let lineNum = lineNumberHandler?(element, index),
                   QuickReadHighlightGeometry.isValidLineNumber(lineNum) else { return nil }
+            guard withinBudget else { budgetExhaustedFlag = true; return nil }
+            queriesUsed += 1
             rangeForLineCalls += 1
             return rangeForLineHandler?(element, lineNum)
         }
@@ -930,20 +954,102 @@ struct QuickReadHighlightResilienceTest {
             assertTrue(false, "15 same-line styled spans must resolve cleanly after merge, got \(res15)")
         }
 
+        // 1b. 15 styled multi-char leaves WITH valid AXLineForIndex + AXRangeForLine within 120 budget
+        let q15WithLines = MockHighlightAXQuery()
+        q15WithLines.register(app, pid: pid, focusedWindow: win)
+        q15WithLines.register(win, pid: pid, role: "AXWindow", frame: winFrame, minimized: false)
+        q15WithLines.register(webArea, pid: pid, role: "AXWebArea", frame: winFrame, window: win, parent: win)
+        for i in 0..<15 {
+            let el = targets15["s\(i)"]!.element
+            let val = "s\(i)"
+            let f = elemBounds15[UInt(bitPattern: Unmanaged.passUnretained(el).toOpaque())]!
+            q15WithLines.register(el, pid: pid, role: "AXStaticText", value: val, frame: f, window: win, parent: webArea)
+        }
+        q15WithLines.boundsHandler = { el, r in
+            guard let base = elemBounds15[UInt(bitPattern: Unmanaged.passUnretained(el).toOpaque())] else { return nil }
+            return CGRect(x: base.minX + CGFloat(r.location) * 8, y: base.minY, width: CGFloat(r.length) * 8, height: base.height)
+        }
+        q15WithLines.lineNumberHandler = { _, _ in 0 }
+        q15WithLines.rangeForLineHandler = { el, _ in
+            guard let val = q15WithLines.values["\(Unmanaged.passUnretained(el).toOpaque())"]?[kAXValueAttribute] as? String else { return nil }
+            return NSRange(location: 0, length: val.utf16.count)
+        }
+        let res15WithLines = QuickReadHighlightCoordinator.resolve(src15, spans: spans15, frame: winFrame, invalidatedBlockIds: [], query: q15WithLines, appElement: app)
+        if case .visible(let rects) = res15WithLines {
+            assertEq(rects.count, 1, "15 multi-char styled leaves with valid line queries must resolve within 120 budget")
+            assertEq(q15WithLines.rangeForLineCalls, 15, "All 15 leaves executed real 2-query line path")
+            assertTrue(q15WithLines.queriesUsed <= QuickReadHighlightGeometry.maxQueries, "Total queries stayed within 120")
+        } else {
+            assertTrue(false, "15 styled leaves with valid line queries must pass within 120 budget, got \(res15WithLines)")
+        }
+
+        // 1c. 48 distinct single-char styled leaves on same line fit within 120 queries and merge under maxRects = 14
+        let q48Single = MockHighlightAXQuery()
+        q48Single.register(app, pid: pid, focusedWindow: win)
+        q48Single.register(win, pid: pid, role: "AXWindow", frame: winFrame, minimized: false)
+        q48Single.register(webArea, pid: pid, role: "AXWebArea", frame: winFrame, window: win, parent: win)
+        var targets48: [String: QuickReadHighlightTarget] = [:]
+        var spans48: [QuickReadSourceSpan] = []
+        var bounds48: [UInt: CGRect] = [:]
+        for i in 0..<48 {
+            let el = AXUIElementCreateApplication(3600 + Int32(i))
+            let f = CGRect(x: 20 + CGFloat(i) * 10, y: 120, width: 10, height: 18)
+            q48Single.register(el, pid: pid, role: "AXStaticText", value: "x", frame: f, window: win, parent: webArea)
+            bounds48[UInt(bitPattern: Unmanaged.passUnretained(el).toOpaque())] = f
+            targets48["c\(i)"] = QuickReadHighlightTarget(element: el, value: "x", range: NSRange(location: 0, length: 1), clipElements: [webArea])
+            spans48.append(QuickReadSourceSpan(blockId: "c\(i)", startUtf16: 0, endUtf16: 1))
+        }
+        q48Single.boundsHandler = { el, _ in bounds48[UInt(bitPattern: Unmanaged.passUnretained(el).toOpaque())] }
+        let src48 = QuickReadHighlightSource(map: makeSourceMap(pid: pid), window: win, document: webArea, webArea: webArea, targets: targets48)
+        let res48 = QuickReadHighlightCoordinator.resolve(src48, spans: spans48, frame: winFrame, invalidatedBlockIds: [], query: q48Single, appElement: app)
+        assertEq(res48, .visible([CGRect(x: 20, y: 120, width: 480, height: 18)]),
+                 "48 distinct single-char styled leaves must resolve within 120 budget and merge into 1 rect")
+
+        // 1d. Exact budget boundary: finishing right on query N == maxQueries must NOT discard result!
+        let qExact = MockHighlightAXQuery()
+        qExact.register(app, pid: pid, focusedWindow: win)
+        qExact.register(win, pid: pid, role: "AXWindow", frame: winFrame, minimized: false)
+        qExact.register(webArea, pid: pid, role: "AXWebArea", frame: winFrame, window: win, parent: win)
+        let exactEl = AXUIElementCreateApplication(3699)
+        qExact.register(exactEl, pid: pid, role: "AXStaticText", value: "hello", frame: CGRect(x: 20, y: 140, width: 50, height: 18), window: win, parent: webArea)
+        qExact.boundsHandler = { _, r in CGRect(x: 20 + CGFloat(r.location) * 10, y: 140, width: CGFloat(r.length) * 10, height: 18) }
+        let exactSrc = QuickReadHighlightSource(
+            map: makeSourceMap(pid: pid), window: win, document: webArea, webArea: webArea,
+            targets: ["ex": QuickReadHighlightTarget(element: exactEl, value: "hello", range: NSRange(location: 0, length: 5), clipElements: [webArea])]
+        )
+        let exactSpan = [QuickReadSourceSpan(blockId: "ex", startUtf16: 0, endUtf16: 5)]
+        let warmRes = QuickReadHighlightCoordinator.resolve(exactSrc, spans: exactSpan, frame: winFrame, invalidatedBlockIds: [], query: qExact, appElement: app)
+        assertTrue({ if case .visible = warmRes { return true }; return false }(), "Warm resolve succeeds")
+        let exactLimit = qExact.queriesUsed
+        let qBoundary = MockHighlightAXQuery()
+        qBoundary.maxQueries = exactLimit
+        qBoundary.register(app, pid: pid, focusedWindow: win)
+        qBoundary.register(win, pid: pid, role: "AXWindow", frame: winFrame, minimized: false)
+        qBoundary.register(webArea, pid: pid, role: "AXWebArea", frame: winFrame, window: win, parent: win)
+        qBoundary.register(exactEl, pid: pid, role: "AXStaticText", value: "hello", frame: CGRect(x: 20, y: 140, width: 50, height: 18), window: win, parent: webArea)
+        qBoundary.boundsHandler = { _, r in CGRect(x: 20 + CGFloat(r.location) * 10, y: 140, width: CGFloat(r.length) * 10, height: 18) }
+        let boundaryRes = QuickReadHighlightCoordinator.resolve(exactSrc, spans: exactSpan, frame: winFrame, invalidatedBlockIds: [], query: qBoundary, appElement: app)
+        assertEq(boundaryRes, warmRes, "Exact budget exhaustion boundary (queriesUsed == maxQueries) must NOT drop completed result")
+
         // 2. 15 spans on 15 separate lines (> maxRects = 14 post-merge) -> .unavailable
+        let q15Lines = MockHighlightAXQuery()
+        q15Lines.register(app, pid: pid, focusedWindow: win)
+        q15Lines.register(win, pid: pid, role: "AXWindow", frame: winFrame, minimized: false)
+        q15Lines.register(webArea, pid: pid, role: "AXWebArea", frame: winFrame, window: win, parent: win)
         var elemBounds15Lines: [UInt: CGRect] = [:]
         for i in 0..<15 {
-            let el = AXUIElementCreateApplication(3200 + Int32(i))
+            let el = targets15["s\(i)"]!.element
             let f = CGRect(x: 20, y: 50 + CGFloat(i) * 30, width: 40, height: 18)
-            q15.register(el, pid: pid, role: "AXStaticText", value: "s\(i)", frame: f, window: win, parent: webArea)
+            q15Lines.register(el, pid: pid, role: "AXStaticText", value: "s\(i)", frame: f, window: win, parent: webArea)
             elemBounds15Lines[UInt(bitPattern: Unmanaged.passUnretained(el).toOpaque())] = f
         }
-        q15.boundsHandler = { el, r in
+        q15Lines.boundsHandler = { el, r in
             guard let base = elemBounds15Lines[UInt(bitPattern: Unmanaged.passUnretained(el).toOpaque())] else { return nil }
             return CGRect(x: base.minX + CGFloat(r.location) * 8, y: base.minY, width: CGFloat(r.length) * 8, height: base.height)
         }
-        let res15Lines = QuickReadHighlightCoordinator.resolve(src15, spans: spans15, frame: winFrame, invalidatedBlockIds: [], query: q15, appElement: app)
+        let res15Lines = QuickReadHighlightCoordinator.resolve(src15, spans: spans15, frame: winFrame, invalidatedBlockIds: [], query: q15Lines, appElement: app)
         assertEq(res15Lines, .unavailable(visibleUniformBounds: false), "15 unmerged lines exceed maxRects = 14 -> .unavailable")
+        assertTrue(!q15Lines.budgetExhausted, "15 unmerged lines resolved inside budget and rejected specifically by maxRects")
 
         // 3. Single-character styled leaf with sibling span -> valid
         let singleEl = AXUIElementCreateApplication(3301)
@@ -1114,6 +1220,57 @@ struct QuickReadHighlightResilienceTest {
         assertEq(res, .visible([CGRect(x: 20, y: 100, width: 50, height: 18)]),
                  "[multiA, singleChar, multiB] must preserve original slot order so merge() produces 1 contiguous rect")
         assertEq(frameQueryCount, 1, "CFEqual clip elements clipA/clipB must hit retained HashableAXElement cache once")
+
+        // Overflow indexOffset must safely degrade to .unavailable without arithmetic crash, and first-install failure must retry!
+        let overflowTarget = QuickReadHighlightTarget(
+            element: multiAEl, value: "ab", range: NSRange(location: 0, length: 2), clipElements: [clipA], indexOffset: Int.max - 1
+        )
+        let overflowSrc = QuickReadHighlightSource(
+            map: makeSourceMap(pid: pid), window: win, document: clipA, webArea: nil, targets: ["ov": overflowTarget]
+        )
+        let overflowRes = QuickReadHighlightCoordinator.resolve(
+            overflowSrc,
+            spans: [QuickReadSourceSpan(blockId: "ov", startUtf16: 0, endUtf16: 2)],
+            frame: winFrame,
+            invalidatedBlockIds: [],
+            query: q,
+            appElement: app
+        )
+        assertEq(overflowRes, .unavailable(visibleUniformBounds: false), "Overflowing target.indexOffset must return .unavailable safely")
+
+        var attempt = 0
+        var activatedRetry = false
+        let retryCoord = QuickReadHighlightCoordinator(
+            windowFrameProvider: { _, _ in nil },
+            frontmostPidProvider: { 42 },
+            uptimeProvider: { 1.0 },
+            observerFactory: { _, _, gen, _ in
+                attempt += 1
+                if attempt == 1 { return nil }
+                return QuickReadHighlightCoordinator.ObserverInstallation(
+                    activate: { if gen >= 2 { activatedRetry = true } },
+                    deactivate: {}
+                )
+            },
+            resolver: { _, _, _, _ in .unavailable(visibleUniformBounds: false) }
+        )
+        defer { retryCoord.stop() }
+        let retrySrc = makeTestSource(win: win, doc: clipA, targets: [
+            "r1": QuickReadHighlightTarget(element: multiAEl, value: "ab", range: NSRange(location: 0, length: 2)),
+        ])
+        retryCoord.setRequest("qr-first-fail", active: true)
+        retryCoord.install(retrySrc, for: "qr-first-fail")
+        retryCoord.receive(QuickReadHighlightUpdate(
+            requestId: "qr-first-fail", playbackGeneration: 1, highlightRevision: 1, sourceMap: retrySrc.map,
+            sourceSpans: [QuickReadSourceSpan(blockId: "r1", startUtf16: 0, endUtf16: 2)]
+        ))
+        pumpMain(timeout: 0.25) { attempt >= 1 }
+        retryCoord.receive(QuickReadHighlightUpdate(
+            requestId: "qr-first-fail", playbackGeneration: 1, highlightRevision: 2, sourceMap: retrySrc.map,
+            sourceSpans: [QuickReadSourceSpan(blockId: "r1", startUtf16: 0, endUtf16: 2)]
+        ))
+        pumpMain(timeout: 0.25) { activatedRetry }
+        assertTrue(activatedRetry, "Failed initial AXObserver install must clear pending state so subsequent same-element update retries and activates")
     }
 
     private final class ParameterStubAXQuery: HighlightAXQuery {
