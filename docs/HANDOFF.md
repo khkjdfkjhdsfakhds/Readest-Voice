@@ -1,13 +1,13 @@
 # Readest Voice 项目交接文档（Handoff）
 
-**更新日期**：2026-12-29  
+**更新日期**：2026-12-30  
 **仓库位置**：当前项目根目录  
-**主集成分支**：`feat/readest-voice-fast-tts`（基于上游 `readest/readest` `main`）；macOS 随手朗读分支：`feat/macos-quick-read`  
+**主集成分支**：`feat/readest-voice-fast-tts`（基于上游 `readest/readest` `main`；历史阶段分支含 `feat/macos-quick-read`、`feat/quick-read-app-highlight`、`feat/readest-voice-android`、`feat/voice-tablet`）  
 **子模块状态**：`packages/foliate-js` 已托管于独立 Fork 仓库，当前锁定在包含中文长句逗号拆分提交的子模块基线
 
 ---
 
-## 一、已完成基线（Phase 1 + Phase 2 + GitHub 发布 + Phase 3 + macOS 随手朗读）
+## 一、已完成基线（Phase 1–3 + Android + Windows ARM64 + macOS 随手朗读 v3）
 
 1. **GitHub 开源 Fork 安全上传已完成**：
    - 子模块仓库与主仓库已分别推送至 GitHub 账号 `khkjdfkjhdsfakhds`（`khkjdfkjhdsfakhds/readest-voice-foliate-js` 与 `khkjdfkjhdsfakhds/Readest-Voice`），`.gitmodules` 与历史安全巡检、`--recurse-submodules` 干净克隆均已验证通过。
@@ -21,13 +21,15 @@
    - **划词朗读直接续读**：划词“朗读”走 `oneTime: false` 连续朗读流程，兼容本地隐私锁、语速与音量，并支持初始化队列。
    - **开关朗读零重排 & 舒展排版**：TTS 迷你条改为纯覆盖层避让，开关朗读不再改边距跳页；字宽/边距对齐微信读书比例、右侧无裁切。
    - **边缘翻页热区 & 点击锁定桌面 HUD**：默认最外 15% 左右翻页，中央 70% 单击锁定呼出工具栏，两步 `Escape` 逐层收起，桌面悬浮坞栏整合目录/排版/主题/翻页（含动画及固定版式 `spreadMode`）/朗读/更多，完整支持深色模式与 `zh-CN`。
-5. **macOS「随手朗读」与类豆包划词体验已交付（`feat/macos-quick-read`）**：
-   - **可收起悬浮球与迷你控制条**：纯原生 AppKit `NSPanel` 悬浮球（`44×44`）可展开操作胶囊并支持手动收起、`Escape` 收起与 5 秒无操作自动缩回（`PanelPlacement.swift`）；播放器尺寸 `372×184`（双行字幕、不透底、右侧按钮与页码精确对齐），即使隐藏悬浮球，划词浮标、全局快捷键（`⌃⇧⌘1` / `⌃⇧⌘2` / `⌃⇧⌘Space` / `⌃⇧⌘.`）、顶部菜单栏与系统「服务」（`Info-macos-voice.plist`）依然照常工作。
-   - **类豆包轻量划词工具条与按钮自定义**：`38pt` 高纯白/深炭灰动态适应卡片（关闭系统默认重窗框投影改用透明留白内自绘轻投影、`0.5pt` 细边框、`10pt` 圆角），采用统一单色、空心细线 `文/A` 翻译与双圆角方块复制图标、「已复制」平滑加宽不截断；可在设置面板「浮标显示按钮」逐项开启或关闭 6 个操作按钮（至少保留 1 项，右侧「…」始终保留，改动实时缩放原生浮标）。
-   - **苹果离线翻译卡 + Gemini 迷你窗轻重分流**：划词「翻译」优先调用 macOS `Translation.framework` / `NaturalLanguage` 在鼠标旁弹出轻量结果小卡（支持钉住置顶、直接朗读译文、复制、下载离线语言包引导、谷歌网页兜底与「转 Gemini 深聊」）；「解释 / 总结 / 转 Gemini 深聊」直达 Gemini 迷你窗（关闭时通过 `Option+Space` 呼出、已打开时前置，保留现有 `Task` 等模式不强切 `Chat`），采用豆包风格精简默认提示词，并具备既有草稿保护、不可见字符容错全文回读校验与多格式剪贴板无损恢复。
-   - **持久签名安装与严格防误扣费**：`pnpm --filter @readest/readest-app install:macos-voice` 复用本机登录钥匙串自建签名证书完成构建、验签、刷新「服务」注册与原子安装，升级后保留 macOS 辅助功能权限；延续被动复制 0 次自动朗读、无选区不偷读剪贴板、本地离线引擎零静默回退云端、长文本二次确认、设备切换/休眠全阶段自动暂停及 `playback_arbiter` 播控互斥。
-   - **待用户/后续事项**：`DeepSeek Harness` 测试时无打开窗口，尚未实测其 live AX 结构；Android 版随手朗读按计划留待后续。
-6. **协作规范提醒**：
+5. **macOS「随手朗读」v3 与 5 类软件跟随高亮已交付**：
+   - **类豆包轻量划词工具条与按钮自定义**：`38pt` 高纯白/深炭灰动态适应卡片（自绘轻投影、`0.5pt` 细边框、`10pt` 圆角），支持在设置「工具条按钮」逐项开关 6 个动作按钮并实时缩放；搭配 macOS 离线翻译结果小卡与 Gemini 迷你窗轻重分流。
+   - **5 类应用随读高亮与「从这读」定向优化**：完成 Chrome / Edge / Chromium PWA、ChatGPT / Codex、Antigravity、Gemini Mac（主窗 & Mini Chat）以及 Microsoft Word（表格起读与跨页连读）专项适配；采用验证式辅助功能唤醒与保活，支持 5 色无边框柔光跟随高亮与独立音色、macOS 系统语音及 24h / 100 MB 加密磁盘缓存。
+   - **0.05×–2.00× 语速滑条与去除云端二次确认**：朗读迷你窗与展开全文抽屉均改用 `0.05×–2.00×`（步进 `0.05×`）滑条 + `−`/`+`/重置控件，拖动实时预览、松手生效；移除云端长文本二次确认提示，保留本地引擎零静默回退云端、防重复扣费护栏、`playback_arbiter` 播控互斥与休眠/切设备自动暂停。
+   - **持久签名安装**：`pnpm --filter @readest/readest-app install:macos-voice`（`--no-build` 复用已构建包）复用本机登录钥匙串证书原子替换 `/Applications/Readest Voice.app` 并保留辅助功能权限。
+6. **Windows 独立版（ARM64）与自定义 API**：
+   - 支持通过 `apps/readest-app/scripts/build-windows-voice.sh` 构建独立隔离的 `Readest Voice`（`com.readest.voice.local`，ARM64 NSIS 安装包，禁用更新与 Sentry），完整包含电子书阅读、Edge TTS、TXT/DOCX 导入及全平台通用的 **自定义语音朗读服务**（OpenAI 兼容 `/audio/speech` 及 MiniMax / Fish / ElevenLabs / MiMo 自动识别，详见 [README.voice.md](README.voice.md)）。
+   - **重要边界**：Windows 版**不含跨软件划词工具条、随手朗读浮窗与外部跟随高亮**；如需在 Windows 上使用，可参考 macOS 端实现（`apps/readest-app/src-tauri/swift/QuickReadMac/`、`apps/readest-app/src-tauri/src/macos/quick_read.rs`、`apps/readest-app/src/services/tts/quickRead/`），直接在 Windows 上让 Agent 适配 UI Automation / Win32 浮窗并编译。
+7. **协作规范提醒**：
    - 用户非程序员，沟通请使用通俗直白的中文，少甩术语。
 
 ---
@@ -36,9 +38,12 @@
 
 ## 二、后续可选演进与 Android 独立版现状
 
-1. **macOS 随手朗读后续规划（已记录，待用户安排再实施）**：
-   - **随手朗读实时跟随高亮**：在外部应用（如 Antigravity / Codex / 浏览器）朗读时，像电子书阅读器一样随当前正在读的句子实时移动高亮区域（可结合 AX 文本选区范围坐标与屏幕鼠标穿透遮罩实现；需关注滚动与跨段落边界同步）。
+1. **后续规划（已记录，待用户安排再实施）**：
    - **区分原版与 Voice 版应用图标 / 登录自启（可选体验优化）**：目前原版 `Readest.app` 与 `Readest Voice.app` 图标相同，容易误点旧版。
+   - **DeepSeek 桌面端实机高亮检查**（之前测试时无打开窗口，尚未在实机运行态采样验证）。
+   - **Windows 随手朗读适配（可选）**：如后续需要在 Windows 本机使用跨软件划词与随手朗读，可参考现有 macOS Swift/Rust 实现交由 Agent 在 Windows 环境移植 UI Automation / Win32 浮窗。
+   - **Android / 平板分支整合**：本仓库另有独立的 `feat/readest-voice-android` 与 `feat/voice-tablet` 历史分支记录，可在需要统一桌面与移动端发版时按需梳理；安卓「随手朗读」与局域网 HTTPS 连 Mac MLX 服务（方案 B）留待后续。
+   - **电子书主阅读器语速范围统一（可选）**：目前「随手朗读」已支持 `0.05×–2.00×`（`0.05×` 步进），电子书主阅读器仍沿用 `0.5×–3.0×`。
 2. **Android 独立版（方案 A）已完成并实测交付**：
    - 包名隔离为 `com.readest.voice.local`（应用名 `Readest Voice`），关闭官方自动更新与 Sentry 上报，可与原版 `com.bilingify.readest` 并存安装在安卓设备。
    - **TTS 架构（方案 A）**：手机端内置安卓系统语音（`System TTS`）、`Edge TTS` 与设备直连云端 `MiniMax 2.8 Turbo / HD`（HTTPS 直连 `minimaxDirect.ts`，禁止明文 HTTP 与 `307/308` 重定向，零盲目重试防重复计费；移动端不预置仅桌面可用的 `127.0.0.1` MLX 本地音色）。

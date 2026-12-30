@@ -1,10 +1,15 @@
-# Readest Voice（基于 Readest 的 macOS / Android AI 语音阅读定制版）
+# Readest Voice（基于 Readest 的 macOS / Windows / Android AI 语音阅读定制版）
 
 **Readest Voice** 是在开源电子书阅读器 [readest/readest](https://github.com/readest/readest) 基础上定制的跨端语音阅读分支，核心目标是把 **成熟电子书排版阅读能力（EPUB / TXT / DOCX 含插画）** 与 **多引擎 AI 语音朗读控制** 融合成一套顺手、护眼、切换零卡顿的听书阅读器。
 
 > 上游项目说明请见 [README.md](README.md)（本仓库沿用上游 AGPL-3.0 开源协议，详见 [LICENSE](LICENSE)）。
 
 ## 已完成核心能力（Phase 1 + Phase 2 + Phase 3）
+
+### 自定义语音模型与标准 API 接入（全平台通用）
+- **免登录、免费开放**：macOS / Windows / Android 均可在 **设置 → 语音朗读（TTS）→ 自定义语音朗读服务（Custom TTS Services）→ 添加语音服务** 接入自己的云端或本机语音模型，无需登录官方账号。
+- **标准 OpenAI 兼容接口（`POST {Base URL}/audio/speech`）**：支持 OpenAI 官方、硅基流动、各类 OpenAI 兼容中转站，以及本机自建推理服务（如 Kokoro-FastAPI、LocalAI 等；本机无鉴权服务可留空 API Key）。
+- **多协议自动适配与一键试听**：填写入直连 MiniMax（`https://api.minimax.cn` / `https://api.minimax.io`，强制 HTTPS）、Fish Audio（`fish.audio`）、ElevenLabs（`elevenlabs.io`）或小米 MiMo（`xiaomimimo.com`）地址时自动切换原生接口；填写名称、接口地址、模型名及可选音色列表/风格指令/音频格式后，可直接在编辑页点 **「测试」** 实时试听并保存进音色库。
 
 ### Phase 1 + Phase 2（多引擎 AI TTS 基础底座）
 1. **独立隔离打包（Readest Voice.app）**
@@ -66,11 +71,18 @@
 16. **轻重分流：苹果系统离线翻译卡 + Gemini 迷你窗路由**
     - **「翻译」**：优先调用 macOS `Translation.framework` / `NaturalLanguage` 离线翻译，在鼠标旁弹出轻量结果小卡（支持钉住置顶、直接朗读译文、复制、下载离线语言包引导、谷歌翻译网页兜底与「转 Gemini 深聊」）。
     - **「解释 / 总结 / 转 Gemini 深聊」**：直达 Gemini 迷你窗（关闭时通过 `Option+Space` 呼出，已打开时直接前置，保留当前 `Task` 等模式不强切回 `Chat`），采用简短克制的豆包风格默认提示词，并具备既有草稿保护、不可见字符容错全文回读校验与多格式剪贴板无损恢复。
-17. **朗读迷你窗、全局快捷键与零误扣费朗读**
-    - 新任务自动显示朗读迷你窗，停止后关闭。播放时可点「隐藏到菜单栏」继续听，再通过菜单栏的「显示朗读迷你窗」恢复。也可通过划词工具条、全局快捷键（⌃⇧⌘1 / ⌃⇧⌘2 / ⌃⇧⌘Space / ⌃⇧⌘.）或系统「服务」操作。
-    - 严格遵守本地引擎隐私锁、云端长文本二次确认与音频设备切换/休眠自动暂停，并通过 `playback_arbiter` 与书内主窗口朗读互斥。
+17. **5 类应用随读高亮、0.05×–2.00× 语速滑条与加密离线缓存**
+    - **分软件跟随高亮与「从这读」**：针对 Chrome / Edge / Chromium PWA、ChatGPT / Codex、Antigravity、Gemini Mac 客户端（主窗 & Mini Chat）以及 Microsoft Word（含表格单元格起读与跨页连续读取）完成定向适配；采用验证式辅助功能唤醒与保活机制，提供 5 色无边框圆角柔光高亮（默认天空蓝），防止动态网页与流式输出打断高亮。
+    - **朗读迷你窗与全文抽屉**：点击迷你窗右上角倍速按钮打开深色无焦点语速滑条浮层（展开全文抽屉同步改用滑条），支持 **`0.05×–2.00×`、步进 `0.05×`**，带 `−` / `+` 微调与 `重置 1.0×` 按钮；拖动时实时预览、松手时再切换语速；移除云端长文本二次确认弹窗，Edge 与 MiniMax 长文可直接开读，同时继续严格遵守本地离线引擎零静默回退云端、防重复扣费护栏、设备切换/休眠自动暂停及 `playback_arbiter` 播控互斥。
+    - **独立音色、macOS 系统语音与加密音频缓存**：随手朗读支持独立于书内阅读器选择音色（覆盖本机 MLX、MiniMax、Edge 及 macOS 系统语音），支持 24 小时 / 100 MB 加密本地磁盘缓存（剪贴板等受限来源仅内存播放）。
 18. **持久本地证书安装**
     - 使用 `pnpm --filter @readest/readest-app install:macos-voice`（`apps/readest-app/scripts/install-macos-voice.sh`）复用本机登录钥匙串签名证书完成构建、验签与原子替换安装，覆盖更新不再重置 macOS 辅助功能权限。
+
+### Windows 独立版（ARM64）与功能边界说明
+19. **独立隔离打包与书内阅读体验**
+    - 使用独立应用标识 `com.readest.voice.local` 与独立应用数据目录（`Readest Voice`），关闭官方自动更新与 Sentry 上报，可与原版 Readest 并存安装；目前脚本预设目标为 **Windows ARM64**（交叉编译脚本：`apps/readest-app/scripts/build-windows-voice.sh`，产出 NSIS 安装包；如需 x64 版本可调整为 `x86_64-pc-windows-msvc` 目标）。
+    - **完整保留跨平台阅读与听书底座**：包括微信读书风格排版、TTS 零重排浮层、边缘翻页、TXT / DOCX（含插画）导入、Edge TTS、系统托盘以及上述自由添加 OpenAI 兼容 / 原生 API 语音模型的能力（Windows 版不预置仅 macOS Apple Silicon 可用的本机 MLX 服务地址，但用户可自行通过标准 API 接入 Windows 本机或远程语音服务）。
+    - **重要说明 — Windows 版本不包含跨软件划词与随手朗读**：macOS 版的跨软件划词工具条、随手朗读悬浮卡片与外部应用实时跟随高亮强依赖 macOS 原生辅助功能（Accessibility）与 Swift AppKit 浮窗，**Windows 版本目前不包含这组跨软件划词与随手朗读功能**。如需在 Windows 上使用同类能力，可参考本仓库的 macOS 实现（原生取词与高亮逻辑见 `apps/readest-app/src-tauri/swift/QuickReadMac/`，Rust 通信桥接见 `apps/readest-app/src-tauri/src/macos/quick_read.rs`，前端播控调度见 `apps/readest-app/src/services/tts/quickRead/`），**在 Windows 环境中自行让 AI Agent 基于 Windows UI Automation / Win32 浮窗适配并编译**。
 
 ## 关键目录与本机运行位置
 
